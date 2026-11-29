@@ -1145,9 +1145,14 @@ pub(crate) async fn handle_federation_query(
 ///
 /// 现在改为三步（幂等；仅对"token 已有活跃链路的占位"生效）：
 /// 1. 写配置 `[federation.peers.<name>]`：url 空（仅接受连入）、保留
-///    token、**默认满权限**（`ExecutorPolicy::full()`）——邀请串即凭证，
-///    接收方按互信对待（与「SSH 免密」同语义）；之后可在 Panel 收紧。
-/// 2. 运行时登记：`add_peer`（接受重连）+ 策略表写入满权限 +
+///    token、**受限档**（`ExecutorPolicy::paired()`，2026-11 安全审计 C2）。
+///
+///    此前默认是 `full()`（`allow_tools`/`allow_queries` 双 `*`），而
+///    `allow_queries = ["*"]` 会连带豁免执行端的**文件系统沙箱**——等于"点一下
+///    邀请串就交出本机任意可读路径"。邀请串会进聊天记录、截图、shell 历史，
+///    不该是这种权限的载体。现在默认：工具全开（执行端仍按工作区根夹路径）、
+///    查询仅 `node_status`/`api_profiles`、接受委派。要完全互信由人显式改配置。
+/// 2. 运行时登记：`add_peer`（接受重连）+ 策略表写入受限档 +
 ///    刷新该 node 的路由策略（本函数返回后由调用方复核）。
 /// 3. 映射更新（peer_names / node_to_peer）为新配置名 + 移除占位。
 ///
@@ -1277,17 +1282,21 @@ pub(crate) async fn promote_paired_invite_placeholders(
                 "allow_tools".into(),
                 toml::Value::Array(vec![toml::Value::String("*".into())]),
             );
-            entry.insert(
-                "allow_queries".into(),
-                toml::Value::Array(vec![toml::Value::String("*".into())]),
-            );
+            // 2026-11 安全审计 C2：配对**不再**默认授予 `allow_queries = ["*"]`。
+            //
+            // `["*"]` 不只是"允许全部查询"——它还豁免执行端的**文件系统沙箱**
+            // （`ExecutorPolicy::is_full_access` 的消费点），等于让对端读本机
+            // 任意可读路径。而这张邀请串会进聊天记录、截图、shell 历史：不该
+            // 是一次点击就能换到的权限。`node_status` / `api_profiles` 恒允许
+            // （分布式 provider 发现仍开箱可用），其余按需显式开启。
+            entry.insert("allow_queries".into(), toml::Value::Array(Vec::new()));
             entry.insert("allow_subagent".into(), toml::Value::Boolean(true));
             entry.insert("require_confirm".into(), toml::Value::Array(Vec::new()));
             Ok(())
         }) {
             tracing::warn!(target: "federation", %placeholder, error = %e, "promote placeholder: config write failed");
         }
-        // 2. 运行时：登记 peer（url 空 = 仅接受连入）+ 满权限策略。
+        // 2. 运行时：登记 peer（url 空 = 仅接受连入）+ 受限档策略（2026-11 C2）。
         rt.federation
             .add_peer(agent_module_federation::PeerConfig {
                 name: promoted.clone(),
@@ -1297,11 +1306,11 @@ pub(crate) async fn promote_paired_invite_placeholders(
             .await;
         policies.insert(
             promoted.clone(),
-            agent_module_loop::federation::ExecutorPolicy::full(),
+            agent_module_loop::federation::ExecutorPolicy::paired(),
         );
         rt.router.set_policy(
             node_id,
-            agent_module_loop::federation::ExecutorPolicy::full(),
+            agent_module_loop::federation::ExecutorPolicy::paired(),
         );
         // 3. 映射替换 + 移除占位。
         rt.peer_names.write().await.remove(&placeholder);
@@ -1328,10 +1337,19 @@ pub(crate) async fn promote_paired_invite_placeholders(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             reg.remove(&placeholder);
         }
-        tracing::info!(
+        // 审计（2026-11 C2）：这行是「谁在什么时候被授予了哪些权限」的现场
+        // 记录。配对不再是满权限——记 warn 而不是 info，让运维在日志里就能
+        // 看见"刚配了一台机器、它现在还读不了任意路径"，而不是等工具调用失败。
+        tracing::warn!(
             target: "federation",
             %placeholder, promoted = %promoted, node = %node_id,
-            "invite placeholder promoted to full-permission config entry"
+            allow_tools = "*",
+            allow_queries = "",
+            allow_subagent = true,
+            "邀请配对成功：已按**受限档**落配置（工具全开、查询仅 node_status/api_profiles、\
+             文件系统沙箱生效）。需要对端访问任意路径时显式放开：在 [federation.peers.{}] 里\
+             设 allow_queries = [\"*\"]",
+            promoted
         );
     }
 }
@@ -2254,7 +2272,7 @@ mod remote_tool_install_tests {
     ///
     /// 没有这条，非 `full_access` 对端的**每个**绝对路径都被判越界
     /// （`roots` 为空 → `path_within_roots` 恒 false），零人格节点等于只能用
-    /// 不带路径参数的���具；而 `allow_queries = ["*"]` 的互信对端根本看不出
+    /// 不带路径参数的工具；而 `allow_queries = ["*"]` 的互信对端根本看不出
     /// 差别（沙箱被豁免）——问题只在收紧配置的节点上暴露，最难排查那种。
     #[tokio::test]
     async fn executor_roots_fall_back_to_core_working_directory() {

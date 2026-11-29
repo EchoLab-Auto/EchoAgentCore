@@ -23,7 +23,6 @@
 //! 兜住。与 [`install_script_flag.rs`] 同一模式：不执行安装，只校接线。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

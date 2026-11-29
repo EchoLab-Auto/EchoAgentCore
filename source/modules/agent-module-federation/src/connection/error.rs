@@ -51,6 +51,13 @@ pub enum FederationError {
     #[error("federation write timed out ({secs}s) — peer not reading")]
     WriteTimeout { secs: u64 },
 
+    /// 入站并发已达上限，本次连接被直接拒绝（2026-11 安全审计 M1）。
+    ///
+    /// 不排队：排队的连接同样占着内存，而这类洪泛多半来自端口扫描——明确
+    /// 拒掉比让它等待更省资源，也让日志一眼看出是"被打"而不是"网络抖动"。
+    #[error("inbound connection rejected: concurrent connection cap reached")]
+    InboundSaturated,
+
     /// 监听地址绑定失败。
     #[error("bind federation address {addr}")]
     Bind {

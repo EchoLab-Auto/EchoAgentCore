@@ -42,6 +42,33 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const OBSERVED_HOST_CAP: usize = 8;
 /// 出站帧通道容量（慢对端背压上限；满则断链）。
 const OUTBOUND_CAP: usize = 256;
+
+/// 入站并发连接上限（2026-11 安全审计 M1）。
+///
+/// 入站监听在缺省部署下绑在管理端口上（`0.0.0.0:3132`，端口合并），因此
+/// **任何人都能连**。此前每来一条 TCP 就地 `spawn` 一个任务、无任何上限：
+/// 未认证的连接同样占用握手缓冲与栈，扫一遍端口就能把进程压到 OOM。
+///
+/// 64 是「远超真实联邦规模（几台到十几台）」与「不让人用几十个 socket 打穿」
+/// 之间的保守值；超限直接拒绝连接（不排队——排队只是把内存压力推迟）。
+const INBOUND_CAP: usize = 64;
+
+/// 单条 WS 消息/帧的字节上限（2026-11 安全审计 M1）。
+///
+/// 底层缺省是 64 MiB 消息 / 16 MiB 帧。联邦帧里最大的是 `Invoke`（工具参数）
+/// 与 `InvokeResult`（工具输出），实际业务远小于 8 MiB——bash 输出在工具层
+/// 就被截断了。给它一个显式上限的意义：**有凭据的坏对端**不能靠反复发大帧
+/// 把内存打爆（缺省值只是"不太容易"，不是"不可能"）。
+const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
+
+/// 联邦 WS 配置：显式收紧消息/帧上限（缺省 64 MiB / 16 MiB 太宽）。
+fn wire_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        max_message_size: Some(MAX_WIRE_BYTES),
+        max_frame_size: Some(MAX_WIRE_BYTES),
+        ..Default::default()
+    }
+}
 /// dial 停车轮询间隔（已有活跃链路时等待其消失的检查周期）。
 const LINK_WAIT_POLL: Duration = Duration::from_secs(2);
 /// 出站写超时：对端不读时 TCP 发送缓冲写满，裸 `write.send().await` 会
@@ -194,6 +221,10 @@ pub struct Federation<A: Frame> {
     /// 也不能借 `&self`——只能把句柄 clone 进闭包。临界区只有几微秒（比较
     /// 一个长度 ≤ 8 的 Vec），不会阻塞运行时。
     observed_hosts: Arc<std::sync::RwLock<Vec<String>>>,
+    /// 入站连接并发闸门（2026-11 安全审计 M1）：`try_acquire` 不到就拒连，
+    /// 不排队——排队只是把内存压力从栈挪到队列里。许可在整条链路的生命周期
+    /// 内持有（握手 + 主循环），`Drop` 即归还。
+    inbound_gate: Arc<tokio::sync::Semaphore>,
     /// node_id → 链路句柄（活跃链路）。
     links: Arc<RwLock<HashMap<String, LinkHandle<A>>>>,
     /// 链路代际计数（见 LinkHandle::generation）。
@@ -251,6 +282,7 @@ impl<A: Frame> Federation<A> {
             peers: RwLock::new(peers),
             synced_tokens,
             observed_hosts: Arc::new(std::sync::RwLock::new(Vec::new())),
+            inbound_gate: Arc::new(tokio::sync::Semaphore::new(INBOUND_CAP)),
             links: Arc::new(RwLock::new(HashMap::new())),
             link_generation: std::sync::atomic::AtomicU64::new(0),
             dial_cancels: RwLock::new(std::collections::HashMap::new()),
@@ -595,6 +627,19 @@ impl<A: Frame> Federation<A> {
                                 // 未认证拒绝（标准 401——探测/扫描/错 token）
                                 // 属常规，降为 debug；其余错误保持 warn。
                                 // 此前两者都 info+warn，被扫描时日志刷屏。
+                                // 满额时连 spawn 都不做（2026-11 M1）：任务本身
+                                // 很轻，但洪泛瞬间成千上万个 future 仍然是浪费。
+                                // 这里只是快速预判，权威判定在 `accept_one` 里
+                                // （它的许可以整条连接为生命周期）。
+                                if self.inbound_gate.available_permits() == 0 {
+                                    tracing::warn!(
+                                        target: "federation",
+                                        %peer_addr, cap = INBOUND_CAP,
+                                        "inbound connection dropped before handshake: cap reached"
+                                    );
+                                    drop(stream);
+                                    continue;
+                                }
                                 tracing::debug!(%peer_addr, "federation inbound");
                                 let fed = self.clone();
                                 tokio::spawn(async move {
@@ -668,7 +713,9 @@ impl<A: Frame> Federation<A> {
             };
             match tokio::time::timeout(
                 HELLO_TIMEOUT + Duration::from_secs(5),
-                tokio_tungstenite::connect_async(request),
+                // 与接受侧同一份帧/消息上限（2026-11 M1）：只收紧一侧
+                // 会让"对端发的合法大帧"在本地被判超限而断链。
+                tokio_tungstenite::connect_async_with_config(request, Some(wire_config()), false),
             )
             .await
             {
@@ -752,6 +799,21 @@ impl<A: Frame> Federation<A> {
     }
 
     async fn accept_one(&self, stream: TcpStream) -> Result<(), FederationError> {
+        // 并发闸门（2026-11 安全审计 M1）：许可在整条连接期间持有（握手 +
+        // 主循环），函数返回即释放。`try_acquire` 而不是 `acquire().await`：
+        // 队列化只会把内存压力从"活连接"搬到"等待中的 future"，而这类洪泛
+        // 的来源通常是扫描器——立刻关掉更省资源，也更快给出信号。
+        let permit = match self.inbound_gate.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                tracing::warn!(
+                    target: "federation",
+                    cap = INBOUND_CAP,
+                    "inbound connection rejected: concurrent connection cap reached"
+                );
+                return Err(FederationError::InboundSaturated);
+            }
+        };
         // 认证：Bearer token 必须匹配某个配置的 peer（与 management WS 同模式）。
         let tokens: Vec<String> = self
             .peers
@@ -760,9 +822,14 @@ impl<A: Frame> Federation<A> {
             .iter()
             .map(|p| p.token.clone())
             .collect();
-        let (ws, presented_token) =
-            accept_with_auth(stream, &tokens, self.observed_hosts.clone()).await?;
-        self.run_link(ws, None, presented_token).await
+        let result = async {
+            let (ws, presented_token) =
+                accept_with_auth(stream, &tokens, self.observed_hosts.clone()).await?;
+            self.run_link(ws, None, presented_token).await
+        }
+        .await;
+        drop(permit);
+        result
     }
 
     /// 握手 + 链路主循环（连入/连出共用；`dial_peer` = Some 时为主动方）。
@@ -1084,18 +1151,6 @@ async fn accept_with_auth(
     #[allow(clippy::result_large_err)]
     let on_request = move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
                            response| {
-        // 观测地址（2026-11）：对端拨号用的 `Host` 就是「它眼中的我」，
-        // 比本机推导的 advertise 更接近真相（NAT/端口映射下尤其如此）。
-        if let Some(host) = request.headers().get("host").and_then(|v| v.to_str().ok()) {
-            let cap = OBSERVED_HOST_CAP;
-            crate::connection::invite::note_observed(
-                &mut observed_hosts
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                host,
-                cap,
-            );
-        }
         let token = request
             .headers()
             .get("authorization")
@@ -1110,16 +1165,39 @@ async fn accept_with_auth(
                     .any(|known| !known.is_empty() && constant_time_eq(known, t))
             })
             .unwrap_or(false);
-        if ok {
-            *presented2
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = token.unwrap_or_default();
-            Ok(response)
-        } else {
-            Err(unauthorized_response())
+        if !ok {
+            // 未认证请求**不得**污染任何状态。`Host` 头由对端任意填写，而观测
+            // 池会被「生成邀请串」当作对外宣告地址（`invite::pick_observed_host`）。
+            // 在认证之前记录它，等于把一次**不需要凭据**的入站连接变成对邀请
+            // 地址的写权限：连 8 次带 `Host: evil.example.com` 就能把池子刷满，
+            // 之后生成的邀请串指向攻击者，受害者主动连过去。
+            return Err(unauthorized_response());
         }
+        // 观测地址（2026-11）：对端拨号用的 `Host` 就是「它眼中的我」，
+        // 比本机推导的 advertise 更接近真相（NAT/端口映射下尤其如此）。
+        //
+        // **只在认证通过后记录**：来源已被 token 证实，写入成本抬到「持有一个
+        // 有效 peer 令牌」——投毒不再是无门槛操作（2026-11 安全审计 H1）。
+        if let Some(host) = request.headers().get("host").and_then(|v| v.to_str().ok()) {
+            let cap = OBSERVED_HOST_CAP;
+            crate::connection::invite::note_observed(
+                &mut observed_hosts
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                host,
+                cap,
+            );
+        }
+        *presented2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = token.unwrap_or_default();
+        Ok(response)
     };
-    let ws = tokio_tungstenite::accept_hdr_async(stream, on_request).await?;
+    // 显式给定 WS 配置（2026-11 M1）：缺省 64 MiB 消息 / 16 MiB 帧对联邦
+    // 业务来说过宽，有凭据的坏对端可以靠反复发大帧把内存打爆。
+    let ws =
+        tokio_tungstenite::accept_hdr_async_with_config(stream, on_request, Some(wire_config()))
+            .await?;
     let token = presented
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1211,6 +1289,58 @@ mod tests {
             tx,
             shutdown,
         )
+    }
+
+    /// 入站并发闸门（2026-11 安全审计 M1）：`INBOUND_CAP` 条连接占满后，
+    /// 下一条**立刻**被拒（`InboundSaturated`），不排队。
+    ///
+    /// 为什么在单元层测：闸门的正确性只体现在"许可何时被持有、何时归还"。
+    /// 用半开连接占位最贴近真实攻击形态（TCP 连上但不发 HTTP 请求——握手
+    /// 读不到字节，许可就一直被握着），而且不需要起完整监听循环。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inbound_gate_rejects_at_capacity() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fed = test_fed();
+
+        // 占满闸门：每条连接只连上、不发任何字节——服务端卡在握手读，
+        // 许可被持有（这正是"扫描器用半开连接打满"的形态）。
+        let mut clients = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..INBOUND_CAP {
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let fed = fed.clone();
+            tasks.push(tokio::spawn(async move { fed.accept_one(server).await }));
+            clients.push(client);
+        }
+        // 等这些任务真的把许可拿走（调度是异步的）。
+        for _ in 0..50 {
+            if fed.inbound_gate.available_permits() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            fed.inbound_gate.available_permits(),
+            0,
+            "{INBOUND_CAP} 条半开连接应当占满闸门"
+        );
+
+        // 第 N+1 条：必须立刻 Err，而不是等许可。
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), fed.accept_one(server)).await;
+        match outcome {
+            Ok(Err(FederationError::InboundSaturated)) => {}
+            Ok(other) => panic!("超限时应立刻拒绝，实际 {other:?}"),
+            Err(_) => panic!("超限时连接被排队了——闸门必须立刻拒绝（M1）"),
+        }
+        drop(client);
+        drop(clients);
+        for task in tasks {
+            task.abort();
+        }
     }
 
     /// 观测地址（2026-11 云机配对事故）：入站连接的 `Host` 决定 Hello 宣告

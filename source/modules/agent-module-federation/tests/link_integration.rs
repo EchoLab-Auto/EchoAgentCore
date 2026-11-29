@@ -644,3 +644,87 @@ async fn wrong_token_gets_http_401() {
         .expect("authorized handshake must succeed");
     drop(ws);
 }
+
+/// 未认证的 `Host` 头**不得**污染观测地址池（2026-11 安全审计 H1）。
+///
+/// 观测池的最终用途是「生成邀请串时当作对外宣告地址」（`invite_host` →
+/// `pick_observed_host`）。此前它在 WS 升级回调里**先于** token 校验被写入，
+/// 于是任何能连上端口的人都能连 8 次（池容量）带 `Host: evil.example.com`
+/// 把池子刷满，之后运维生成的邀请串就指向攻击者——受害者是**主动**连过去的，
+/// 没有任何告警。
+///
+/// 这条测试钉住两件事：未认证连接不写池；认证通过后照常写入（否则 H1 的修复
+/// 会顺手废掉「NAT 下观测真实对外地址」这个功能）。
+#[tokio::test]
+async fn unauthenticated_host_header_does_not_poison_observed_address() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("ws://{}", listener.local_addr().unwrap());
+    let (b_events, _b_rx) = mpsc::channel::<LinkEvent>(16);
+    let (sd_b, _sd) = shutdown_pair();
+    let fed_b = Federation::new(
+        "node-host-poison-b".into(),
+        None,
+        NodeCaps::default(),
+        peers(&[("a", "", "right-token")]),
+        None,
+        b_events,
+        sd_b,
+    );
+    tokio::spawn({
+        let fed_b = fed_b.clone();
+        async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let fed = fed_b.clone();
+                tokio::spawn(async move { fed.accept_one_pub(stream).await });
+            }
+        }
+    });
+
+    // ① 错误 token + 恶意 Host：握手失败，且**一个字节都不进观测池**。
+    let request = agent_module_federation::bearer_request(&addr, "wrong-token").unwrap();
+    let mut request = request;
+    request
+        .headers_mut()
+        .insert("host", "evil.example.com:3133".parse().unwrap());
+    let error = tokio_tungstenite::connect_async(request)
+        .await
+        .expect_err("wrong token must be rejected");
+    assert!(
+        matches!(
+            error,
+            tokio_tungstenite::tungstenite::Error::Http(ref response)
+                if response.status() == tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED
+        ),
+        "wrong-token rejection must be standard HTTP 401, got {error:?}"
+    );
+
+    // ② 连刷 8 次（池容量）也刷不进去。
+    for _ in 0..8 {
+        let mut request = agent_module_federation::bearer_request(&addr, "wrong-token").unwrap();
+        request
+            .headers_mut()
+            .insert("host", "evil2.example.com:3133".parse().unwrap());
+        let _ = tokio_tungstenite::connect_async(request).await;
+    }
+    assert_eq!(
+        fed_b.observed_host_sync(),
+        None,
+        "未认证的 Host 头不得进入观测池（H1：邀请地址投毒）"
+    );
+
+    // ③ 正确 token + 真实 Host：照常记录（功能本身不能因修复而失效）。
+    let mut request = agent_module_federation::bearer_request(&addr, "right-token").unwrap();
+    request
+        .headers_mut()
+        .insert("host", "good.example.com:3133".parse().unwrap());
+    let ws = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("authorized handshake must succeed");
+    drop(ws);
+    assert_eq!(
+        fed_b.observed_host_sync().as_deref(),
+        Some("good.example.com"),
+        "认证通过后仍应记录观测地址（NAT/端口映射下的真实对外地址）"
+    );
+}

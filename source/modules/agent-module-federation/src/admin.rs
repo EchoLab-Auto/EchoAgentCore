@@ -186,17 +186,32 @@ pub fn validate_token_unique<'a>(
 ///
 /// 坏地址保存成功但 dial 反复失败（此前只有 debug 日志），面板看不出配置
 /// 错误——所以保存时就拒绝（2026-10 审计 P1-4）。
+///
+/// ## `wss://` 显式拒绝（2026-11 安全审计 C1）
+///
+/// 此前 `wss://` 能通过校验，但运行期**一定连不上**：本 crate 用的
+/// `tokio-tungstenite` 没有启用任何 TLS 后端（`Cargo.toml` 里是裸
+/// `tokio-tungstenite = "0.24"`，`connect_async` 只会走明文），连出时会直接
+/// 握手失败。这种「校验放行、运行必败」是最差的一种：运维照着文档写 wss，
+/// 得到的是"peer 配了但一直离线"，而不是一句明确的不支持。
+///
+/// 所以这里直接拒绝，并把可用的替代说清楚（隧道 / 反向代理 / 内网）。
 pub fn validate_peer_url(url: &str) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {
         return Ok(());
     }
-    let rest = url
-        .strip_prefix("ws://")
-        .or_else(|| url.strip_prefix("wss://"))
-        .ok_or_else(|| {
-            format!("联邦 peer 地址必须以 ws:// 或 wss:// 开头（空 = 仅接受连入）：{url}")
-        })?;
+    if url.starts_with("wss://") {
+        return Err(format!(
+            "本版本不支持 wss://（联邦链路是明文 WS，未编译 TLS 后端）：{url}\n\
+             替代方案：① 在 WireGuard / SSH 隧道内用 ws://；\
+             ② 前面挂一层带 TLS 的反向代理（nginx/caddy）终结 TLS，peer 之间仍写 ws://；\
+             ③ 只在内网/回环地址上互联。"
+        ));
+    }
+    let rest = url.strip_prefix("ws://").ok_or_else(|| {
+        format!("联邦 peer 地址必须以 ws:// 开头（空 = 仅接受连入；本版本不支持 wss://）：{url}")
+    })?;
     let hostport = rest.split('/').next().unwrap_or("");
     let (host, port) = hostport
         .rsplit_once(':')
@@ -404,4 +419,38 @@ async fn create_invite(host: &dyn FederationAdminHost) -> Result<String, String>
         );
     }
     Ok(invite)
+}
+
+#[cfg(test)]
+mod url_shape_tests {
+    use super::validate_peer_url;
+
+    #[test]
+    fn accepts_plain_ws_and_empty() {
+        assert!(validate_peer_url("").is_ok(), "空 = 仅接受连入");
+        assert!(validate_peer_url("ws://10.0.0.5:3133").is_ok());
+        assert!(validate_peer_url(" ws://example.com:3133 ").is_ok());
+    }
+
+    /// 2026-11 安全审计 C1：`wss://` **不能**保存成功。
+    ///
+    /// 此前它通过校验但运行期必然握手失败（无 TLS 后端），运维看到的是
+    /// "配了 peer 却一直离线"。这里断言两件事：被拒、且错误文案给出可用的
+    /// 替代方案（否则用户只会换个地址瞎试）。
+    #[test]
+    fn rejects_wss_with_actionable_message() {
+        let error = validate_peer_url("wss://gpu.example.com:3133")
+            .expect_err("wss:// 必须在校验阶段被拒绝（运行期连不上）");
+        assert!(error.contains("不支持 wss://"), "{error}");
+        assert!(error.contains("WireGuard") || error.contains("反向代理"), "{error}");
+        assert!(error.contains("不支持 wss://") && error.contains("ws://"), "{error}");
+    }
+
+    #[test]
+    fn rejects_malformed_addresses() {
+        assert!(validate_peer_url("http://example.com:3133").is_err());
+        assert!(validate_peer_url("ws://example.com").is_err(), "缺端口");
+        assert!(validate_peer_url("ws://:3133").is_err(), "缺主机");
+        assert!(validate_peer_url("ws://example.com:notaport").is_err());
+    }
 }

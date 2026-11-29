@@ -94,6 +94,10 @@ async fn render_tool_catalog() -> String {
     // frontmatter 也在生成范围内：ProDoc 文档图靠它把本文件摆上画布，
     // 手写一份再让测试比对两处，等于凭空多一个漂移点。
     out.push_str("---\n");
+    // `prodoc: true` 也是生成范围的一部分（2026-11）：文档群每篇都带这个
+    // 标记才能被 ProDoc 自动识别，而本文件由测试生成——生成器漏掉它，
+    // 下一次 `UPDATE_DOCS=1` 就会把这篇从文档图上抹掉，且**测试会红**。
+    out.push_str("prodoc: true\n");
     out.push_str("id: tool-catalog\n");
     out.push_str("title: \"内置工具目录\"\n");
     out.push_str("group: Core\n");

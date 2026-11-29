@@ -10,7 +10,7 @@
 //! push(catalog, agent_module_skills::module(version, skills_host, gate))?;
 //! ```
 //!
-//! 于���"哪个模块需要宿主的什么"这件事，**住在组合根里**——新增一个模块要改
+//! 关于"哪个模块需要宿主的什么"这件事，**住在组合根里**——新增一个模块要改
 //! 三个地方（目录、参数组装、门控闭包），而模块自己反而不知道自己需要什么。
 //!
 //! 现在反过来：模块在 `mount` 里按**自己声明的键**解析（`MountContext::require`），
@@ -561,6 +561,12 @@ pub(crate) fn gating_from_module_event(
 /// 面板侧只把 `ModuleEvent` 当**展示日志**（`state.ts` 的 `ModuleEvent` 分支
 /// 只 push 进 `moduleEvents`），不会解包成业务事件——所以这类事件必须由宿主
 /// 直接以**原生 `BackendEvent`** 送出去，包成 `ModuleEvent` 一样坏。
+///
+/// `Passthrough` 比另两个变体大得多（`BackendEvent` ≈ 288 字节）。这里**不装箱**：
+/// 该枚举每条工作区事件构造一次、随即被 `match` 消费，栈上多 288 字节换来
+/// 一次堆分配与一层解引用——盒子只会更贵。clippy 的告警在这种"短命、单次
+/// 消费"的场合是误报，明确豁免并写下理由（而不是让 `-D warnings` 失效）。
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum WorkspaceEventOutcome {
     /// 不是工作区事件：调用方继续走默认的 `ModuleEvent` 透传。
     NotMine,

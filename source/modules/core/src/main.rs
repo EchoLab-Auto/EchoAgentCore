@@ -426,6 +426,57 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         warn!("联邦缺省合并已回退为独立监听：{reason}");
     }
 
+    // ── 明文链路的启动期可见性（2026-11 安全审计 C1）───────────────────
+    //
+    // 本版本的联邦链路是**明文 WS**（`tokio-tungstenite` 未启用 TLS 后端），
+    // peer 令牌与全部工具调用内容在网络上可被被动嗅探。这不是能靠一行代码
+    // 修掉的问题（要引 TLS 依赖并设计证书信任），但**必须让运维看见**：
+    // 此前它只在一条模块内部注释里写着，部署完不会有任何提示。
+    //
+    // 两条告警分治：
+    //   ① 配了 wss:// 的 peer —— 本版本永远连不上（保存时已拒绝，这里兜住
+    //      手改配置文件的老数据）；
+    //   ② 联邦监听在非回环地址 —— 明文面暴露在网络。
+    if let Some(listen) = fed_listen_effective.as_deref() {
+        let listen = listen.trim();
+        let loopback = listen.starts_with("127.")
+            || listen.starts_with("[::1]")
+            || listen.starts_with("localhost");
+        if !listen.is_empty() && !loopback {
+            warn!(
+                target: "federation",
+                %listen,
+                "联邦链路是明文 WS（未编译 TLS 后端）：同网络内可嗅探 peer 令牌与工具调用内容。\
+                 请置于 WireGuard / SSH 隧道或 TLS 反向代理之后；仅本机使用则显式 `listen = \"127.0.0.1:3133\"`"
+            );
+        }
+    }
+    // M5（2026-11 安全审计）：`allow_queries = ["*"]` 的字面是"允许全部只读
+    // 查询"，实际还会**豁免文件系统沙箱**（对端可读本机任意路径）。这个耦合
+    // 藏在 `ExecutorPolicy::is_full_access` 里，光看配置根本看不出来——所以在
+    // 生效的那一刻点名。
+    for (name, peer) in &cfg.federation.peers {
+        if peer.allow_queries.iter().any(|q| q.trim() == "*") {
+            warn!(
+                target: "federation",
+                peer = %name,
+                "该 peer 的 allow_queries 含 \"*\"：除放行全部查询外，还会豁免文件系统沙箱\
+                 （对端可读本机任意可读路径）。只需查询能力时请显式列出种类名\
+                 （session_snapshot / workspace_files / workspace_git_status / browse_directories）"
+            );
+        }
+    }
+    for (name, peer) in &cfg.federation.peers {
+        if peer.url.trim().starts_with("wss://") {
+            warn!(
+                target: "federation",
+                peer = %name, url = %peer.url,
+                "该 peer 配置为 wss:// 但本版本未编译 TLS 后端——链路永远连不上。\
+                 改用 ws://（隧道/反向代理内）或删除该 peer"
+            );
+        }
+    }
+
     // ---- federation link（工具路由 / 远程委派 / 只读查询均已接线）----
     // 联邦**无独立开关**：零配置**缺省合并至管理地址**（保守场景回退
     // `0.0.0.0:3133`，见 plan_federation_listen；显式 `listen = ""` 才

@@ -255,14 +255,39 @@ pub struct ExecutorPolicy {
 }
 
 impl ExecutorPolicy {
-    /// 满权限策略（`*` 全部工具/查询 + 接受委派）——邀请配对提升时的
-    /// **默认值**（2026-10）：邀请串本身即一次性凭证，接收方按互信对待
-    /// （与「SSH 免密」同语义）；提升后落配置、可在 Panel 按需收紧。
+    /// 满权限策略（`*` 全部工具 + `*` 全部查询 + 接受委派）。
+    ///
+    /// **不再是配对提升的默认值**（2026-11 安全审计 C2）：`allow_queries = ["*"]`
+    /// 会连带豁免文件系统沙箱（见 [`Self::is_full_access`]），等价于把本机任意
+    /// 可读路径交给对端。而邀请串是一张会进聊天记录、截图、shell 历史的 URL，
+    /// 不该是这种权限的载体。现在只有**显式**配置（Panel 里改 peer 策略 / 手写
+    /// `modules.toml`）才用它；配对默认改用 [`Self::paired`]。
     pub fn full() -> Self {
         Self {
             allow_tools: vec!["*".into()],
             require_confirm: Vec::new(),
             allow_queries: vec!["*".into()],
+            allow_subagent: true,
+        }
+    }
+
+    /// 配对提升的默认策略（2026-11 安全审计 C2）：**能干活，但不能越界**。
+    ///
+    /// - `allow_tools = ["*"]`：对端可调用本机声明了 `remote_capable` 的工具
+    ///   （执行端仍按 `path_arguments` 把路径夹在工作区根内）；
+    /// - `allow_queries` **为空**：`node_status` / `api_profiles` 恒允许（见
+    ///   [`Self::query_allowed`]），会话快照 / 文件浏览 / git 状态需显式开启；
+    /// - `allow_subagent = true`：跨机委派是联邦的主要用途，保留；
+    /// - 因 `allow_queries` 不含 `*`，`is_full_access()` 为 false → **文件系统
+    ///   沙箱生效**（这正是与 [`Self::full`] 的关键差别）。
+    ///
+    /// 需要完全互信（「SSH 免密」）时，配对完成后由人显式改配置：这是刻意的
+    /// ——提权应当是一次看得见的编辑，而不是一次点击邀请串。
+    pub fn paired() -> Self {
+        Self {
+            allow_tools: vec!["*".into()],
+            require_confirm: Vec::new(),
+            allow_queries: Vec::new(),
             allow_subagent: true,
         }
     }
@@ -286,10 +311,25 @@ impl ExecutorPolicy {
         self.allow_queries.iter().any(|q| q == "*" || q == key)
     }
 
-    /// 是否完全开放（`*` 全权）：执行端据此豁免文件系统沙箱（Invoke
-    /// 文件工具的工作区根裁决 + WorkspaceFiles/GitStatus 的目录
-    /// canonical 校验）——`allow_queries = ["*"]` 即「SSH 免密」语义，
-    /// 对端可访问本机任意可读路径（2026-10 设计演进，用户要求）。
+    /// 是否完全开放（`*` 全权）：执行端据此豁免**文件系统沙箱**。
+    ///
+    /// ## 判据只看 `allow_queries`，但影响范围远大于「查询」
+    ///
+    /// 这是个容易误读的耦合，2026-11 安全审计 M5 单独标记它：
+    ///
+    /// - 字面语义：`allow_queries` 是「允许哪些只读查询」；
+    /// - 实际语义：含 `*` 时**同时**豁免两类文件系统裁决——
+    ///   ① `Invoke` 里文件工具的路径参数（`Tool::path_arguments` 声明的工作区
+    ///   根校验，见 [`InvokeRouter`] 的沙箱分支）；
+    ///   ② `WorkspaceFiles` / `WorkspaceGitStatus` 的目录 canonical 校验。
+    ///
+    /// 所以「我只想让它查一下工作区文件」若写成 `allow_queries = ["*"]`，拿到
+    /// 的是「对端可读本机任意路径」——比预期大一个量级。想只要查询、不要
+    /// 越界读取，就**显式列出**种类名（`["workspace_files"]` 等）。
+    ///
+    /// 想要完整的「SSH 免密」语义时才用 `*`（配对默认已不再给，见
+    /// [`ExecutorPolicy::paired`]）。启动时对每个 `*` 的 peer 打一条 warn，
+    /// 让这件事在配置生效那一刻就可见，而不是等出事回看代码。
     pub fn is_full_access(&self) -> bool {
         self.allow_queries.iter().any(|q| q == "*")
     }
@@ -1736,6 +1776,37 @@ mod tests {
             ),
             "full-access peer must bypass sandbox: {reply:?}"
         );
+    }
+
+    /// 配对默认策略（2026-11 安全审计 C2）：能干活，但**不**豁免文件系统沙箱。
+    ///
+    /// 这条不变量值得单独钉住：`paired()` 与 `full()` 的唯一差别是
+    /// `allow_queries`，而那个字段同时控制「敏感查询」与「沙箱豁免」两件事
+    /// （见 `is_full_access`）。某天有人"顺手"给配对默认补上 `*` 好让远程
+    /// 文件浏览开箱可用，这个测试会立刻红。
+    #[test]
+    fn paired_policy_is_not_full_access() {
+        use crate::QueryKind;
+        let paired = ExecutorPolicy::paired();
+        // 工具全开、接受委派：联邦的主用途不能因收紧而失效。
+        assert_eq!(paired.allow_tools, vec!["*".to_string()]);
+        assert!(paired.allow_subagent);
+        // 但**不是**完全开放 → 执行端仍夹工作区根（这条是关键）。
+        assert!(
+            !paired.is_full_access(),
+            "配对默认不得豁免文件系统沙箱（C2）"
+        );
+        // 无害遥测与脱敏元数据恒允许：分布式 provider 发现开箱可用。
+        assert!(paired.query_allowed(QueryKind::NodeStatus));
+        assert!(paired.query_allowed(QueryKind::ApiProfiles));
+        // 会话内容与文件系统浏览需显式开启。
+        assert!(!paired.query_allowed(QueryKind::SessionSnapshot));
+        assert!(!paired.query_allowed(QueryKind::WorkspaceFiles));
+        assert!(!paired.query_allowed(QueryKind::WorkspaceGitStatus));
+        assert!(!paired.query_allowed(QueryKind::BrowseDirectories));
+
+        // `full()` 保留给显式提权，语义不变。
+        assert!(ExecutorPolicy::full().is_full_access());
     }
 
     #[test]
