@@ -33,7 +33,9 @@ pub use frame::{
     SessionImportAckFrame, SessionImportFrame, SessionImportResultFrame, SubagentEventFrame,
     SubagentSpawnRequest, SubagentStatus, PROTOCOL_VERSION,
 };
+pub use connection::tls::{normalize_fingerprint, TlsError, TlsMaterial};
 pub use link::{bearer_request, Federation, LinkEvent, LinkHandle, PeerConfig, PeerInfo};
+pub use connection::link::FederationTls;
 pub use panel::{PanelAccess, PanelGate, PanelIdentity};
 pub use ports::FederationAdmin;
 pub use ports::{

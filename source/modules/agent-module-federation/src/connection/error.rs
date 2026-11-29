@@ -51,6 +51,29 @@ pub enum FederationError {
     #[error("federation write timed out ({secs}s) — peer not reading")]
     WriteTimeout { secs: u64 },
 
+    /// TLS 层错误（证书不匹配、握手失败、对端不受信）。
+    #[error("tls error: {0}")]
+    Tls(String),
+
+    /// 本端启用了 TLS，但该 peer 的地址是明文 `ws://`（**不降级**）。
+    ///
+    /// 单独成一个变体而不是拼字符串：面板诊断里要能区分「网络不通」与
+    /// 「配置违反策略」——后者改配置即可，前者要排查网络。
+    #[error("peer {peer} uses plaintext {url} but this node requires TLS (wss://)")]
+    TlsRequired { peer: String, url: String },
+
+    /// 该 peer 是 `wss://`，但本端没有配置 TLS（无身份、无信任根）。
+    #[error("peer {peer} requires TLS ({url}) but [federation.tls] is not configured")]
+    TlsNotConfigured { peer: String, url: String },
+
+    /// 对端证书指纹与配置的 pin 不一致（2026-11 安全审计 H3）。
+    #[error("peer {peer} certificate fingerprint mismatch: pinned {pinned}, got {presented}")]
+    PinMismatch {
+        peer: String,
+        pinned: String,
+        presented: String,
+    },
+
     /// 入站并发已达上限，本次连接被直接拒绝（2026-11 安全审计 M1）。
     ///
     /// 不排队：排队的连接同样占着内存，而这类洪泛多半来自端口扫描——明确

@@ -15,6 +15,14 @@ echo-defs = { workspace = true }
 serde.workspace = true
 thiserror.workspace = true
 tokio-tungstenite.workspace = true
+# TLS（2026-11 安全审计 C1）：联邦链路的机密性与对端身份。
+# `rustls` 用于自建 ClientConfig/ServerConfig（不是"用默认"），`tokio-rustls`
+# 负责把 TcpStream 包成 TLS 流，`rustls-pemfile` 读 PEM。
+rustls.workspace = true
+rustls-pemfile.workspace = true
+tokio-rustls.workspace = true
+sha2.workspace = true
+hex.workspace = true
 futures-util.workspace = true
 base64.workspace = true
 uuid.workspace = true

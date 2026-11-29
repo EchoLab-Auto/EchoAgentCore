@@ -64,6 +64,12 @@ pub trait FederationAdminHost: Send + Sync {
     /// 端口合并模式下的管理面令牌（`None` = 独立模式，无此校验）。
     fn merged_management_token(&self) -> Option<String>;
 
+    /// 本机是否启用了联邦 TLS（`[federation.tls]` 生效）。
+    ///
+    /// 保存 peer 时据此判地址 scheme：**不降级**——启用 TLS 后明文 peer 直接
+    /// 拒存，没启用 TLS 时 `wss://` 也拒存（没有身份可出示）。
+    fn tls_active(&self) -> bool;
+
     /// 本机联邦监听地址（`""` = 不监听 → 邀请不可用）。
     fn listen(&self) -> String;
 
@@ -187,31 +193,42 @@ pub fn validate_token_unique<'a>(
 /// 坏地址保存成功但 dial 反复失败（此前只有 debug 日志），面板看不出配置
 /// 错误——所以保存时就拒绝（2026-10 审计 P1-4）。
 ///
-/// ## `wss://` 显式拒绝（2026-11 安全审计 C1）
+/// ## scheme 与本地 TLS 配置必须一致（2026-11 安全审计 C1）
 ///
-/// 此前 `wss://` 能通过校验，但运行期**一定连不上**：本 crate 用的
-/// `tokio-tungstenite` 没有启用任何 TLS 后端（`Cargo.toml` 里是裸
-/// `tokio-tungstenite = "0.24"`，`connect_async` 只会走明文），连出时会直接
-/// 握手失败。这种「校验放行、运行必败」是最差的一种：运维照着文档写 wss，
-/// 得到的是"peer 配了但一直离线"，而不是一句明确的不支持。
+/// 两条对称的错误：
 ///
-/// 所以这里直接拒绝，并把可用的替代说清楚（隧道 / 反向代理 / 内网）。
-pub fn validate_peer_url(url: &str) -> Result<(), String> {
+/// - **启用 TLS 后仍写 `ws://`** → 拒绝。加密不能由 peer 地址决定，否则攻击者
+///   只要让对端写明文即可；这叫降级通道，等于没加密。
+/// - **未配置 TLS 却写 `wss://`** → 拒绝。此前这种地址能存进去、但运行期必然
+///   握手失败（当时没编 TLS 后端），运维看到的是"配了 peer 却一直离线"——
+///   校验放行、运行必败是最差的一种失败方式。
+///
+/// 现在的 TLS 是真支持的（`connection::tls`），所以这里只做**一致性**判定，
+/// 不再"一律拒绝 wss"。
+pub fn validate_peer_url(url: &str, tls_active: bool) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {
         return Ok(());
     }
-    if url.starts_with("wss://") {
+    let secure = url.starts_with("wss://");
+    if secure && !tls_active {
         return Err(format!(
-            "本版本不支持 wss://（联邦链路是明文 WS，未编译 TLS 后端）：{url}\n\
-             替代方案：① 在 WireGuard / SSH 隧道内用 ws://；\
-             ② 前面挂一层带 TLS 的反向代理（nginx/caddy）终结 TLS，peer 之间仍写 ws://；\
-             ③ 只在内网/回环地址上互联。"
+            "peer 是 wss://，但本机没有配置 [federation.tls]（没有身份证书可出示）：{url}\n\
+             要么补上 [federation.tls] 的 cert/key/ca，要么把地址改成 ws://\
+             （明文，只应在隧道或内网里用）。"
         ));
     }
-    let rest = url.strip_prefix("ws://").ok_or_else(|| {
-        format!("联邦 peer 地址必须以 ws:// 开头（空 = 仅接受连入；本版本不支持 wss://）：{url}")
-    })?;
+    if !secure && tls_active {
+        // 不降级（2026-11 C1）：本机一旦启用 TLS，明文 peer 就是"给攻击者留的
+        // 那条路"——加密与否不能由对端地址决定。
+        return Err(format!(
+            "本机已启用 [federation.tls]，peer 必须使用 wss://（不接受明文 ws://）：{url}"
+        ));
+    }
+    let rest = url
+        .strip_prefix("wss://")
+        .or_else(|| url.strip_prefix("ws://"))
+        .ok_or_else(|| format!("联邦 peer 地址必须以 ws:// 或 wss:// 开头（空 = 仅接受连入）：{url}"))?;
     let hostport = rest.split('/').next().unwrap_or("");
     let (host, port) = hostport
         .rsplit_once(':')
@@ -380,7 +397,7 @@ async fn save_peer(
     let existing = peers.iter().find(|p| p.name == name);
     let token = resolve_token(&peer.token, existing)?;
     validate_token_not_management(&token, host.merged_management_token().as_deref())?;
-    validate_peer_url(&peer.url)?;
+    validate_peer_url(&peer.url, host.tls_active())?;
     validate_token_unique(&name, &token, peers.iter())?;
 
     host.apply_peer(PeerSave {
@@ -408,7 +425,14 @@ async fn create_invite(host: &dyn FederationAdminHost) -> Result<String, String>
         );
     };
     let token = crate::generate_token();
-    let invite = crate::encode_invite(&host_port, &token, host.node_name().as_deref());
+    // scheme 随本端 TLS 策略（2026-11 C1）：启用 TLS 时生成 `echofeds://`，
+    // 对端解码得到 `wss://`——否则对端会配一个必然被我们拒绝的明文 peer。
+    let invite = crate::encode_invite(
+        &host_port,
+        &token,
+        host.node_name().as_deref(),
+        host.tls_active(),
+    );
     let placeholder = invite_placeholder(&token);
     let stale = host.register_invite(&placeholder, &token).await;
     if !stale.is_empty() {
@@ -427,30 +451,38 @@ mod url_shape_tests {
 
     #[test]
     fn accepts_plain_ws_and_empty() {
-        assert!(validate_peer_url("").is_ok(), "空 = 仅接受连入");
-        assert!(validate_peer_url("ws://10.0.0.5:3133").is_ok());
-        assert!(validate_peer_url(" ws://example.com:3133 ").is_ok());
+        assert!(validate_peer_url("", false).is_ok(), "空 = 仅接受连入");
+        assert!(validate_peer_url("ws://10.0.0.5:3133", false).is_ok());
+        assert!(validate_peer_url(" ws://example.com:3133 ", false).is_ok());
     }
 
-    /// 2026-11 安全审计 C1：`wss://` **不能**保存成功。
-    ///
-    /// 此前它通过校验但运行期必然握手失败（无 TLS 后端），运维看到的是
-    /// "配了 peer 却一直离线"。这里断言两件事：被拒、且错误文案给出可用的
-    /// 替代方案（否则用户只会换个地址瞎试）。
+    /// 启用 TLS 后 `wss://` 才是合法地址（2026-11 C1：TLS 已真支持）。
     #[test]
-    fn rejects_wss_with_actionable_message() {
-        let error = validate_peer_url("wss://gpu.example.com:3133")
-            .expect_err("wss:// 必须在校验阶段被拒绝（运行期连不上）");
-        assert!(error.contains("不支持 wss://"), "{error}");
-        assert!(error.contains("WireGuard") || error.contains("反向代理"), "{error}");
-        assert!(error.contains("不支持 wss://") && error.contains("ws://"), "{error}");
+    fn accepts_wss_only_when_tls_active() {
+        assert!(validate_peer_url("wss://gpu.example.com:3133", true).is_ok());
+
+        let error = validate_peer_url("wss://gpu.example.com:3133", false)
+            .expect_err("未配置 TLS 时 wss:// 必须被拒（没有身份可出示）");
+        assert!(error.contains("[federation.tls]"), "{error}");
+    }
+
+    /// 不降级：启用 TLS 后明文 peer 拒存。
+    ///
+    /// 这一条是整个 TLS 设计的正确性前提——留一条明文通道，攻击者只要让对端
+    /// 走那条即可，加密就白做了。
+    #[test]
+    fn rejects_plaintext_when_tls_active() {
+        let error = validate_peer_url("ws://10.0.0.5:3133", true)
+            .expect_err("启用 TLS 后不得接受明文 peer（不降级）");
+        assert!(error.contains("wss://"), "{error}");
+        assert!(error.contains("不接受明文"), "{error}");
     }
 
     #[test]
     fn rejects_malformed_addresses() {
-        assert!(validate_peer_url("http://example.com:3133").is_err());
-        assert!(validate_peer_url("ws://example.com").is_err(), "缺端口");
-        assert!(validate_peer_url("ws://:3133").is_err(), "缺主机");
-        assert!(validate_peer_url("ws://example.com:notaport").is_err());
+        assert!(validate_peer_url("http://example.com:3133", false).is_err());
+        assert!(validate_peer_url("ws://example.com", false).is_err(), "缺端口");
+        assert!(validate_peer_url("ws://:3133", false).is_err(), "缺主机");
+        assert!(validate_peer_url("ws://example.com:notaport", false).is_err());
     }
 }

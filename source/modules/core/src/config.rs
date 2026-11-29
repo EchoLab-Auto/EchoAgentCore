@@ -375,6 +375,32 @@ pub struct FederationSection {
     pub panel_access: String,
     /// 静态对等节点表。
     pub peers: std::collections::BTreeMap<String, FederationPeerSection>,
+    /// 链路 TLS（2026-11 安全审计 C1）。**给了就只用 TLS**：入站拒绝明文、
+    /// 出站 peer 必须 `wss://`——不做降级。
+    ///
+    /// 不给 = 明文链路（启动时会有 warn 提醒"同网络可嗅探令牌"）。
+    pub tls: Option<FederationTlsSection>,
+}
+
+/// `[federation.tls]` —— 本节点的链路身份与信任根（mTLS）。
+///
+/// 三件事一起成立才有意义：
+///
+/// | 项 | 作用 | 缺了会怎样 |
+/// |---|---|---|
+/// | `cert` + `key` | 本端身份（对端据此验我们） | 无法出示身份，握手必失败 |
+/// | `ca` | 信任根（我们据此验对端） | 谁都能连/我们连谁都算成功 |
+///
+/// **两端对称**：同一份 CA 既签服务端也签客户端证书。这是有意的——联邦是
+/// 对等网络，没有"服务器/客户端"之分。
+#[derive(Debug, Clone, Deserialize)]
+pub struct FederationTlsSection {
+    /// 本端证书链（PEM；叶证书在前）。
+    pub cert: String,
+    /// 本端私钥（PEM，PKCS#8/PKCS#1/SEC1）。
+    pub key: String,
+    /// 信任根（PEM，可含多张）。对端证书必须由它签。
+    pub ca: String,
 }
 
 impl Default for FederationSection {
@@ -387,6 +413,7 @@ impl Default for FederationSection {
             panel_keys: Vec::new(),
             panel_access: "off".into(),
             peers: std::collections::BTreeMap::new(),
+            tls: None,
         }
     }
 }
@@ -419,6 +446,18 @@ pub struct FederationPeerSection {
     /// session_snapshot / workspace_files 需显式开启（会话内容敏感）。
     #[serde(default)]
     pub allow_queries: Vec<String>,
+    /// 对端证书的 SHA-256 指纹（2026-11 安全审计 H3，可选）。
+    ///
+    /// 接受 `openssl x509 -fingerprint -sha256` 的原样输出（大写 + 冒号，
+    /// 内部会规范化）。配了它之后：握手完成即比对对端**实际出示**的证书，
+    /// 不一致直接断链。
+    ///
+    /// 为什么在 mTLS 之外还要这一层：mTLS 验的是"这张证书由我们的 CA 签发"，
+    /// 而"我能签发"与"这张就是那一张"不是一回事——私有 CA 的签发面一旦被
+    /// 滥用（或换了证书没通知），链验证会通过而 pin 会拦住。它同时给出
+    /// "对端换了证书"这个**可观测**的事实。
+    #[serde(default)]
+    pub pin: Option<String>,
 }
 
 impl CoreConfig {

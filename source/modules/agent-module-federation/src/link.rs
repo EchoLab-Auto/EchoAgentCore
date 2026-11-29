@@ -129,8 +129,28 @@ impl Federation {
         event_tx: mpsc::Sender<LinkEvent>,
         shutdown: watch::Sender<bool>,
     ) -> Arc<Self> {
+        Self::new_with_tls(
+            node_id, node_name, caps, peers, advertise, event_tx, shutdown, None,
+        )
+    }
+
+    /// 同上，带链路 TLS（2026-11 安全审计 C1）。
+    ///
+    /// `tls = Some` 时**没有明文通道**：入站只接受 TLS、出站只拨 `wss://`。
+    /// 这是这块机制的正确性前提——留一条明文通道，加密就白做了。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_tls(
+        node_id: String,
+        node_name: Option<String>,
+        caps: NodeCaps,
+        peers: Vec<PeerConfig>,
+        advertise: Option<String>,
+        event_tx: mpsc::Sender<LinkEvent>,
+        shutdown: watch::Sender<bool>,
+        tls: Option<Arc<fabric::FederationTls>>,
+    ) -> Arc<Self> {
         let (inner_tx, mut inner_rx) = mpsc::channel(256);
-        let inner = fabric::Federation::new(
+        let inner = fabric::Federation::new_with_tls(
             node_id,
             node_name,
             env!("CARGO_PKG_VERSION").to_string(),
@@ -139,6 +159,7 @@ impl Federation {
             advertise,
             inner_tx,
             shutdown,
+            tls,
         );
         let fed = Arc::new(Self {
             inner,
@@ -257,6 +278,11 @@ impl Federation {
 
     pub async fn add_peer(self: &Arc<Self>, peer: PeerConfig) {
         self.inner.add_peer(peer).await;
+    }
+
+    /// 钉住某 peer 的证书指纹（2026-11 H3；不匹配即断链）。
+    pub async fn set_peer_pin(&self, peer: &str, fingerprint: &str) {
+        self.inner.set_peer_pin(peer, fingerprint).await;
     }
 
     pub fn has_peer_token_sync(&self, token: &str) -> bool {

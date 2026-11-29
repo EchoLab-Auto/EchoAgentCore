@@ -82,7 +82,7 @@ agent-module-shell = { path = "source/modules/agent-module-shell" }
 agent-module-subagent = { git = "https://github.com/EchoLab-Auto/agent-module-subagent", branch = "main" }
 # 工作区会话模块已迁出为独立仓库 agent-module-workspace（业务逻辑全在那边，
 # Core 只做通用接线）；crate 名保持 agent-module-workspace 不变。
-agent-module-workspace = { git = "https://github.com/EchoLab-Auto/agent-module-workspace", rev = "e0a6e33" }
+agent-module-workspace = { git = "https://github.com/EchoLab-Auto/agent-module-workspace", rev = "390cadf" }
 agent-module-management = { package = "agent-module-management", path = "source/modules/agent-module-management" }
 agent-module-panel = { git = "https://github.com/EchoLab-Auto/EchoAgentPanel", rev = "b5eb646a89ba002e61516b45d455e849b0ae75f0" }
 agent-module-session = { path = "source/modules/agent-module-session" }
@@ -102,7 +102,16 @@ agent-module-tools = { path = "source/modules/agent-module-tools" }
 # async runtime
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
-tokio-tungstenite = "0.24"
+# TLS 后端随 workspace 统一开启（2026-11 安全审计 C1）：联邦链路要能走 wss://。
+# 只开 `rustls` 一族（不用 native-tls），并带 `webpki-roots` 作为**兜底**信任根
+# ——真实部署用 `[federation.tls] ca` 指定的自有 CA，webpki 只在没配 CA 时兜底。
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+tokio-rustls = "0.26"
+# 证书指纹（对端身份 pinning）用得到的哈希与十六进制编码；
+# `sha2` 已在表里（上面），`hex` 补一条。
+hex = "0.4"
 
 # serialization
 serde = { version = "1", features = ["derive"] }

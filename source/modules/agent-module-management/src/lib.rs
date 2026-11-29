@@ -642,36 +642,24 @@ async fn accept_standalone_ws(
     agent_module_federation::PanelAccess,
 )> {
     use agent_module_federation::PanelAccess as Level;
-    // 独立监听：没有令牌时也要能观测 `Host`（升级回调是唯一的时机——升级
-    // 完成后握手头就没了），所以空/非空令牌两条路径都走带回调的升级。
     let access_token = access_token.to_string();
-    let observe = move |request: &tokio_tungstenite::tungstenite::handshake::server::Request| {
-        if let Some(federation) = observer.as_ref() {
-            if let Some(host) = request.headers().get("host").and_then(|v| v.to_str().ok()) {
-                federation.note_observed_host_sync(host);
-            }
-        }
-    };
     // 命中的权限级别由升级回调写入（与合并模式同款：回调是同步且 'static，
     // 结果只能经共享槽位带回）。
     let level_out = Arc::new(std::sync::Mutex::new(Level::Admin));
     let level_out2 = level_out.clone();
     let panel_source2 = panel_source.clone();
+    let observer2 = observer.clone();
     let ws = tokio_tungstenite::accept_hdr_async_with_config(
         stream,
         move |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-            observe(request);
-            let presented = request
-                .headers()
-                .get("authorization")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "))
-                .unwrap_or("");
-            let level = if !access_token.is_empty() && constant_time_eq(presented, &access_token) {
+            // 严格解析（2026-11 审计 M2）：三处入口共用同一份解析器。
+            let presented = agent_module_federation::connection::auth::bearer_from_request(request)
+                .unwrap_or_default();
+            let level = if !access_token.is_empty() && constant_time_eq(&presented, &access_token) {
                 Level::Admin
             } else if let Some(level) = panel_source2
                 .as_ref()
-                .and_then(|fed| fed.panel_gate_sync(presented))
+                .and_then(|fed| fed.panel_gate_sync(&presented))
             {
                 level
             } else if access_token.is_empty() {
@@ -680,6 +668,15 @@ async fn accept_standalone_ws(
             } else {
                 return Err(unauthorized_response());
             };
+            // 观测地址**只在认证通过后**记录（2026-11 审计 M2 / 与 H1 同一类
+            // 缺陷）：这个池子会被「生成邀请串」当作对外宣告地址，若在认证前
+            // 写入，任何能连上端口的人都能用伪造的 `Host` 头把邀请串导到自己的
+            // 域名——受害者是主动连过去的那一方。
+            if let Some(host) = request.headers().get("host").and_then(|v| v.to_str().ok()) {
+                if let Some(federation) = observer2.as_ref() {
+                    federation.note_observed_host_sync(host);
+                }
+            }
             *level_out2
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = level;
@@ -714,30 +711,35 @@ async fn accept_merged_ws(
     let ws = tokio_tungstenite::accept_hdr_async_with_config(
         stream,
         move |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-            // 观测地址（2026-11）：客户端连本机用的 `Host` 就是「它眼中的
-            // 我」——邀请串优先用它（手工 advertise 常停在过期内网 IP）。
-            if let Some(host) = request.headers().get("host").and_then(|v| v.to_str().ok()) {
-                federation.note_observed_host_sync(host);
-            }
-            let presented = request
-                .headers()
-                .get("authorization")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "))
-                .unwrap_or("");
+            // 严格解析（2026-11 审计 M2）：管理面与联邦端口合并时，这条头
+            // 决定"你是管理面 / 联邦链路 / Panel"——三者的权限差别极大，
+            // 而"取第一个 Authorization 头"与"取最后一个"的差异正是头走私的
+            // 利用面。所以：恰好一个头、scheme 大小写不敏感、token 无空白。
+            let presented = agent_module_federation::connection::auth::bearer_from_request(request)
+                .unwrap_or_default();
             match classify_token(
-                presented,
+                &presented,
                 &management_token,
                 |t| federation.has_peer_token_sync(t),
                 |t| federation.panel_gate_sync(t),
             ) {
                 Some(role) => {
+                    // 观测地址（2026-11）：客户端连本机用的 `Host` 就是「它
+                    // 眼中的我」——邀请串优先用它。**只在认证通过后记录**：
+                    // 这个池子决定邀请串指向哪里，认证前写入等于让任何能连上
+                    // 端口的人伪造 `Host` 把邀请导到自己的域名（审计 M2，与
+                    // 联邦入站的 H1 是同一类缺陷）。
+                    if let Some(host) =
+                        request.headers().get("host").and_then(|v| v.to_str().ok())
+                    {
+                        federation.note_observed_host_sync(host);
+                    }
                     *role_out2
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(role);
                     *token_out2
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = presented.to_string();
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = presented;
                     Ok(response)
                 }
                 None => Err(unauthorized_response()),

@@ -728,3 +728,181 @@ async fn unauthenticated_host_header_does_not_poison_observed_address() {
         "认证通过后仍应记录观测地址（NAT/端口映射下的真实对外地址）"
     );
 }
+
+// ── TLS 链路（2026-11 安全审计 C1 / H3）─────────────────────────────────
+
+fn tls_material() -> std::sync::Arc<agent_module_federation::FederationTls> {
+    let dir = format!("{}/tests/fixtures/tls", env!("CARGO_MANIFEST_DIR"));
+    let material = agent_module_federation::TlsMaterial::load(
+        &format!("{dir}/server.pem"),
+        &format!("{dir}/server.key"),
+        &format!("{dir}/ca.pem"),
+    )
+    .expect("fixture TLS 材料应当可用");
+    std::sync::Arc::new(agent_module_federation::FederationTls::new(material).expect("TLS 运行时"))
+}
+
+/// mTLS 两端握手成功：链路 Up 且能互发帧。
+///
+/// 这条测试的价值在于它**同时**覆盖了那些单测覆盖不到的东西：服务端用
+/// `WebPkiClientVerifier` 要求客户端证书、客户端用同一份 CA 验服务端、
+/// 以及 `wss://` 的 dial 路径（`Connector::Rustls`）。任一环配错，握手就会
+/// 失败——这正是它要防的回归。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_nodes_handshake_with_mutual_certs() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // 证书 SAN 里有 `localhost`，所以 URL 用它（用 127.0.0.1 会因 SAN 不匹配失败）。
+    let addr = format!("wss://localhost:{port}");
+    let (b_events, mut b_rx) = mpsc::channel::<LinkEvent>(16);
+    let (a_events, mut a_rx) = mpsc::channel::<LinkEvent>(16);
+    let (sd_a, sd_b) = shutdown_pair();
+
+    let fed_b = Federation::new_with_tls(
+        "node-tls-b".into(),
+        None,
+        NodeCaps::default(),
+        peers(&[("a", "", "tls-token")]),
+        None,
+        b_events,
+        sd_b.clone(),
+        Some(tls_material()),
+    );
+    tokio::spawn({
+        let fed = fed_b.clone();
+        async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let fed = fed.clone();
+                tokio::spawn(async move { fed.accept_one_pub(stream).await });
+            }
+        }
+    });
+
+    let fed_a = Federation::new_with_tls(
+        "node-tls-a".into(),
+        None,
+        NodeCaps::default(),
+        peers(&[("b", &addr, "tls-token")]),
+        None,
+        a_events,
+        sd_a.clone(),
+        Some(tls_material()),
+    );
+    tokio::spawn(async move { fed_a.run(None).await });
+
+    assert!(
+        wait_up_opt(&mut a_rx, Duration::from_secs(10)).await.is_some(),
+        "mTLS 两端应当握手成功"
+    );
+    assert!(wait_up_opt(&mut b_rx, Duration::from_secs(10)).await.is_some());
+
+    let _ = sd_a.send(true);
+    let _ = sd_b.send(true);
+}
+
+/// 启用 TLS 后**明文入站被拒**（不降级）。
+///
+/// 这是 C1 的正确性核心：如果监听端在 TLS 失败后还能退回明文解析，那攻击者
+/// 只要不发起 TLS 就能绕过全部加密。这里用明文客户端连 TLS 监听端，断言
+/// 握手失败、且链路永不 Up。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_listener_rejects_plaintext_client() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (events, mut rx) = mpsc::channel::<LinkEvent>(16);
+    let (sd, _) = shutdown_pair();
+
+    let fed = Federation::new_with_tls(
+        "node-tls-only".into(),
+        None,
+        NodeCaps::default(),
+        peers(&[("a", "", "tls-token")]),
+        None,
+        events,
+        sd.clone(),
+        Some(tls_material()),
+    );
+    tokio::spawn({
+        let fed = fed.clone();
+        async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let fed = fed.clone();
+                tokio::spawn(async move { fed.accept_one_pub(stream).await });
+            }
+        }
+    });
+
+    // 明文客户端（带正确 token——排除"因为 token 错被拒"的解释）。
+    let request =
+        agent_module_federation::bearer_request(&format!("ws://127.0.0.1:{port}"), "tls-token")
+            .unwrap();
+    let outcome = tokio_tungstenite::connect_async(request).await;
+    assert!(
+        outcome.is_err(),
+        "TLS 监听端不得接受明文连接（否则加密可被降级绕过）"
+    );
+    assert!(
+        wait_up_opt(&mut rx, Duration::from_millis(300)).await.is_none(),
+        "明文连接不得建立链路"
+    );
+    let _ = sd.send(true);
+}
+
+/// 启用 TLS 的节点**拒绝以明文连出**（不降级，出站方向）。
+///
+/// 与 `tls_listener_rejects_plaintext_client` 对称：入站不接受明文、出站也
+/// 不发起明文。只堵一侧是没用的——攻击者能让对端把地址写成 `ws://` 即可。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_node_refuses_plaintext_peer() {
+    // 起一个**明文**监听端，并给它配上 TLS（这样它会拒绝明文入站，但这里要
+    // 验的是另一侧：发起方知道自己是 ws:// 后**根本不该拨**）。
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (b_events, _b_rx) = mpsc::channel::<LinkEvent>(16);
+    let (a_events, mut a_rx) = mpsc::channel::<LinkEvent>(16);
+    let (sd_a, sd_b) = shutdown_pair();
+
+    let plain_url = format!("ws://127.0.0.1:{port}");
+    let fed_b = Federation::new(
+        "node-plain-b".into(),
+        None,
+        NodeCaps::default(),
+        peers(&[("a", "", "tok")]),
+        None,
+        b_events,
+        sd_b.clone(),
+    );
+    tokio::spawn({
+        let fed = fed_b.clone();
+        async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let fed = fed.clone();
+                tokio::spawn(async move { fed.accept_one_pub(stream).await });
+            }
+        }
+    });
+
+    let fed_a = Federation::new_with_tls(
+        "node-tls-dial".into(),
+        None,
+        NodeCaps::default(),
+        peers(&[("b", &plain_url, "tok")]),
+        None,
+        a_events,
+        sd_a.clone(),
+        Some(tls_material()),
+    );
+    tokio::spawn(async move { fed_a.run(None).await });
+
+    assert!(
+        wait_up_opt(&mut a_rx, Duration::from_millis(500))
+            .await
+            .is_none(),
+        "启用 TLS 的节点不得以明文连出（ws:// peer 应被判错）"
+    );
+    let _ = sd_a.send(true);
+    let _ = sd_b.send(true);
+}

@@ -105,6 +105,43 @@ where
     }
 }
 
+/// 联邦链路的 TLS 运行时（2026-11 安全审计 C1）。
+///
+/// 构造即完成全部校验（证书/私钥匹配、信任根可用），所以管理器里不需要再
+/// 处理 TLS 配置错误——那类错误必须在**启动期**暴露，而不是等到第一次握手。
+pub struct FederationTls {
+    material: Arc<crate::connection::tls::TlsMaterial>,
+    acceptor: tokio_rustls::TlsAcceptor,
+    client: Arc<rustls::ClientConfig>,
+}
+
+impl FederationTls {
+    pub fn new(
+        material: crate::connection::tls::TlsMaterial,
+    ) -> Result<Self, crate::connection::tls::TlsError> {
+        let server = material.server_config()?;
+        let client = material.client_config()?;
+        Ok(Self {
+            material: Arc::new(material),
+            acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(server)),
+            client: Arc::new(client),
+        })
+    }
+
+    /// 本端证书指纹（日志/诊断用）。
+    pub fn fingerprint(&self) -> &str {
+        self.material.fingerprint()
+    }
+}
+
+impl std::fmt::Debug for FederationTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FederationTls")
+            .field("fingerprint", &self.material.fingerprint())
+            .finish_non_exhaustive()
+    }
+}
+
 /// 一个 peer 的静态配置（`[federation.peers.<name>]`）。
 #[derive(Debug, Clone)]
 pub struct PeerConfig {
@@ -221,6 +258,20 @@ pub struct Federation<A: Frame> {
     /// 也不能借 `&self`——只能把句柄 clone 进闭包。临界区只有几微秒（比较
     /// 一个长度 ≤ 8 的 Vec），不会阻塞运行时。
     observed_hosts: Arc<std::sync::RwLock<Vec<String>>>,
+    /// peer 配置名 → 证书 SHA-256 指纹（2026-11 H3 pinning，可选）。
+    ///
+    /// 配了这个 peer 的 pin 后，握手完成即比对对端实际出示的证书：不一致
+    /// 直接断链。它防的是"私有 CA 签发面被滥用"——链验证通过但证书不是
+    /// 那一张时，pin 是唯一的最后一道。
+    ///
+    /// 与 token 的区别：token 泄露就能冒充，pin 还要求对端持有**私钥**。
+    pins: RwLock<HashMap<String, String>>,
+    /// TLS 运行时（`None` = 明文链路）。一旦是 `Some`：
+    /// - 入站**只**接受 TLS（明文连接在握手第一字节即失败，无降级通道）；
+    /// - 出站 peer 必须 `wss://`（`ws://` 的 peer 直接判错、不拨）。
+    ///
+    /// 「不做降级」是这一整块的正确性前提：有明文通道的加密等于没加密。
+    tls: Option<Arc<FederationTls>>,
     /// 入站连接并发闸门（2026-11 安全审计 M1）：`try_acquire` 不到就拒连，
     /// 不排队——排队只是把内存压力从栈挪到队列里。许可在整条链路的生命周期
     /// 内持有（握手 + 主循环），`Drop` 即归还。
@@ -266,6 +317,28 @@ impl<A: Frame> Federation<A> {
         event_tx: mpsc::Sender<LinkEvent<A>>,
         shutdown: watch::Sender<bool>,
     ) -> Arc<Self> {
+        Self::new_with_tls(
+            node_id, node_name, version, caps, peers, advertise, event_tx, shutdown, None,
+        )
+    }
+
+    /// 同上，但带 TLS 运行时（2026-11 安全审计 C1）。
+    ///
+    /// `tls = Some` 时**没有降级通道**：入站只接受 TLS、出站只拨 `wss://`。
+    /// 这不是"更安全的选项之一"，而是这块机制的正确性前提——留一条明文
+    /// 通道，攻击者只要让对端走那条即可，加密就白做了。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_tls(
+        node_id: String,
+        node_name: Option<String>,
+        version: String,
+        caps: Value,
+        peers: Vec<PeerConfig>,
+        advertise: Option<String>,
+        event_tx: mpsc::Sender<LinkEvent<A>>,
+        shutdown: watch::Sender<bool>,
+        tls: Option<Arc<FederationTls>>,
+    ) -> Arc<Self> {
         let synced_tokens = std::sync::RwLock::new(
             peers
                 .iter()
@@ -282,6 +355,8 @@ impl<A: Frame> Federation<A> {
             peers: RwLock::new(peers),
             synced_tokens,
             observed_hosts: Arc::new(std::sync::RwLock::new(Vec::new())),
+            pins: RwLock::new(HashMap::new()),
+            tls,
             inbound_gate: Arc::new(tokio::sync::Semaphore::new(INBOUND_CAP)),
             links: Arc::new(RwLock::new(HashMap::new())),
             link_generation: std::sync::atomic::AtomicU64::new(0),
@@ -487,11 +562,19 @@ impl<A: Frame> Federation<A> {
     /// 未观测到则用构造期推导值（2026-11：对端据此回拨，地址必须真可达）。
     fn effective_advertise_sync(&self) -> Option<String> {
         let advertise = self.local_advertise.as_deref()?;
+        // scheme 原样保留（2026-11 C1）：这里只换主机名，不能顺手写死 `ws://`
+        // ——启用 TLS 的节点宣告成明文地址，对端学习后会写一个 `ws://` peer，
+        // 而它自己会拒绝那条（不降级），于是"配对成功后永远连不上"。
+        let (scheme, host_port) = if let Some(rest) = advertise.strip_prefix("wss://") {
+            ("wss", rest)
+        } else {
+            ("ws", advertise.strip_prefix("ws://").unwrap_or(advertise))
+        };
         let Some(observed) = self.observed_host_sync() else {
             return self.local_advertise.clone();
         };
-        crate::connection::invite::replace_host(advertise.trim_start_matches("ws://"), &observed)
-            .map(|host_port| format!("ws://{host_port}"))
+        crate::connection::invite::replace_host(host_port, &observed)
+            .map(|host_port| format!("{scheme}://{host_port}"))
             .or_else(|| self.local_advertise.clone())
     }
 
@@ -713,13 +796,11 @@ impl<A: Frame> Federation<A> {
             };
             match tokio::time::timeout(
                 HELLO_TIMEOUT + Duration::from_secs(5),
-                // 与接受侧同一份帧/消息上限（2026-11 M1）：只收紧一侧
-                // 会让"对端发的合法大帧"在本地被判超限而断链。
-                tokio_tungstenite::connect_async_with_config(request, Some(wire_config()), false),
+                self.connect_peer(&peer, request),
             )
             .await
             {
-                Ok(Ok((ws, _))) => {
+                Ok(Ok(ws)) => {
                     let link_token = peer.token.clone();
                     let connected_at = Instant::now();
                     if let Err(e) = self.run_link(ws, Some(peer.clone()), link_token).await {
@@ -798,6 +879,104 @@ impl<A: Frame> Federation<A> {
         self.check_peer(hello)
     }
 
+    /// 设置某个 peer 的证书指纹 pin（2026-11 H3）。
+    ///
+    /// `fingerprint` 接受 `openssl x509 -fingerprint -sha256` 的原样输出
+    /// （大写 + 冒号），内部会规范化——否则运维填对了却"看起来不相等"，
+    /// 会直接放弃使用 pin。
+    pub async fn set_peer_pin(&self, peer: &str, fingerprint: &str) {
+        let normalized = crate::connection::tls::normalize_fingerprint(fingerprint);
+        if normalized.is_empty() {
+            self.pins.write().await.remove(peer);
+        } else {
+            self.pins
+                .write()
+                .await
+                .insert(peer.to_string(), normalized);
+        }
+    }
+
+    /// 校验对端证书指纹（未配 pin = 放行）。
+    async fn verify_pin(
+        &self,
+        peer: &str,
+        presented: Option<&str>,
+    ) -> Result<(), FederationError> {
+        let pinned = self.pins.read().await.get(peer).cloned();
+        let Some(pinned) = pinned else {
+            return Ok(());
+        };
+        let presented = presented.unwrap_or_default().to_string();
+        if presented == pinned {
+            return Ok(());
+        }
+        tracing::warn!(
+            target: "federation",
+            %peer, %pinned, %presented,
+            "peer certificate fingerprint mismatch — refusing link (pin)"
+        );
+        Err(FederationError::PinMismatch {
+            peer: peer.to_string(),
+            pinned,
+            presented,
+        })
+    }
+
+    /// 按 scheme 与本地 TLS 配置建立到 peer 的 WS 连接（2026-11 C1）。
+    ///
+    /// 三条策略在这里落地，且都是**错误**而不是"尽力而为"：
+    /// - 本端配了 TLS 但 peer 是 `ws://` → `TlsRequired`（不降级）；
+    /// - peer 是 `wss://` 但本端没配 TLS → `TlsNotConfigured`（无身份可出示）；
+    /// - 配了 pin（H3）且对端证书指纹不符 → `PinMismatch`。
+    async fn connect_peer(
+        &self,
+        peer: &PeerConfig,
+        request: tokio_tungstenite::tungstenite::http::Request<()>,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+        FederationError,
+    > {
+        let secure = peer.url.trim_start().starts_with("wss://");
+        if self.tls.is_some() && !secure {
+            return Err(FederationError::TlsRequired {
+                peer: peer.name.clone(),
+                url: peer.url.clone(),
+            });
+        }
+        if secure && self.tls.is_none() {
+            return Err(FederationError::TlsNotConfigured {
+                peer: peer.name.clone(),
+                url: peer.url.clone(),
+            });
+        }
+        let connector = self
+            .tls
+            .as_ref()
+            .map(|tls| tokio_tungstenite::Connector::Rustls(tls.client.clone()));
+        // 与接受侧同一份帧/消息上限（2026-11 M1）：只收紧一侧会让"对端发的
+        // 合法大帧"在本地被判超限而断链。
+        let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            Some(wire_config()),
+            false,
+            connector,
+        )
+        .await
+        .map_err(|error| FederationError::Tls(format!("dial: {error}")))?;
+
+        // pin 校验（H3）：先认证书，再谈别的。
+        let presented = match ws.get_ref() {
+            tokio_tungstenite::MaybeTlsStream::Rustls(tls) => tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first().map(crate::connection::tls::fingerprint_of)),
+            _ => None,
+        };
+        self.verify_pin(&peer.name, presented.as_deref()).await?;
+        Ok(ws)
+    }
+
     async fn accept_one(&self, stream: TcpStream) -> Result<(), FederationError> {
         // 并发闸门（2026-11 安全审计 M1）：许可在整条连接期间持有（握手 +
         // 主循环），函数返回即释放。`try_acquire` 而不是 `acquire().await`：
@@ -814,6 +993,43 @@ impl<A: Frame> Federation<A> {
                 return Err(FederationError::InboundSaturated);
             }
         };
+        let result = match self.tls.clone() {
+            Some(tls) => {
+                // TLS 入站（2026-11 C1）：明文客户端在这里就失败——rsls 读不到
+                // TLS record 会立刻报错，**不会**回落到明文解析。这就是"不做
+                // 降级"的实现方式：不是靠检查，而是靠根本没有明文分支。
+                match tls.acceptor.accept(stream).await {
+                    Ok(tls_stream) => {
+                        let fingerprint = tls_stream
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .and_then(|certs| certs.first().map(crate::connection::tls::fingerprint_of));
+                        self.accept_authenticated(tls_stream, fingerprint).await
+                    }
+                    Err(error) => Err(FederationError::Tls(format!(
+                        "inbound TLS handshake failed: {error}"
+                    ))),
+                }
+            }
+            None => self.accept_authenticated(stream, None).await,
+        };
+        drop(permit);
+        result
+    }
+
+    /// 认证 + 握手 + 链路主循环（TLS 与明文共用后半段）。
+    ///
+    /// `peer_cert` = 对端在 TLS 里出示的证书指纹（明文连接为 `None`）。它只
+    /// 参与 **pin 校验**：pin 是可选加强，未配置时此参数无用。
+    async fn accept_authenticated<S>(
+        &self,
+        stream: S,
+        peer_cert: Option<String>,
+    ) -> Result<(), FederationError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         // 认证：Bearer token 必须匹配某个配置的 peer（与 management WS 同模式）。
         let tokens: Vec<String> = self
             .peers
@@ -822,14 +1038,22 @@ impl<A: Frame> Federation<A> {
             .iter()
             .map(|p| p.token.clone())
             .collect();
-        let result = async {
-            let (ws, presented_token) =
-                accept_with_auth(stream, &tokens, self.observed_hosts.clone()).await?;
-            self.run_link(ws, None, presented_token).await
+        let (ws, presented_token) =
+            accept_with_auth(stream, &tokens, self.observed_hosts.clone()).await?;
+        // pin 校验（2026-11 H3）：认证过了**不代表**是对端本人——token 可能
+        // 泄露。pin 认的是证书指纹，要求对端持有私钥。名称按呈现的 token 反查
+        // （认证已保证能命中）。
+        let peer_name = self
+            .peers
+            .read()
+            .await
+            .iter()
+            .find(|p| !p.token.is_empty() && constant_time_eq(&p.token, &presented_token))
+            .map(|p| p.name.clone());
+        if let Some(name) = peer_name {
+            self.verify_pin(&name, peer_cert.as_deref()).await?;
         }
-        .await;
-        drop(permit);
-        result
+        self.run_link(ws, None, presented_token).await
     }
 
     /// 握手 + 链路主循环（连入/连出共用；`dial_peer` = Some 时为主动方）。
@@ -1137,11 +1361,14 @@ fn unauthorized_response() -> tokio_tungstenite::tungstenite::handshake::server:
 
 /// 连入侧认证 + WS upgrade。回调签名由 tungstenite 固定（Err 侧
 /// `ErrorResponse` 体积大，与 `core/src/management.rs` 同款容忍）。
-async fn accept_with_auth(
-    stream: TcpStream,
+async fn accept_with_auth<S>(
+    stream: S,
     tokens: &[String],
     observed_hosts: Arc<std::sync::RwLock<Vec<String>>>,
-) -> Result<(tokio_tungstenite::WebSocketStream<TcpStream>, String), FederationError> {
+) -> Result<(tokio_tungstenite::WebSocketStream<S>, String), FederationError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let tokens = tokens.to_vec();
     let presented = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let presented2 = presented.clone();
@@ -1151,12 +1378,17 @@ async fn accept_with_auth(
     #[allow(clippy::result_large_err)]
     let on_request = move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
                            response| {
-        let token = request
-            .headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::to_string);
+        // 严格解析（2026-11 审计 M2）：**恰好一个** Authorization 头、scheme
+        // 大小写不敏感、恰好一个空格、凭据无空白/控制字符且不超长。
+        // 三处（联邦入站 / 管理合并 / 管理独立）共用同一份解析器——各写一遍
+        // `strip_prefix` 时它们对边角的处理会各自漂移，而这条头决定"你是谁"。
+        let token = match crate::connection::auth::bearer_from_request(request) {
+            Ok(token) => Some(token),
+            Err(error) => {
+                tracing::debug!(target: "federation", %error, "inbound credential header rejected");
+                None
+            }
+        };
         let ok = token
             .as_ref()
             .map(|t| {

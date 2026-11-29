@@ -14,8 +14,15 @@
 
 use crate::error::FederationError;
 
-/// 邀请串 scheme。
+/// 邀请串 scheme（明文链路）。
 pub const INVITE_SCHEME: &str = "echofed://";
+
+/// 邀请串 scheme（TLS 链路，2026-11 审计 C1）。
+///
+/// 与 `http`/`https` 同样的约定：**scheme 就决定了传输**，不靠额外的查询参数。
+/// 这样"邀请串本身"就携带了"要不要 TLS"这一位，对端拿到后生成的 peer 地址
+/// 不会与本端策略冲突（启用 TLS 的节点拒绝 `ws://` peer）。
+pub const INVITE_SCHEME_TLS: &str = "echofeds://";
 
 /// 从邀请串解析出的 peer 字段。
 #[derive(Debug, Clone, PartialEq)]
@@ -28,9 +35,11 @@ pub struct InvitePayload {
     pub name: Option<String>,
 }
 
-/// 生成邀请串。
-pub fn encode_invite(host_port: &str, token: &str, name: Option<&str>) -> String {
-    let mut s = format!("{INVITE_SCHEME}{host_port}");
+/// 生成邀请串。`tls` = 本端是否启用了链路 TLS（决定 scheme，见
+/// [`INVITE_SCHEME_TLS`]）。
+pub fn encode_invite(host_port: &str, token: &str, name: Option<&str>, tls: bool) -> String {
+    let scheme = if tls { INVITE_SCHEME_TLS } else { INVITE_SCHEME };
+    let mut s = format!("{scheme}{host_port}");
     if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
         s.push_str(&format!("?name={}", urlencoding_encode(n.trim())));
     }
@@ -40,10 +49,19 @@ pub fn encode_invite(host_port: &str, token: &str, name: Option<&str>) -> String
 
 /// 解析邀请串（严格：scheme 必匹配；token 非空；host:port 非空）。
 pub fn decode_invite(invite: &str) -> Result<InvitePayload, FederationError> {
-    let rest = invite
-        .trim()
-        .strip_prefix(INVITE_SCHEME)
-        .ok_or_else(|| FederationError::Invite("不是 echofed:// 邀请串".into()))?;
+    let invite = invite.trim();
+    // scheme 决定传输：`echofeds://` = 对端要求 TLS。两种都要认——只认一种的话，
+    // 启用 TLS 的节点生成的邀请串在未启用的一端会解析失败，而"启用 TLS 的一端"
+    // 拿到明文邀请串会得到一个必然被自己拒绝的 `ws://` peer。
+    let (rest, tls) = if let Some(rest) = invite.strip_prefix(INVITE_SCHEME_TLS) {
+        (rest, true)
+    } else if let Some(rest) = invite.strip_prefix(INVITE_SCHEME) {
+        (rest, false)
+    } else {
+        return Err(FederationError::Invite(
+            "不是 echofed:// 或 echofeds:// 邀请串".into(),
+        ));
+    };
     let (before_fragment, token) = rest
         .split_once('#')
         .ok_or_else(|| FederationError::Invite("邀请串缺少 #<token>".into()))?;
@@ -67,8 +85,9 @@ pub fn decode_invite(invite: &str) -> Result<InvitePayload, FederationError> {
             "邀请串 host:port 非法: {host_port:?}"
         )));
     }
+    let scheme = if tls { "wss" } else { "ws" };
     Ok(InvitePayload {
-        url: format!("ws://{host_port}"),
+        url: format!("{scheme}://{host_port}"),
         token: token.trim().to_string(),
         name,
     })
@@ -259,7 +278,7 @@ mod tests {
 
     #[test]
     fn invite_roundtrip() {
-        let s = encode_invite("192.168.1.10:3133", "deadbeef", Some("gpu box"));
+        let s = encode_invite("192.168.1.10:3133", "deadbeef", Some("gpu box"), false);
         assert_eq!(s, "echofed://192.168.1.10:3133?name=gpu%20box#deadbeef");
         let p = decode_invite(&s).unwrap();
         assert_eq!(p.url, "ws://192.168.1.10:3133");
@@ -269,10 +288,30 @@ mod tests {
 
     #[test]
     fn invite_without_name() {
-        let s = encode_invite("10.0.0.2:3133", "tok", None);
+        let s = encode_invite("10.0.0.2:3133", "tok", None, false);
         assert_eq!(s, "echofed://10.0.0.2:3133#tok");
         let p = decode_invite(&s).unwrap();
         assert_eq!(p.name, None);
+    }
+
+    /// TLS 邀请串（2026-11 C1）：scheme 决定传输，解码即得 `wss://`。
+    ///
+    /// 这一位不能靠查询参数另外传：邀请串会被复制粘贴/截图，多一个字段就多
+    /// 一处可能漏掉；而 scheme 本身是 URL 的一部分，不会丢。
+    #[test]
+    fn tls_invite_roundtrip_uses_wss() {
+        let s = encode_invite("gpu.example.com:3133", "tok", Some("gpu"), true);
+        assert_eq!(s, "echofeds://gpu.example.com:3133?name=gpu#tok");
+        let p = decode_invite(&s).unwrap();
+        assert_eq!(p.url, "wss://gpu.example.com:3133");
+        assert_eq!(p.token, "tok");
+    }
+
+    /// 明文邀请串照旧解出 `ws://`（两条路都要通：未启用 TLS 的部署仍在用）。
+    #[test]
+    fn plain_invite_still_decodes_to_ws() {
+        let p = decode_invite("echofed://10.0.0.2:3133#tok").unwrap();
+        assert_eq!(p.url, "ws://10.0.0.2:3133");
     }
 
     #[test]

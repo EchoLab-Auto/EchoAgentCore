@@ -54,6 +54,10 @@ impl FederationAdminHost for RuntimeAdminHost {
         self.rt.merged_management_token.clone()
     }
 
+    fn tls_active(&self) -> bool {
+        self.rt.tls_active
+    }
+
     fn listen(&self) -> String {
         self.rt.listen.clone()
     }

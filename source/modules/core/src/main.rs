@@ -570,6 +570,37 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 })
                 .collect(),
         ));
+        // ── 链路 TLS（2026-11 安全审计 C1）─────────────────────────────
+        //
+        // 配了 `[federation.tls]` 就是 mTLS：本端出示 cert/key，对端证书必须由
+        // ca 签发（双向都验）。加载/自检失败 **fail-closed**——宁可不启动，也
+        // 不要"以为加密了其实没有"。
+        let federation_tls = match cfg.federation.tls.as_ref() {
+            Some(tls) => {
+                let material = agent_module_federation::TlsMaterial::load(
+                    tls.cert.trim(),
+                    tls.key.trim(),
+                    tls.ca.trim(),
+                )
+                .with_context(|| {
+                    format!(
+                        "[federation.tls] 加载失败（cert={}, key={}, ca={}）",
+                        tls.cert, tls.key, tls.ca
+                    )
+                })?;
+                info!(
+                    target: "federation",
+                    fingerprint = material.fingerprint(),
+                    ca = %tls.ca,
+                    "联邦链路 TLS 已启用（mTLS：双向证书校验，入站不接受明文）"
+                );
+                Some(std::sync::Arc::new(
+                    agent_module_federation::FederationTls::new(material)
+                        .context("构建联邦 TLS 运行时失败")?,
+                ))
+            }
+            None => None,
+        };
         // 本机对外可拨地址（ws://host:port）：与邀请串同源推导
         // （listen/advertise）。握手 Hello 携带——对端学习后双方都能
         // 主动重连（配对无方向性，2026-10）。
@@ -583,8 +614,16 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             &cfg.federation.advertise,
             None,
         )
-        .map(|host_port| format!("ws://{host_port}"));
-        let fed = agent_module_federation::Federation::new(
+        .map(|host_port| {
+            // scheme 随 TLS（2026-11 C1）：启用 TLS 时必须宣告 `wss://`，
+            // 否则对端学习到的是一个它自己会拒绝的明文地址。
+            if federation_tls.is_some() {
+                format!("wss://{host_port}")
+            } else {
+                format!("ws://{host_port}")
+            }
+        });
+        let fed = agent_module_federation::Federation::new_with_tls(
             node_doc.node_id.clone(),
             cfg.federation
                 .node_name
@@ -595,7 +634,15 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             local_advertise,
             event_tx,
             shutdown_tx.clone(),
+            federation_tls.clone(),
         );
+        // 证书 pinning（2026-11 H3）：配置里给了就钉住对端证书指纹。
+        for (name, peer) in &cfg.federation.peers {
+            if let Some(pin) = peer.pin.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                fed.set_peer_pin(name, pin).await;
+                info!(target: "federation", peer = %name, "peer 证书指纹已 pin（不匹配即断链）");
+            }
+        }
         // Panel 身份注入（P1）：握手 `caps.panel_ready` 与合并端口/独立监听
         // 的令牌分流都从这里取（`Federation::panel_gate_sync`）。
         fed.set_panel_identity(agent_module_federation::PanelIdentity::new(
@@ -636,6 +683,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         let rt = Arc::new(FederationRuntime {
             federation: fed.clone(),
             router,
+            tls_active: federation_tls.is_some(),
             peer_names: std::sync::Arc::new(tokio::sync::RwLock::new(
                 std::collections::HashMap::new(),
             )),

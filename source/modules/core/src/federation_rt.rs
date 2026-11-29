@@ -28,6 +28,9 @@ pub(crate) struct FederationRuntime {
     /// 邀请串对外宣告地址（`[federation] advertise`；空 = 从 listen 推导）。
     pub(crate) advertise: String,
     pub(crate) node_name: Option<String>,
+    /// 联邦 TLS 是否生效（2026-11 C1）。保存 peer 时据此判地址 scheme：
+    /// 启用后明文 peer 一律拒存（不降级）。
+    pub(crate) tls_active: bool,
     /// per-peer 执行策略（allow_tools/queries 等）——SaveFederationPeer
     /// 运行时更新即生效（此前启动期冻结会让白名单静默失效到重启）。
     pub(crate) peer_policies: std::sync::Arc<
@@ -1186,9 +1189,13 @@ pub(crate) async fn learn_peer_dial_address(
     };
     // 自指防护：对端宣告的竟是本机地址 → 学习只会导致自拨回环。
     let observed = rt.federation.observed_host_sync();
+    // scheme 必须与本机 TLS 策略一致（2026-11 C1）：写成 `ws://` 时，启用 TLS
+    // 的节点算出的"自己的地址"与对端宣告的 `wss://` 永不相等，自指防护失效
+    // ——而对端宣告本机地址恰恰是最容易发生的一种"配对方向搞反"。
+    let own_scheme = if rt.tls_active { "wss" } else { "ws" };
     let own =
         agent_module_federation::admin::invite_host(&rt.listen, &rt.advertise, observed.as_deref())
-            .map(|host_port| format!("ws://{host_port}"));
+            .map(|host_port| format!("{own_scheme}://{host_port}"));
     if own.as_deref() == Some(url.as_str()) {
         return;
     }
@@ -1774,6 +1781,7 @@ mod remote_tool_install_tests {
             listen: String::new(),
             advertise: String::new(),
             node_name: None,
+            tls_active: false,
             peer_policies: Arc::new(tokio::sync::RwLock::new(Default::default())),
             remote_tool_keepers: std::sync::Mutex::new(Default::default()),
             merged_management_token: None,
