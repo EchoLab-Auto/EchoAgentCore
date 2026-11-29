@@ -33,25 +33,8 @@ pub struct AnthropicProvider {
     prompt_cache: bool,
 }
 
-/// 读空闲超时（2026-10 巡检 P1）：上游连接建立后慢速滴流（每秒 1 字节）
-/// 可以挂住 turn 数小时——connect_timeout 管不到已建立的连接。只杀
-/// "无字节流动"：send 等首字节 / text 读体各自的空闲窗口；总时长仍
-/// 不设限（合法长响应不受误伤）。
-const READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// 包装一个 await：超过 READ_IDLE_TIMEOUT 无进展判为空闲超时。
-async fn with_idle_timeout<F, T>(future: F) -> Result<T, LlmError>
-where
-    F: std::future::Future<Output = Result<T, reqwest::Error>>,
-{
-    match tokio::time::timeout(READ_IDLE_TIMEOUT, future).await {
-        Ok(result) => result.map_err(|e| LlmError::Http(e.to_string())),
-        Err(_) => Err(LlmError::Http(format!(
-            "read idle timeout: no bytes from upstream for {}s",
-            READ_IDLE_TIMEOUT.as_secs()
-        ))),
-    }
-}
+// 传输层（超时口径 + 连接阶段重试）见 `super::transport`。
+use super::transport::{body_text, client, send_with_retry};
 
 impl AnthropicProvider {
     pub fn new(base_url: &str, api_key: &str, model: &str) -> Self {
@@ -62,21 +45,10 @@ impl AnthropicProvider {
             thinking: None,
             reasoning_effort: echo_defs::ReasoningEffort::default(),
             prompt_cache: true,
-            client: match reqwest::Client::builder()
-                // 不设总超时：思考模式 + 大 completion 预算下，一次响应可以
-                // 合法地跑好几分钟；总超时会把长生成拦腰砍断。保留连接超时，
-                // 读流中断由 reqwest/turn 取消机制兜底。
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .build()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    // Extremely unlikely, but the fallback client has NO
-                    // timeout — surface it so hangs are diagnosable.
-                    tracing::warn!(error = %e, "reqwest builder failed, using client without timeouts");
-                    reqwest::Client::new()
-                }
-            },
+            // 不设总超时：思考模式 + 大 completion 预算下，一次响应可以
+            // 合法地跑好几分钟；总超时会把长生成拦腰砍断。连接超时与重试口径
+            // 见 `super::transport`。
+            client: client(),
         }
     }
 
@@ -118,16 +90,19 @@ impl LlmProvider for AnthropicProvider {
                 self.reasoning_effort,
                 self.prompt_cache,
             );
-        let req = self
-            .client
-            .post(format!("{}/v1/messages", self.base_url))
-            // Anthropic 官方与 DeepSeek /anthropic 端点均用 x-api-key 认证
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
-        let resp = with_idle_timeout(req.send()).await?;
+        // 闭包而不是现成的 RequestBuilder：连接阶段失败要能重建请求重发
+        //（见 `super::transport::send_with_retry`）。
+        let send = || {
+            self.client
+                .post(format!("{}/v1/messages", self.base_url))
+                // Anthropic 官方与 DeepSeek /anthropic 端点均用 x-api-key 认证
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+        };
+        let resp = send_with_retry(send).await?;
         let status = resp.status();
-        let text = with_idle_timeout(resp.text()).await?;
+        let text = body_text(resp).await?;
         if !status.is_success() {
             return Err(LlmError::Api(format!(
                 "HTTP {status}: {}{}",
@@ -202,19 +177,19 @@ impl LlmProvider for AnthropicProvider {
                 self.reasoning_effort,
                 self.prompt_cache,
             );
-        let req = self
-            .client
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
-        let resp = with_idle_timeout(req.send()).await?;
+        let send = || {
+            self.client
+                .post(format!("{}/v1/messages", self.base_url))
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+        };
+        // 握手阶段失败（还没读到任何字节）可以安全重发；进入
+        // `bytes_stream()` 之后就不能重来了（增量已发出去一部分）。
+        let resp = send_with_retry(send).await?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| LlmError::Http(e.to_string()))?;
+            let text = body_text(resp).await?;
             return Err(LlmError::Api(format!(
                 "HTTP {status}: {}",
                 echo_defs::token::truncate(&text, 300)

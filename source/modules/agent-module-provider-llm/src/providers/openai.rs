@@ -36,25 +36,8 @@ pub struct OpenAiProvider {
     extra_headers: reqwest::header::HeaderMap,
 }
 
-/// 读空闲超时（2026-10 巡检 P1）：上游连接建立后慢速滴流（每秒 1 字节）
-/// 可以挂住 turn 数小时——connect_timeout 管不到已建立的连接。只杀
-/// "无字节流动"：send 等首字节 / text 读体各自的空闲窗口；总时长仍
-/// 不设限（合法长响应不受误伤）。
-const READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// 包装一个 await：超过 READ_IDLE_TIMEOUT 无进展判为空闲超时。
-async fn with_idle_timeout<F, T>(future: F) -> Result<T, LlmError>
-where
-    F: std::future::Future<Output = Result<T, reqwest::Error>>,
-{
-    match tokio::time::timeout(READ_IDLE_TIMEOUT, future).await {
-        Ok(result) => result.map_err(|e| LlmError::Http(e.to_string())),
-        Err(_) => Err(LlmError::Http(format!(
-            "read idle timeout: no bytes from upstream for {}s",
-            READ_IDLE_TIMEOUT.as_secs()
-        ))),
-    }
-}
+// 传输层（超时口径 + 连接阶段重试）见 `super::transport`。
+use super::transport::{body_text, client, send_with_retry};
 
 impl OpenAiProvider {
     pub fn new(base_url: &str, api_key: &str, model: &str) -> Self {
@@ -67,17 +50,9 @@ impl OpenAiProvider {
             deepseek_thinking: false,
             extra_headers: reqwest::header::HeaderMap::new(),
             // 保留连接超时防止上游挂死；不设总超时——思考模式 + 大
-            // completion 预算下单次响应可能合法地跑数分钟。
-            client: match reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .build()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(error = %e, "reqwest builder failed, using client without timeouts");
-                    reqwest::Client::new()
-                }
-            },
+            // completion 预算下单次响应可能合法地跑数分钟。连接超时与重试
+            // 口径见 `super::transport`。
+            client: client(),
         }
     }
 
@@ -157,9 +132,9 @@ impl LlmProvider for OpenAiProvider {
         // 重发安全。
         let mut attempt = 0usize;
         let text = loop {
-            let resp = with_idle_timeout(send().send()).await?;
+            let resp = send_with_retry(&send).await?;
             let status = resp.status();
-            let text = with_idle_timeout(resp.text()).await?;
+            let text = body_text(resp).await?;
             if status.is_success() {
                 break text;
             }
@@ -245,15 +220,12 @@ impl LlmProvider for OpenAiProvider {
         let mut body = body;
         let mut attempt = 0usize;
         let resp = loop {
-            let candidate = with_idle_timeout(send(&body).send()).await?;
+            let candidate = send_with_retry(|| send(&body)).await?;
             let status = candidate.status();
             if status.is_success() {
                 break candidate;
             }
-            let text = candidate
-                .text()
-                .await
-                .map_err(|e| LlmError::Http(e.to_string()))?;
+            let text = body_text(candidate).await?;
             if status.as_u16() == 400
                 && text.contains("stream_options")
                 && body.get("stream_options").is_some()
