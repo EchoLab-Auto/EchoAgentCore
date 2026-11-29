@@ -274,7 +274,7 @@ dependencies = [
 [[package]]
 name = "agent-module-subagent"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/agent-module-subagent?branch=main#dd5cb9acece20365fff74e9f3247f5fe6eb25525"
+source = "git+https://github.com/EchoLab-Auto/agent-module-subagent?branch=main#71a5749a889d56f0155751312f018b34c6e9a696"
 dependencies = [
  "agent-module-federation",
  "agent-module-tools",
