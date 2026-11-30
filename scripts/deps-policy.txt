@@ -51,12 +51,16 @@ test/utils                                echo-defs
 modules/agent-module-provider-llm echo-config echo-context echo-defs echo-module agent-module-management
 modules/agent-module-skills                  echo-defs echo-context echo-module agent-module-management
 modules/agent-module-self-update             echo-context echo-module agent-module-management
+# 出口代理：只依赖词汇 + 模块机制 + 线协议。**不依赖 provider-llm / loop**——
+# 它 provide 代理地址，消费方在组合根（`make_agent` 现读一次），方向是
+# 「模块 → 服务键 → 宿主」而不是「模块 → 模块」。
+modules/agent-module-proxy                   echo-context echo-defs echo-module agent-module-management
 modules/agent-module-federation              echo-defs echo-context echo-module echo-protocol agent-module-management agent-module-tools
-modules/agent-module-loop                    echo-config echo-context echo-defs echo-module echo-module-api agent-module-federation agent-module-management agent-module-provider-llm agent-module-sanitize agent-module-self-update agent-module-session agent-module-shell agent-module-skills agent-module-subagent agent-module-tools agent-module-transcript agent-module-workspace echo-session echo-test-utils echo-module-host agent-module-prodoc
+modules/agent-module-loop                    echo-config echo-context echo-defs echo-module echo-module-api agent-module-federation agent-module-management agent-module-provider-llm agent-module-proxy agent-module-sanitize agent-module-self-update agent-module-session agent-module-shell agent-module-skills agent-module-subagent agent-module-tools agent-module-transcript agent-module-workspace echo-session echo-test-utils echo-module-host agent-module-prodoc
 modules/agent-module-session                 echo-context echo-defs echo-module agent-module-management echo-session
 modules/agent-module-sanitize                echo-context echo-defs echo-module
 modules/agent-module-transcript              echo-context echo-defs echo-module agent-module-management echo-session
 
 # ── 业务库与组合根（同处 modules/，但不是能力模块）─────────────────────────────────────────────────────
 # echo-agent 是业务 crate：**只有组合根可以依赖它**。
-modules/core agent-module-loop echo-config echo-context agent-module-shell echo-defs agent-module-shell agent-module-tools agent-module-federation echo-module agent-module-federation echo-module-host echo-module-loader agent-module-loop agent-module-management agent-module-panel agent-module-provider-llm agent-module-sanitize agent-module-session agent-module-transcript agent-module-self-update agent-module-skills agent-module-subagent agent-module-tools agent-module-workspace agent-module-management echo-session agent-module-prodoc
+modules/core agent-module-loop agent-module-proxy echo-config echo-context agent-module-shell echo-defs agent-module-shell agent-module-tools agent-module-federation echo-module agent-module-federation echo-module-host echo-module-loader agent-module-loop agent-module-management agent-module-panel agent-module-provider-llm agent-module-sanitize agent-module-session agent-module-transcript agent-module-self-update agent-module-skills agent-module-subagent agent-module-tools agent-module-workspace agent-module-management echo-session agent-module-prodoc

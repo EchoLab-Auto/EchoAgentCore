@@ -102,7 +102,7 @@ pub use agent_module_federation::MODULE_ID as FEDERATION_MODULE_ID;
 /// `echo-agent.instance.<平台名>` 生成）——框架不认识平台名。
 /// 与 `scripts/update.sh::expected_ids` 的对齐校验由 `core::instance_manifests`
 /// 的单测把两侧并起来比（每项 id 必须出现在 update.sh 的校验清单里）。
-pub const BUILTIN_MODULE_IDS: [&str; 17] = [
+pub const BUILTIN_MODULE_IDS: [&str; 18] = [
     TOOLS_BUILTIN_MODULE_ID,
     SHELL_MODULE_ID,
     SKILLS_DIR_MODULE_ID,
@@ -119,6 +119,12 @@ pub const BUILTIN_MODULE_IDS: [&str; 17] = [
     SINGLE_LOOP_MODULE_ID,
     PROVIDER_LLM_MODULE_ID,
     SELF_UPDATE_MODULE_ID,
+    // 网络代理（2026-11）：出口代理托管 + 代理地址供给 provider。
+    //
+    // 必须在这里登记，否则它会被当成"外部可选模块"而**默认不挂载**——
+    // 症状极具误导性：catalog 里有它（Panel 模块清单可见）、进程不报错、
+    // 但它的服务永远查不到，`proxy.status` 回"服务未登记"。
+    agent_module_proxy::MODULE_ID,
     // 安全不变量（`kind = "security"`，进程级、不可被 persona 关闭）。
     agent_module_sanitize::MODULE_ID,
     // ── 运行地基（`kind = "kernel"`，2026-11 取消「中间层 / 模块」二分）──

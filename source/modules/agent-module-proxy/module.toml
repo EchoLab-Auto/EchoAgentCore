@@ -1,0 +1,18 @@
+# 网络代理 —— 模块声明（**单一真值**：身份 + 依赖 + 提供）
+#
+# 代码用 `include_str!` 读这个文件构造 manifest（见 `src/lib.rs`），
+# 改标题/依赖/提供的键都不必改 Rust。
+
+id = "echo-agent.proxy"
+name = "网络代理"
+kind = "networking"
+description = "托管 mihomo 出口代理：拉订阅 → 生成配置 → 挑落地在支持地区的节点 → 用 systemd transient 单元跑起来；代理地址经服务键供给 LLM provider"
+builtin = true
+# 分类标签（不是能力类别）：随 Core 发布 → inner。
+# 决定面板的分组，与 `kind`（决定门控作用域）正交。
+tag = "inner"
+
+# 本模块**提供** `echo-agent.host.proxy`（代理地址来源）。
+# 无 `requires`：它是被依赖方，不消费别人的服务——拿不到 shell / config 也
+# 能工作（缺 mihomo 二进制时自己下载，配置写在自己的数据目录）。
+provides = ["echo-agent.host.proxy"]

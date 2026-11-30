@@ -67,6 +67,8 @@ pub struct ChatGptProvider {
     auth: tokio::sync::Mutex<ChatGptAuth>,
     client: reqwest::Client,
     reasoning_effort: echo_defs::ReasoningEffort,
+    /// 建 provider 时拿到的显式代理（刷新令牌时复用，避免刷新落到直连）。
+    proxy_url: Option<String>,
 }
 
 impl ChatGptProvider {
@@ -77,14 +79,25 @@ impl ChatGptProvider {
     /// 于是"代理地址写错"会表现成"用户发消息时报网络错误"，排查要从网络查起，
     /// 真正的原因（一个拼错的 URL）反而藏在没人看的 warn 日志里。
     pub fn new(auth: ChatGptAuth, model: &str) -> Result<Self, LlmError> {
-        // 与登录共用同一个 client 构造器：代理配置只写一处，
-        // 不会出现"登录通了、调用超时"的半通状态。
-        let client = auth::build_client().map_err(LlmError::Config)?;
+        Self::new_with_proxy(auth, model, None)
+    }
+
+    /// 用显式代理建 provider（组合根从 `echo-agent.host.proxy` 读到的地址）。
+    ///
+    /// 与登录共用同一个 client 构造器：代理配置只写一处，不会出现"登录通了、
+    /// 调用超时"的半通状态。
+    pub fn new_with_proxy(
+        auth: ChatGptAuth,
+        model: &str,
+        proxy_url: Option<&str>,
+    ) -> Result<Self, LlmError> {
+        let client = auth::build_client_with(proxy_url).map_err(LlmError::Config)?;
         Ok(Self {
             model: model.to_string(),
             auth: tokio::sync::Mutex::new(auth),
             reasoning_effort: echo_defs::ReasoningEffort::default(),
             client,
+            proxy_url: proxy_url.map(str::to_string),
         })
     }
 
@@ -100,7 +113,7 @@ impl ChatGptProvider {
         if !guard.is_expired() {
             return Ok(guard.clone());
         }
-        let refreshed = auth::refresh(&guard)
+        let refreshed = auth::refresh_with(&guard, self.proxy_url.as_deref())
             .await
             .map_err(|error| LlmError::Config(format!("ChatGPT 令牌刷新失败：{error}")))?;
         auth::save(&refreshed)

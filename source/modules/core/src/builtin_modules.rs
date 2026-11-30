@@ -244,6 +244,14 @@ pub(crate) fn catalog_with(
     // ── 自更新（updater 单元 + 状态文件）──
     push_module(&mut catalog, agent_module_self_update::module(version))?;
 
+    // ── 网络代理（出境出口，服务 OpenAI 订阅通道）──
+    //
+    // 排在 provider 之后是有意的：它 provide `echo-agent.host.proxy`，
+    // 消费方（组合根投影进 `ProviderConfig`）只在**建 provider 时**读一次，
+    // 而 agent 的构造在所有模块 mount 之后——顺序不影响正确性，但排在这里
+    // 让日志里的挂载顺序与"地基 → 能力"的直觉一致。
+    push_module(&mut catalog, agent_module_proxy::module(version))?;
+
     // 外部仓的进程内模块和本仓目录走同一套身份、配置与冲突检查。
     for module in additional {
         push_module(&mut catalog, module)?;

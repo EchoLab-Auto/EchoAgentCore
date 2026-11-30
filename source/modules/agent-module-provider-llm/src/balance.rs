@@ -71,7 +71,7 @@ pub fn parse_amount(text: &str) -> f64 {
 /// - 其它（DeepSeek）：走 `/user/balance`。
 pub async fn fetch_balance(probe: &ProviderConfig) -> Result<BalanceFetch, String> {
     if probe.provider == "openai-chatgpt" {
-        return fetch_chatgpt_quota().await;
+        return fetch_chatgpt_quota(probe.proxy_url.as_deref()).await;
     }
     fetch_deepseek_balance(probe).await
 }
@@ -84,8 +84,8 @@ pub async fn fetch_balance(probe: &ProviderConfig) -> Result<BalanceFetch, Strin
 /// - `currency` = `plan_type`（如 `"prolite"`）
 /// - `granted` = `reset_at`（Unix 秒字符串；给上层拼人话用）
 /// - `topped_up` = `reset_after_seconds`
-async fn fetch_chatgpt_quota() -> Result<BalanceFetch, String> {
-    let usage = crate::chatgpt::usage::fetch_usage().await?;
+async fn fetch_chatgpt_quota(proxy_url: Option<&str>) -> Result<BalanceFetch, String> {
+    let usage = crate::chatgpt::usage::fetch_usage_with(proxy_url).await?;
     Ok(BalanceFetch {
         available: usage.allowed,
         total: usage.used_percent.to_string(),

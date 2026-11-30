@@ -1,0 +1,23 @@
+[package]
+name = "agent-module-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "网络代理模块：托管 mihomo 出口代理（订阅拉取 / 配置生成 / 节点挑选 / 进程托管），并把代理地址供给 LLM provider"
+
+[dependencies]
+echo-context = { workspace = true }
+echo-defs = { workspace = true }
+echo-module = { workspace = true }
+agent-module-management = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

@@ -33,6 +33,7 @@ agent-module-workspace = { workspace = true }
 agent-module-subagent = { workspace = true }
 agent-module-provider-llm = { workspace = true }
 agent-module-self-update = { workspace = true }
+agent-module-proxy = { workspace = true }
 agent-module-sanitize = { workspace = true }
 getrandom = "0.2"
 tokio.workspace = true

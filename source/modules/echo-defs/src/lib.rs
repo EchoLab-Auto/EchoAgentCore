@@ -53,6 +53,7 @@ pub mod panel_service;
 pub mod panel_ui;
 pub mod pricing;
 pub mod prompt;
+pub mod proxy;
 pub mod registry;
 pub mod remote_tool;
 pub mod sanitize;

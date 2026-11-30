@@ -1,0 +1,81 @@
+---
+id: proxy
+title: "出口代理（echo-agent.proxy）"
+---
+
+# 出口代理（`echo-agent.proxy`）
+
+> **定位**：说明 Core 如何自带一个出口代理——为什么需要、它托管什么、provider
+> 怎么拿到代理地址、面板能改什么。读者：要配置 ChatGPT 订阅通道的人、要排查
+> "通道连不上"的人、要改这一层的人。
+
+## 为什么需要它
+
+ChatGPT 订阅通道必须出境（`api.openai.com` / `chatgpt.com` 在境内不可达），
+而其余通道（deepseek / kimi / opencode）走国内或直连更快。所以代理只服务
+OpenAI 那一条——**不能**设全局 `HTTPS_PROXY`，那会把所有通道一起绕出去。
+
+## 为什么它是一个模块
+
+这件事此前靠三样不在仓库里的东西维持：一个手写的 systemd 单元、一个从
+Clash Verge 复制配置的 shell 脚本、一个用 curl + python 挑节点的脚本。
+`git ls-files` 对它们零命中，也没人知道它们什么时候失效——实测失效过两次，
+每次表现都是"ChatGPT 连不上"，排查要从网络查起。
+
+现在它是模块：设置、订阅、配置生成、进程托管、节点挑选全在进程内，
+面板能看能改，代理地址经服务键供给 provider。
+
+## 它托管什么
+
+| 环节 | 做法 | 为什么 |
+|---|---|---|
+| 拉订阅 | mihomo 的 `proxy-providers`（本模块只写 URL 与 UA） | 订阅是完整 Clash 配置，自己解析要背一个 YAML 库 + 逐字段搬迁，且"正则改规则吞掉后续顶层键"已经出过一次事故 |
+| 生成配置 | 每次按设置现生成（约 40 行） | 只有 5 条 OpenAI 域名规则 + `MATCH,DIRECT`；复制 500 条规则对"只给出境 ChatGPT 流量"毫无用处 |
+| 挑节点 | 逐个探测 `chatgpt.com/cdn-cgi/trace` 的 `loc=` | 健康检查只看"连不连得通"，而机场线路名与真实出口经常不一致（名字写美国、实际落地 HK 会被 OpenAI 拒） |
+| 进程 | `systemd-run --user --unit=... --collect` | 独立 transient 单元 → Core 重启不带走代理；`--collect` 让失败后同名可再起 |
+| 二进制 | 下载 + 双重 sha256 校验 + `-v` 自检 | 这东西要以普通用户权限常驻跑；发布页不带 `.sha256` 资产，所以哈希由模块钉死 |
+
+## provider 怎么拿到代理地址
+
+```
+agent-module-proxy  ──provide──▶  echo-agent.host.proxy
+                                        │  (Arc<dyn ProxyUrlSource>)
+组合根 make_agent 现读一次 ──▶ AgentConfig.proxy_url
+                                        │
+                          ProviderConfig.proxy_url
+                                        │
+              chatgpt::auth::proxy_url_with()  ← 显式值优先
+                                        │
+                    build_client / preflight / refresh / fetch_usage
+```
+
+优先级是 **显式注入 → `ECHO_CHATGPT_PROXY` → `HTTPS_PROXY`**。显式值排第一
+是有意的：模块在跑的时候它才知道真实地址（端口可配、可停用），而环境变量是
+进程启动时的快照。反过来排会让"面板里改了端口"永远不生效。
+
+代理没在运行时 `url()` 返回 `None`，provider 自动回落环境变量——**模块被禁用
+或未就绪时行为与加这个模块之前完全一致**。
+
+## 面板能改什么
+
+设置 → 系统 → 网络代理。状态区显示单元状态 / 当前节点 / 候选数 / 二进制 /
+上次错误；操作区有下载二进制、同步订阅、重新挑节点、测试连通性、启动、停止、
+重启；设置区可改订阅地址、UA、三个端口、允许地区、节点排除词、二进制路径、
+单元名、两个开关。
+
+所有写操作走 `InvokeService`（服务名 `echo-agent.proxy`，10 个方法）。阻塞
+方法（下载 / 挑节点 / 启动）都在 `spawn_blocking` 里跑——命令泵是单线程事件
+循环，一个 60 秒的下载卡在那里会让整个面板的其它请求一起挂住。
+
+## 已知边界
+
+- **不做全局代理**，不改系统设置，不碰 Clash Verge 的配置。
+- **节点会失效**。当前没有自动重挑（`auto_start` 只保证"Core 起来时代理在跑"），
+  失效后的表现是 `tls handshake eof` + 日志里的 `pick-node.sh` 提示已过时。
+  自愈定时器是下一步。
+- **订阅格式变化**会撞两处：`config.rs::node_filter` 的节点名识别（已支持
+  emoji+`[XX]` 与中文前缀双轨）与 `settings.rs::allowed_countries`。前者认不出
+  的表现是"代理组没有成员"。
+- **端口冲突**：默认 17897 / 19097 / 11053。若本机还有别的 mihomo 实例
+  （Clash Verge 默认 7897），改这三个值即可——`validate()` 会拒绝三个端口
+  互相重复。

@@ -1357,7 +1357,24 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             let skills2 = factory_skills.clone();
             let instances2 = factory_instances.clone();
             let default_instances = factory_default_instances.clone();
-            let base_cfg = factory_base_cfg.clone();
+            let mut base_cfg = factory_base_cfg.clone();
+            // 出口代理：从 `echo-agent.host.proxy` 现读（2026-11 模块化）。
+            //
+            // 每次装配人格都读一次，而不是启动时快照一次：面板里换端口 /
+            // 重启代理之后，新建的 agent 立刻拿到新地址；已在跑的 agent 在
+            // 下一次 provider 重建（切 profile / 会话覆盖）时也会走到这里。
+            //
+            // 取不到（未挂载 / 未运行）→ `None`，provider 侧回落环境变量，
+            // 行为与加这个字段之前完全一致。
+            base_cfg.proxy_url = factory_module_host
+                .root_scope()
+                .and_then(|scope| {
+                    use echo_context::ServiceKey;
+                    scope.ctx().service(&ServiceKey::<std::sync::Arc<
+                        dyn echo_defs::proxy::ProxyUrlSource,
+                    >>::new(echo_defs::proxy::PROXY_URL_SERVICE_KEY))
+                })
+                .and_then(|source| source.url());
             let event_sink = factory_event_sink.clone();
             let shared_module_host = factory_module_host.clone();
             let redactor2 = factory_redactor.clone();

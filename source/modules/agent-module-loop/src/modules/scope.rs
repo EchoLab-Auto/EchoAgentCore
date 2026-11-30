@@ -81,7 +81,7 @@ impl ModuleScope {
 /// | `orchestration` | Process | 自更新等运维能力，进程级 |
 /// | `session` | Process | 会话 trunk 是数据层；关掉它等于"没有人格"，不是可选项 |
 /// | `interaction` | Process | 显示投影/人在环交互面，进程级 |
-pub const KIND_SCOPE: [(&str, ModuleScope); 13] = [
+pub const KIND_SCOPE: [(&str, ModuleScope); 14] = [
     ("tool", ModuleScope::Persona),
     ("skill", ModuleScope::Persona),
     // 实例类 kind 引用宿主常量而非字面量：`2d46b7d` 把 wire 名从 `adapter`
@@ -95,6 +95,10 @@ pub const KIND_SCOPE: [(&str, ModuleScope); 13] = [
     ("orchestration", ModuleScope::Process),
     ("session", ModuleScope::Process),
     ("interaction", ModuleScope::Process),
+    // 出口代理（2026-11）：网络地基。进程级——它服务的是"Core 怎么出去"，
+    // 不是某个人格的能力；被人格关掉的表现会是"这个人的 ChatGPT 通道静默
+    // 直连然后超时"，而真因在另一个开关上。
+    ("networking", ModuleScope::Process),
     // 安全能力是**不变量**，不是某个人格的选项：脱敏被关掉等于密钥明文
     // 外泄，所以它归进程级（人格白名单碰不到它）。
     ("security", ModuleScope::Process),

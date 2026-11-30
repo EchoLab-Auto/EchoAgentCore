@@ -168,6 +168,17 @@ pub struct AgentConfig {
     /// 每步逐字节相同，是"每步全量重发"里唯一能被打折的部分。
     #[serde(default = "default_prompt_cache")]
     pub prompt_cache: bool,
+    /// 出口代理 URL（**运行期注入，不进配置文件**）。
+    ///
+    /// 来源是 `echo-agent.host.proxy` 服务（网络代理模块）。组合根在构造
+    /// agent 之前把它写进来，于是所有 provider 构建路径（初始构建、切换
+    /// profile、会话覆盖、余额查询）自动拿到同一个值——不需要给每个调用点
+    /// 加参数。
+    ///
+    /// `#[serde(skip)]`：它不是用户配置。落盘会让"面板里改了端口"与
+    /// "配置文件里的旧端口"打架，而真相只有一个——模块当前的状态。
+    #[serde(skip)]
+    pub proxy_url: Option<String>,
     /// 多 API 配置列表。
     pub api_profiles: Vec<ApiProfile>,
     /// 当前激活的 profile 名；为空使用顶层字段。
@@ -294,6 +305,7 @@ impl Default for AgentConfig {
             reasoning_effort: ReasoningEffort::default(),
             skill_inline_max_chars: default_skill_inline_max_chars(),
             prompt_cache: true,
+            proxy_url: None,
             api_profiles: Vec::new(),
             active_api: String::new(),
             system_prompt: "You are a helpful assistant. Respond concisely and clearly.".into(),

@@ -450,9 +450,26 @@ pub struct PendingLogin {
 /// 有些国内中转还会因为出口 IP 变化拒绝请求。OpenAI 是唯一需要出境的通道，
 /// 所以代理也只给它。
 ///
-/// 优先级：`ECHO_CHATGPT_PROXY` → `HTTPS_PROXY`（后者是运维直觉里的默认，
-/// 让"我已经全局配好了"的机器不用再改）。
+/// 优先级（2026-11 起）：**显式注入**（来自 `agent-module-proxy`，经
+/// `ProviderConfig::proxy_url` 传下来）→ `ECHO_CHATGPT_PROXY` → `HTTPS_PROXY`。
+///
+/// 显式值排第一是有意的：模块在跑的时候它才知道真实地址（端口可配、可换
+/// 节点、可停用），而环境变量是进程启动时的快照。反过来排会让"面板里改了
+/// 端口"永远不生效，直到有人想起来去改 systemd 单元。
+///
+/// 环境变量保留为兜底：没有代理模块（或模块被禁用）时行为与之前完全一致。
 pub fn proxy_url() -> Option<String> {
+    proxy_url_with(None)
+}
+
+/// 同 [`proxy_url`]，但显式值优先。
+pub fn proxy_url_with(explicit: Option<&str>) -> Option<String> {
+    if let Some(value) = explicit {
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
     for key in ["ECHO_CHATGPT_PROXY", "HTTPS_PROXY", "https_proxy"] {
         if let Ok(value) = std::env::var(key) {
             let value = value.trim().to_string();
@@ -469,10 +486,19 @@ pub fn proxy_url() -> Option<String> {
 /// 所有出站请求（预检 / 换令牌 / 刷新 / Responses 调用）都用它，避免出现
 /// "登录走了代理、调用没走"这种半通状态——那种状态下登录成功但一发消息就
 /// 超时，排查会绕远路。
+///
+/// 2026-11 起所有出站路径都显式传代理（`build_client_with`），本函数只剩
+/// 单测用它验"无显式值时回落环境变量"，故仅测试构建。
+#[cfg(test)]
 pub(crate) fn build_client() -> Result<reqwest::Client, String> {
+    build_client_with(None)
+}
+
+/// 同 [`build_client`]，但显式代理优先（见 [`proxy_url_with`]）。
+pub(crate) fn build_client_with(explicit: Option<&str>) -> Result<reqwest::Client, String> {
     let mut builder =
         reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15));
-    if let Some(url) = proxy_url() {
+    if let Some(url) = proxy_url_with(explicit) {
         let proxy =
             reqwest::Proxy::all(&url).map_err(|error| format!("代理地址无效（{url}）：{error}"))?;
         builder = builder.proxy(proxy);
@@ -539,7 +565,12 @@ pub(crate) fn transport_hint(error: &str) -> String {
 /// 拆出来是因为**所有**出站失败都该带上它：调用失败的提示里只说"网络问题"
 /// 会让用户去查 DNS，而真正原因是代理节点挂了——两种情形的下一步完全不同。
 pub(crate) fn proxy_context() -> String {
-    match proxy_url() {
+    proxy_context_with(None)
+}
+
+/// 同 [`proxy_context`]，但先看显式值。
+pub(crate) fn proxy_context_with(explicit: Option<&str>) -> String {
+    match proxy_url_with(explicit) {
         Some(proxy) => format!(
             "当前使用的是本通道代理：{proxy}\n\
              先确认代理本身可用：\n  \
@@ -588,7 +619,12 @@ pub(crate) fn describe_transport_error(error: &reqwest::Error) -> String {
 /// 已到达上游、地区通过；只有 `unsupported_country_region_territory` 判失败。
 /// 判定逻辑在纯函数 [`classify_preflight`] 里（便于单测）。
 pub async fn preflight() -> Result<(), String> {
-    let client = build_client()?;
+    preflight_with(None).await
+}
+
+/// 同 [`preflight`]，但显式代理优先。
+pub async fn preflight_with(explicit: Option<&str>) -> Result<(), String> {
+    let client = build_client_with(explicit)?;
     // 只探测"地区门"，不真的换令牌：code 填一个假值，期望它被拒（那说明
     // 地区是通过的）。
     let response = client
@@ -632,6 +668,11 @@ pub(crate) fn classify_preflight(status: u16, body: &str) -> Result<(), String> 
 /// 注册的，换端口授权服务器会拒。最常见的原因是**本机 Codex CLI 正在登录**
 /// （它也用 1455），错误信息里点明这一点。
 pub async fn begin_login() -> Result<PendingLogin, String> {
+    begin_login_with(None).await
+}
+
+/// 同 [`begin_login`]，但显式代理优先。
+pub async fn begin_login_with(explicit: Option<&str>) -> Result<PendingLogin, String> {
     let bind = callback_bind();
     let listener = tokio::net::TcpListener::bind((bind.as_str(), CALLBACK_PORT))
         .await
@@ -645,7 +686,7 @@ pub async fn begin_login() -> Result<PendingLogin, String> {
     let pkce = Pkce::generate();
     let state = new_state();
     let url = authorize_url(&pkce, &state);
-    let client = build_client()?;
+    let client = build_client_with(explicit)?;
     Ok(PendingLogin {
         url,
         listener,
@@ -959,10 +1000,15 @@ async fn exchange_code(
 /// **必须把回来的 refresh_token 一并存下**：不存的话下一次刷新会用到一个
 /// 已经作废的值，然后用户被迫重新登录。
 pub async fn refresh(auth: &ChatGptAuth) -> Result<ChatGptAuth, String> {
+    refresh_with(auth, None).await
+}
+
+/// 同 [`refresh`]，但显式代理优先。
+pub async fn refresh_with(auth: &ChatGptAuth, explicit: Option<&str>) -> Result<ChatGptAuth, String> {
     if auth.refresh_token.is_empty() {
         return Err("没有 refresh_token（登录时未取得 offline_access），需要重新登录".into());
     }
-    let client = build_client()?;
+    let client = build_client_with(explicit)?;
     let form = [
         ("grant_type", "refresh_token"),
         ("refresh_token", auth.refresh_token.as_str()),
@@ -1040,13 +1086,18 @@ fn truncate(text: &str, max: usize) -> String {
 /// - 未过期 → 直接返回
 /// - 已过期 → refresh；refresh 也失败时提示重新登录
 pub async fn ensure_fresh() -> Result<ChatGptAuth, String> {
+    ensure_fresh_with(None).await
+}
+
+/// 同 [`ensure_fresh`]，但显式代理优先。
+pub async fn ensure_fresh_with(explicit: Option<&str>) -> Result<ChatGptAuth, String> {
     let Some(auth) = load()? else {
         return Err("未登录 ChatGPT 订阅：先运行 `echo-agent-core login-chatgpt`".into());
     };
     if !auth.is_expired() {
         return Ok(auth);
     }
-    let fresh = refresh(&auth).await?;
+    let fresh = refresh_with(&auth, explicit).await?;
     save(&fresh)?;
     Ok(fresh)
 }

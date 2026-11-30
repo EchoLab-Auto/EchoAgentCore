@@ -106,6 +106,13 @@ pub struct ProviderConfig {
     /// Anthropic 风格端点的 prompt cache 断点开关（默认开，见
     /// [`providers::anthropic::AnthropicProvider::with_prompt_cache`]）。
     pub prompt_cache: bool,
+    /// 出口代理 URL（仅 `openai-chatgpt` 通道使用）。
+    ///
+    /// 由组合根在建 provider 时从 `echo-agent.host.proxy` 服务现读一次——
+    /// 代理模块在跑的时候它才知道真实地址（端口可配、可停用），而环境变量
+    /// 是进程启动时的快照。`None` = 没有代理模块，回落
+    /// `ECHO_CHATGPT_PROXY` / `HTTPS_PROXY`（行为与加这个字段之前一致）。
+    pub proxy_url: Option<String>,
 }
 
 /// `prompt_cache` 默认 **true**：漏配时应落到"省钱"的一侧（缓存断点只在
@@ -119,6 +126,7 @@ impl Default for ProviderConfig {
             api_key: String::new(),
             thinking: ThinkingMode::default(),
             reasoning_effort: ReasoningEffort::default(),
+            proxy_url: None,
             prompt_cache: true,
         }
     }
@@ -306,8 +314,12 @@ pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, Llm
                 ));
             }
             Ok(Box::new(
-                chatgpt::ChatGptProvider::new(auth, &cfg.model)?
-                    .with_reasoning(cfg.reasoning_effort),
+                chatgpt::ChatGptProvider::new_with_proxy(
+                    auth,
+                    &cfg.model,
+                    cfg.proxy_url.as_deref(),
+                )?
+                .with_reasoning(cfg.reasoning_effort),
             ))
         }
         "ollama" => Ok(Box::new(providers::ollama::OllamaProvider::new(

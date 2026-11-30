@@ -13,6 +13,7 @@ members = [
     "source/modules/agent-module-federation",
     "source/modules/agent-module-loop",
     "source/modules/agent-module-self-update",
+    "source/modules/agent-module-proxy",
     "source/modules/agent-module-sanitize",
     "source/modules/agent-module-shell",
     "source/modules/agent-module-session",
@@ -77,6 +78,7 @@ agent-module-skills = { path = "source/modules/agent-module-skills" }
 agent-module-federation = { path = "source/modules/agent-module-federation" }
 agent-module-loop = { path = "source/modules/agent-module-loop" }
 agent-module-self-update = { path = "source/modules/agent-module-self-update" }
+agent-module-proxy = { path = "source/modules/agent-module-proxy" }
 agent-module-sanitize = { path = "source/modules/agent-module-sanitize" }
 agent-module-shell = { path = "source/modules/agent-module-shell" }
 agent-module-subagent = { git = "https://github.com/EchoLab-Auto/agent-module-subagent", branch = "main" }

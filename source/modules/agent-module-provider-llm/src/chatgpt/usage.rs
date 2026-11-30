@@ -127,11 +127,16 @@ const USAGE_ENDPOINTS: &[&str] = &[
 ///
 /// 15s 超时（与 `balance::fetch_balance` 对齐）。
 pub async fn fetch_usage() -> Result<ChatGptUsage, String> {
-    let auth = auth::ensure_fresh().await?;
+    fetch_usage_with(None).await
+}
+
+/// 同 [`fetch_usage`]，但显式代理优先（组合根从 `echo-agent.host.proxy` 读到的地址）。
+pub async fn fetch_usage_with(proxy_url: Option<&str>) -> Result<ChatGptUsage, String> {
+    let auth = auth::ensure_fresh_with(proxy_url).await?;
     if !auth.usable() {
         return Err("ChatGPT 令牌不完整（缺 account_id），请重新登录".into());
     }
-    let client = auth::build_client()?;
+    let client = auth::build_client_with(proxy_url)?;
 
     let mut last_err = String::from("未发起请求");
     for endpoint in USAGE_ENDPOINTS {

@@ -38,6 +38,9 @@ fn project(cfg: &AgentConfig) -> ProviderConfig {
         thinking: cfg.thinking,
         reasoning_effort: cfg.reasoning_effort,
         prompt_cache: cfg.prompt_cache,
+        // 运行期注入（见 `AgentConfig::proxy_url`）：组合根在构造 agent 前
+        // 从 `echo-agent.host.proxy` 写进来，这里只负责透传。
+        proxy_url: cfg.proxy_url.clone(),
     }
 }
 
