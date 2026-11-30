@@ -5,11 +5,12 @@ title: "LLM Provider 模块"
 group: Core
 x: 3948
 y: 552
+link: ["chatgpt-subscription | ChatGPT 订阅接入"]
 ---
 
 # LLM Provider 模块
 
-> **定位**：`echo-agent.provider.llm` **这个模块本身**——provider 构建与两条装饰器的归属、13 条 API 命令域、以及「模块声明命令、宿主执行副作用」这条分工线为什么这么划。模型选择与供应商池的使用语义见 [设置 · API](../panel/settings-api.md)；provider 抽象与消息词汇见 [框架（内核）](../core/frame.md)。读者：加一家 provider、改装饰器、或排查「切模型没生效」的开发者。
+> **定位**：`echo-agent.provider.llm` **这个模块本身**——provider 构建与两条装饰器的归属、13 条 API 命令域、以及「模块声明命令、宿主执行副作用」这条分工线为什么这么划。模型选择与供应商池的使用语义见 [设置 · API](../panel/settings-api.md)；provider 抽象与消息词汇见 [框架（内核）](../core/frame.md)。ChatGPT 订阅通道（`openai-chatgpt`：凭据是 OAuth 登录态而非 api_key、协议走 Responses API）见 [ChatGPT 订阅接入](../core/chatgpt-subscription.md)。读者：加一家 provider、改装饰器、或排查「切模型没生效」的开发者。
 
 ## 它拥有什么、不拥有什么
 

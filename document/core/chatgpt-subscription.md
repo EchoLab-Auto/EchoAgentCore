@@ -3,8 +3,8 @@ prodoc: true
 id: chatgpt-subscription
 title: "ChatGPT 订阅接入"
 group: Core
-x: 5952
-y: 48
+x: 3948
+y: 720
 ---
 
 # ChatGPT 订阅接入（`openai-chatgpt`）
