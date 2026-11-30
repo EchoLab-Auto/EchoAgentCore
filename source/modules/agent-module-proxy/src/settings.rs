@@ -79,6 +79,11 @@ pub struct Settings {
     pub auto_start: bool,
     /// `refresh` 时是否顺带挑节点（挑节点要逐个探测，慢；默认开）。
     pub pick_after_refresh: bool,
+    /// 后台自愈：定时检查代理进程与当前节点，坏了自动修。
+    ///
+    /// 关掉它的唯一场景是"我要手工控节点、不想被自动切换打扰"。默认开——
+    /// 这套机制此前失效两次都是"没人知道它坏了"，而自动检查正是治这个的。
+    pub auto_heal: bool,
 }
 
 impl Default for Settings {
@@ -98,6 +103,7 @@ impl Default for Settings {
                 .collect(),
             auto_start: true,
             pick_after_refresh: true,
+            auto_heal: true,
         }
     }
 }

@@ -39,6 +39,7 @@ pub mod picker;
 pub mod service;
 pub mod settings;
 pub mod supervisor;
+pub mod watchdog;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,10 +65,15 @@ pub fn config_path(data_dir: &Path) -> PathBuf {
 pub fn module(version: &str) -> Arc<dyn echo_module::Module> {
     use echo_context::ServiceKey;
 
+    // 模块级取消信号：自愈循环要能被停掉（卸载 / 进程退出）。
+    // `CancellationToken::clone` 共享同一份状态，所以外层不需要额外持有。
+    let shutdown = tokio_util::sync::CancellationToken::new();
+
     let manifest = ModuleManifest::from_toml(MANIFEST_TOML, version)
         .expect("agent-module-proxy 的 module.toml 解析失败");
     Arc::new(
         BuiltinModule::new(manifest, move |mctx| {
+            let shutdown = shutdown.clone();
             // 数据目录：`[module.config] data_dir` 优先，否则按 XDG 惯例。
             let data_dir = mctx
                 .config()
@@ -136,9 +142,11 @@ pub fn module(version: &str) -> Arc<dyn echo_module::Module> {
             // 只做"轻量判断 + 丢后台任务"：mount 是同步的，而启动要下载二进制、
             // 等端口就绪（几十秒）。在 mount 里同步等会让整个 Core 起得极慢。
             if settings.auto_start && settings.has_subscription() {
+                // 先 clone 一份给后台任务：外层后面还要用 `state`（自愈循环），
+                // 而 `async move` 会把捕获的 Arc 整个搬走。
+                let boot = Arc::clone(&state);
                 tokio::spawn(async move {
-                    // 两份 Arc：一份被阻塞闭包拿走，一份留给错误记录。
-                    let worker = Arc::clone(&state);
+                    let worker = Arc::clone(&boot);
                     let result = tokio::task::spawn_blocking(move || {
                         // 已经在跑（上一轮 Core 退出时代理没死）就不要重启：
                         // 重启会让正在飞的请求失败，而代理本来就在正常工作。
@@ -148,7 +156,7 @@ pub fn module(version: &str) -> Arc<dyn echo_module::Module> {
                             worker.set_running(true);
                             return Ok::<&'static str, String>("已被 systemd 拉起，复用现有实例");
                         }
-                        start_in_background(&worker)?;
+                        start_proxy(&worker)?;
                         let _ = supervisor::wait_provider(
                             &settings,
                             config::GROUP,
@@ -161,7 +169,7 @@ pub fn module(version: &str) -> Arc<dyn echo_module::Module> {
                         Ok(Ok(note)) => tracing::info!(module = MODULE_ID, note, "代理就绪"),
                         Ok(Err(error)) => {
                             tracing::warn!(module = MODULE_ID, %error, "代理自动启动失败");
-                            state.set_error(Some(error));
+                            boot.set_error(Some(error));
                         }
                         Err(error) => {
                             tracing::warn!(module = MODULE_ID, %error, "代理启动任务崩溃")
@@ -170,29 +178,96 @@ pub fn module(version: &str) -> Arc<dyn echo_module::Module> {
                 });
             }
 
+            // 4) 后台自愈（2026-11）。
+            //
+            // 这套机制此前失效两次都是"没人知道它什么时候坏了"：节点停了、
+            // 订阅换了命名风格。两者都可以被自动发现并自动修好。
+            //
+            // 首轮延后 60 秒由 watchdog 自己负责（启动期 auto_start 正在拉
+            // 代理，立刻检查只会得到假失败）。
+            if settings.auto_heal {
+                watchdog::spawn(Arc::clone(&state), shutdown.child_token());
+            }
+
             Ok(keeps)
         }),
     )
 }
 
-/// 后台自动启动的最小实现（不碰面板服务的错误记录路径）。
-fn start_in_background(state: &Arc<service::ProxyState>) -> Result<(), String> {
+// ---------------------------------------------------------------------------
+// 三个动作：生成配置 / 启动 / 停止
+//
+// 放在 `lib.rs` 而不是 `service.rs` 的私有方法里，是因为它们有**三个**调用方：
+// 面板服务、启动期 auto_start、后台自愈。三处逻辑必须完全一致——不一致的
+// 典型症状是"面板点启动能成功，但自动启动总是失败"（少了一步生成配置）。
+// ---------------------------------------------------------------------------
+
+/// 按当前设置生成 mihomo 配置。返回写入的字节数。
+pub(crate) fn write_config(state: &Arc<service::ProxyState>) -> Result<usize, String> {
     let settings = state.settings();
     settings.validate()?;
+    if !settings.has_subscription() {
+        return Err("还没有填订阅地址（在「网络代理」里填机场给的 Clash 订阅链接）".into());
+    }
+    let text = config::render(&settings);
+    let path = config_path(state.data_dir());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建 {} 失败：{error}", parent.display()))?;
+    }
+    // 先写临时文件再换名：写一半被中断不会留下半份配置（半份配置会让下一次
+    // 启动报语法错，而真正原因是"上次写坏了"）。
+    let temporary = path.with_extension(format!("yaml.part{}", std::process::id()));
+    std::fs::write(&temporary, text.as_bytes())
+        .map_err(|error| format!("写入 {} 失败：{error}", temporary.display()))?;
+    std::fs::rename(&temporary, &path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("提交 {} 失败：{error}", path.display())
+    })?;
+    Ok(text.len())
+}
+
+/// 启动代理（幂等：内部先 stop）。**阻塞**，调用方放在阻塞线程里跑。
+pub(crate) fn start_proxy(state: &Arc<service::ProxyState>) -> Result<(), String> {
+    let settings = state.settings();
+    settings.validate()?;
+    if !settings.has_subscription() {
+        return Err("还没有填订阅地址".into());
+    }
+    // 配置不存在就先按当前设置生成一份，否则 mihomo 一启动就退出。
     let path = config_path(state.data_dir());
     if !path.exists() {
-        let text = config::render(&settings);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("创建 {} 失败：{error}", parent.display()))?;
-        }
-        std::fs::write(&path, text.as_bytes())
-            .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
+        write_config(state)?;
     }
     supervisor::start(&settings, state.data_dir())?;
     supervisor::wait_ready(&settings, Duration::from_secs(20))?;
     state.set_running(true);
+    // provider 拉订阅是异步的：拿到成员数只是为了让面板立刻有内容可看，
+    // 失败不阻断启动（订阅可能暂时拉不到，下次 refresh / 自愈会补）。
+    let _ = supervisor::wait_provider(&settings, config::GROUP, Duration::from_secs(45));
     Ok(())
+}
+
+/// 停代理（幂等）。
+pub(crate) fn stop_proxy(state: &Arc<service::ProxyState>) -> Result<(), String> {
+    let settings = state.settings();
+    supervisor::stop(&settings.unit_name)?;
+    state.set_running(false);
+    Ok(())
+}
+
+/// 重新生成配置；若代理正在跑，重启它让新配置生效。
+///
+/// 返回是否真的重启了（配置改了但代理没在跑时，下一次启动自然用新配置）。
+pub(crate) fn refresh_proxy(state: &Arc<service::ProxyState>) -> Result<bool, String> {
+    write_config(state)?;
+    if !state.is_running() {
+        return Ok(false);
+    }
+    // mihomo 只在启动时读配置——改了文件不重启等于没改。
+    stop_proxy(state)?;
+    start_proxy(state)?;
+    Ok(true)
 }
 
 #[cfg(test)]

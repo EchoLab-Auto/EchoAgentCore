@@ -93,7 +93,7 @@ impl ProxyState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = error;
     }
 
-    fn record_pick(&self, outcome: picker::PickOutcome) {
+    pub(crate) fn record_pick(&self, outcome: picker::PickOutcome) {
         *self
             .last_pick
             .write()
@@ -217,54 +217,15 @@ impl ProxyService {
 
     /// 生成配置（订阅 → config.yaml）。返回生成的字节数。
     fn refresh_config(&self) -> Result<usize, String> {
-        let settings = self.state.settings();
-        settings.validate()?;
-        if !settings.has_subscription() {
-            return Err("还没有填订阅地址（在「网络代理」里填机场给的 Clash 订阅链接）".into());
-        }
-        let text = config::render(&settings);
-        let path = super::config_path(&self.state.data_dir);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("创建 {} 失败：{error}", parent.display()))?;
-        }
-        // 先写临时文件再换名：写一半被中断不会留下半份配置（半份配置会让
-        // 下一次启动报语法错，而真正原因是"上次写坏了"）。
-        let temporary = path.with_extension(format!("yaml.part{}", std::process::id()));
-        std::fs::write(&temporary, text.as_bytes())
-            .map_err(|error| format!("写入 {} 失败：{error}", temporary.display()))?;
-        std::fs::rename(&temporary, &path).map_err(|error| {
-            let _ = std::fs::remove_file(&temporary);
-            format!("提交 {} 失败：{error}", path.display())
-        })?;
-        Ok(text.len())
+        super::write_config(&self.state)
     }
 
     fn start(&self) -> Result<(), String> {
-        let settings = self.state.settings();
-        settings.validate()?;
-        if !settings.has_subscription() {
-            return Err("还没有填订阅地址".into());
-        }
-        // 配置不存在就先按当前设置生成一份，否则 mihomo 一启动就退出。
-        let path = super::config_path(&self.state.data_dir);
-        if !path.exists() {
-            self.refresh_config()?;
-        }
-        supervisor::start(&settings, &self.state.data_dir)?;
-        supervisor::wait_ready(&settings, Duration::from_secs(20))?;
-        self.state.set_running(true);
-        // provider 拉订阅是异步的：拿到成员数只是为了让面板立刻有内容可看，
-        // 失败不阻断启动（订阅可能暂时拉不到，下次 refresh 会补）。
-        let _ = supervisor::wait_provider(&settings, config::GROUP, Duration::from_secs(45));
-        Ok(())
+        super::start_proxy(&self.state)
     }
 
     fn stop(&self) -> Result<(), String> {
-        let settings = self.state.settings();
-        supervisor::stop(&settings.unit_name)?;
-        self.state.set_running(false);
-        Ok(())
+        super::stop_proxy(&self.state)
     }
 }
 
