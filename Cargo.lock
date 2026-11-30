@@ -156,7 +156,7 @@ dependencies = [
 [[package]]
 name = "agent-module-prodoc"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/agent-module-prodoc?branch=main#3f401b1adf4aecb2b2d81d8afb31e3d231f56f69"
+source = "git+https://github.com/EchoLab-Auto/agent-module-prodoc?branch=main#daa72481f74dd4103db372142db0994471a5740c"
 dependencies = [
  "echo-defs",
  "echo-module",
