@@ -180,6 +180,45 @@ impl Agent {
         });
     }
 
+    /// 模块命令的**成功载荷**：能解成 `BackendEvent` 就发出去（否则什么也不做）。
+    ///
+    /// ## 为什么必须做这一步（2026-11：联邦全部命令静默无回执）
+    ///
+    /// `Contribution::Command` 的处理器签名是 `Result<Value, String>`。实测只有
+    /// **联邦**把事件放在 `Ok` 里返回（`admin::handle_service` 结尾就是
+    /// `serde_json::to_value(event)`）；其余命令域（session / shell / skills /
+    /// provider / self-update / transcript）一律 `Ok(Null)`，事件由处理器自己
+    /// 经宿主接缝发出。
+    ///
+    /// 此前这里写的是 `Ok(_) => {}`——载荷直接丢弃。于是联邦的命令**副作用照常
+    /// 发生**（邀请 token 生成了、占位登记了、配置写回了），面板却收不到任何
+    /// 回执：`RequestFederationInvite` 等 8 秒超时，向导只能报「未返回邀请串」。
+    /// 这条链路上没有任何一处报错，所以它看起来像"联邦连不上"，实际是
+    /// "结果没人转交"。
+    ///
+    /// 为什么不用"仅联邦特判"：`Ok(值)` 目前**没有任何消费方**（宿主一直丢弃），
+    /// 所以把它统一解释成"要转发给前端的事件"不会影响既有模块（它们的值都是
+    /// null，直接跳过）；而写成特判就得在宿主里维护一份联邦命令名清单，那正是
+    /// 模块化想删掉的东西。
+    ///
+    /// 解不出 `BackendEvent` 时不吞掉：打一条 warn（模块与宿主的线格式漂移要
+    /// 能看见），但也不 panic——一条命令的回执格式不对，不该带崩整个回合。
+    pub(crate) fn emit_module_command_result(&self, payload: serde_json::Value) {
+        if payload.is_null() {
+            return;
+        }
+        match serde_json::from_value::<BackendEvent>(payload) {
+            Ok(event) => self.emit(event),
+            Err(error) => {
+                tracing::warn!(
+                    session = %self.team_id().unwrap_or_default(),
+                    %error,
+                    "模块命令返回的载荷不是合法的 BackendEvent（模块与宿主线格式漂移？）"
+                );
+            }
+        }
+    }
+
     pub async fn apply_command(self: &std::sync::Arc<Self>, cmd: BackendCommand) {
         // ---- 去主智能体：会话类命令按显式 team_id 路由 ----
         // 每个智能体一律平等；没有"默认人格"兜底，缺失 team_id 直接报错。
@@ -244,7 +283,10 @@ impl Agent {
             let host = self.module_host();
             if let Some(outcome) = host.dispatch_command_for(self, &probe).await {
                 match outcome {
-                    Ok(_) => {}
+                    // 成功载荷**要转发**：联邦把事件放在这里返回（原因见
+                    // `emit_module_command_result` 的文档）——此前丢弃它，
+                    // 于是联邦全部命令在面板上静默无回执。
+                    Ok(payload) => self.emit_module_command_result(payload),
                     Err(message) => self.emit(BackendEvent::Error {
                         session_id: None,
                         message,

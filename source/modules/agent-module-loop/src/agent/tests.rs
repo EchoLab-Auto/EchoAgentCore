@@ -6319,3 +6319,67 @@ async fn api_config_events_keep_provider_and_model_in_sync() {
         "provider 与 model 必须同源（persona 引用的那个 profile）"
     );
 }
+
+// ── 模块命令的成功载荷必须转发（2026-11：联邦全部命令静默无回执）───────
+
+/// 造一个能收事件的 agent（工具/技能注册表都用默认空表，本组不碰执行链）。
+fn agent_with_sink() -> (Agent, Arc<std::sync::Mutex<Vec<BackendEvent>>>) {
+    let agent = test_agent(Arc::new(MockProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        reply: "ok".into(),
+    }));
+    let received = Arc::new(std::sync::Mutex::new(Vec::<BackendEvent>::new()));
+    let sink = received.clone();
+    agent.attach_event_sink(Arc::new(move |event: BackendEvent| {
+        sink.lock().expect("events poisoned").push(event);
+    }));
+    (agent, received)
+}
+
+/// 联邦把事件放在**返回值**里（`admin::handle_service` 结尾就是
+/// `serde_json::to_value(event)`），宿主必须把它转成事件发出去。
+///
+/// 这条守的是一次实测故障：`Ok(_) => {}` 把载荷丢掉之后，邀请 token 生成了、
+/// 占位登记了、日志里也有，面板却永远等不到回执——向导 8 秒超时后只能报
+/// 「未返回邀请串」，看起来像"联邦连不上"，实际是"结果没人转交"。
+#[tokio::test]
+async fn module_command_payload_is_forwarded_as_event() {
+    let (agent, received) = agent_with_sink();
+    agent.emit_module_command_result(serde_json::json!({
+        "FederationInvite": { "invite": "echofed://10.0.0.5:3133#tok" }
+    }));
+    let events = received.lock().expect("events poisoned");
+    let invite = events
+        .iter()
+        .find_map(|event| match event {
+            BackendEvent::FederationInvite { invite } => Some(invite.clone()),
+            _ => None,
+        })
+        .expect("邀请串必须作为事件发出去");
+    assert_eq!(invite, "echofed://10.0.0.5:3133#tok");
+}
+
+/// `Ok(Null)` 是其余命令域的正常形态（事件由处理器自己经接缝发出）——
+/// 转发层必须**一个事件都不发**，否则每个 session/shell/provider 命令都会
+/// 多出一条噪音（而且是无字段的畸形事件）。
+#[tokio::test]
+async fn null_module_command_payload_emits_nothing() {
+    let (agent, received) = agent_with_sink();
+    agent.emit_module_command_result(serde_json::Value::Null);
+    assert!(
+        received.lock().expect("events poisoned").is_empty(),
+        "空载荷不该产生任何事件"
+    );
+}
+
+/// 解不出 `BackendEvent` 的载荷：不发事件、不 panic（只是模块与宿主的线格式
+/// 漂移，一条命令的回执格式不对不该带崩回合）。
+#[tokio::test]
+async fn malformed_module_command_payload_is_dropped_without_panic() {
+    let (agent, received) = agent_with_sink();
+    agent.emit_module_command_result(serde_json::json!({ "TotallyUnknownOp": { "x": 1 } }));
+    assert!(
+        received.lock().expect("events poisoned").is_empty(),
+        "未知变体不该被当成事件发出去"
+    );
+}
