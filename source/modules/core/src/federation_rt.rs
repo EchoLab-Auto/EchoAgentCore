@@ -12,6 +12,24 @@ use crate::*;
 /// 与人格同源。零人格节点的执行宿主与事件出口都落到它身上。
 pub(crate) const CORE_AGENT_ID: &str = "__core";
 
+/// 未配对邀请占位的存活上限（2026-11：1 小时 → **10 分钟**）。
+///
+/// 语义是「一次配对动作的有效期」：面板生成邀请串 → 对端粘贴回连，正常几秒
+/// 到几十秒。超过这个窗口还没配上，那条占位就只是幽灵 peer——它占着 Peer
+/// 表、在面板上占一行、还会让 token 唯一性校验多比一条。
+///
+/// 10 分钟而不是更短：允许"先复制邀请串、再去另一台机器上操作"的正常节奏，
+/// 且跨机操作常常要切窗口、等 DNS/防火墙生效。
+pub(crate) const INVITE_PLACEHOLDER_TTL: std::time::Duration =
+    std::time::Duration::from_secs(10 * 60);
+
+/// 过期清扫的检查周期（与泵里已有的会话导入残片清扫同一个 tick）。
+///
+/// 60 秒粒度意味着实际存活落在 `TTL ~ TTL+60s`；对"清理幽灵 peer"这个目标
+/// 完全够用，且不必为它单独起第二条定时器。
+pub(crate) const INVITE_PLACEHOLDER_SWEEP_EVERY: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
 /// 联邦路由上下文（Phase 2）：路由泵与代理工具注册共用的句柄束。
 pub(crate) struct FederationRuntime {
     pub(crate) federation: Arc<agent_module_federation::Federation>,
@@ -63,8 +81,13 @@ pub(crate) struct FederationRuntime {
     pub(crate) merged_management_token: Option<String>,
     /// 邀请占位登记表（占位名 → 创建时刻，运行时-only；2026-10 审计）：
     /// 显式记账替代「名字前缀 invite-」猜测——用户配置名含该前缀时不再被
-    /// 误提升/误覆盖权限；超时（1h）未配对的占位在生成新邀请时顺带清扫
-    /// （此前只增不减，面板出现无法取消的幽灵 peer）。
+    /// 误提升/误覆盖权限。
+    ///
+    /// 过期清理由 [`INVITE_PLACEHOLDER_TTL`] 决定，**两条路都会做**：生成新
+    /// 邀请时顺带清（`register_invite`），以及联邦事件泵的 60 秒定时清扫
+    /// （[`sweep_expired_invite_placeholders`]）。只有前者时，「发一次邀请就
+    /// 不管了」的部署里占位永久驻留——docker-bin 上曾堆出一长串 `invite-*`
+    /// 幽灵 peer，正是因为旧版本只有 1 小时阈值且仅在新邀请时触发。
     pub(crate) invite_placeholders:
         std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// 进行中的会话迁移 ack 通道：`transfer_id → 已确认块数的 watch sender`。
@@ -512,9 +535,12 @@ pub(crate) async fn federation_router_pump(
     // 目标侧会话导入缓冲（P3-2b）：transfer_id → 有序分块。
     let mut imports: std::collections::HashMap<String, federation_import::ImportBuffer> =
         std::collections::HashMap::new();
-    // 导入缓冲过期清扫（2026-10 巡检 P1）：对端断链/中途放弃的残片定期回收
-    // （此前仅在凑齐时移除，残片永久驻留）。
-    let mut import_sweep = tokio::time::interval(std::time::Duration::from_secs(60));
+    // 周期清扫（同一个 tick 干两件互不相干的事，避免为"清理"再起一条定时器）：
+    //   ① 会话导入残片（2026-10 巡检 P1）：对端断链/中途放弃的残片定期回收
+    //      ——此前仅在凑齐时移除，残片永久驻留；
+    //   ② 未配对邀请占位（2026-11）：超 10 分钟即移除。此前只在生成新邀请时
+    //      顺带清 1 小时以上的，"发一次就不管"的部署里占位永久驻留。
+    let mut import_sweep = tokio::time::interval(INVITE_PLACEHOLDER_SWEEP_EVERY);
     import_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -526,6 +552,18 @@ pub(crate) async fn federation_router_pump(
                         dropped,
                         "stale session imports swept (peer disconnected or abandoned)"
                     );
+                }
+                let expired = sweep_expired_invite_placeholders(&rt).await;
+                if !expired.is_empty() {
+                    tracing::info!(
+                        target: "federation",
+                        count = expired.len(),
+                        peers = ?expired,
+                        "expired invite placeholders swept (unpaired past TTL)"
+                    );
+                    // 广播一份新状态：占位已从 Peer 表消失，面板要同步收起
+                    // 那几行——否则用户得手动点「刷新」才看得见清理结果。
+                    broadcast_federation_status(&rt).await;
                 }
             }
             event = rx.recv() => {
@@ -821,6 +859,67 @@ pub(crate) async fn broadcast_federation_status(rt: &FederationRuntime) {
     // 进程级核心服务代理 `__core`——否则联邦状态变化静默丢失。
     let event = rt.status_event().await;
     rt.emit_federation_event(event).await;
+}
+
+/// 从登记表里摘出已过期的占位名（**纯函数**：`now` 显式传入，边界可测）。
+///
+/// 判据是 `>= TTL`：恰好到点即算过期——"存活不超过 TTL"比"必须超过 TTL"
+/// 更贴合这个常量的语义，也避免定时器 tick 与 TTL 同值时卡在边界。
+pub(crate) fn split_expired_placeholders(
+    registry: &mut std::collections::HashMap<String, std::time::Instant>,
+    ttl: std::time::Duration,
+    now: std::time::Instant,
+) -> Vec<String> {
+    let expired: Vec<String> = registry
+        .iter()
+        .filter(|(_, created)| now.saturating_duration_since(**created) >= ttl)
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in &expired {
+        registry.remove(name);
+    }
+    expired
+}
+
+/// 清扫过期邀请占位：Peer 表移除 + 名字↔node 映射清理。
+///
+/// ## 为什么需要周期清扫（2026-11）
+///
+/// 此前只有一条清理路径：**生成新邀请时**顺带清掉超龄的（1 小时）。于是
+/// 「发一次邀请就不管了」的部署里占位永久驻留——docker-bin 上堆出一长串
+/// `invite-*` 幽灵 peer 就是这么来的（配合旧版"命令回执被丢弃 → 面板超时 →
+/// 向导自动换向重试"，一次配对动作能连开三四条）。
+///
+/// 现在由联邦事件泵每 [`INVITE_PLACEHOLDER_SWEEP_EVERY`] 调一次，与"有没有
+/// 人再生成邀请"完全解耦。
+///
+/// 占位一定没有活跃链路：`LinkEvent::Up` 的路径会先把它提升成正式配置条目
+/// （[`promote_paired_invite_placeholders`]）并从登记表里摘掉。所以这里只做
+/// 移除，不需要走"删除一条已配对的 peer"那套告警。
+pub(crate) async fn sweep_expired_invite_placeholders(rt: &FederationRuntime) -> Vec<String> {
+    let expired = {
+        let mut registry = rt
+            .invite_placeholders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 锁在 await 前释放（MutexGuard 非 Send）。
+        split_expired_placeholders(
+            &mut registry,
+            INVITE_PLACEHOLDER_TTL,
+            std::time::Instant::now(),
+        )
+    };
+    for name in &expired {
+        // 停重连循环 + 从 Peer 表摘除 + 清诊断表（url 为空的占位没有拨号循环，
+        // 但这是 remove_peer 的统一收尾，不必为占位写特例）。
+        rt.federation.remove_peer(name).await;
+        // 名字↔node 映射兜底清理：占位正常不会有 Up 链路，留下就是脏数据。
+        let node = rt.peer_names.write().await.remove(name);
+        if let Some(node) = node {
+            rt.node_to_peer.write().await.remove(&node);
+        }
+    }
+    expired
 }
 
 /// 执行宿主的沙箱根 = 各宿主工作区**本地**目录的并集。
@@ -2620,5 +2719,145 @@ mod directory_tests {
             !wire.contains("super-secret-panel-key"),
             "panel 密钥绝不能进事件流：{wire}"
         );
+    }
+}
+
+#[cfg(test)]
+mod invite_placeholder_expiry_tests {
+    //! 未配对邀请占位的**过期清扫**（2026-11：1 小时 → 10 分钟 + 周期自动清）。
+    //!
+    //! 背景是一次实测：docker-bin 上堆出一长串 `invite-*` 幽灵 peer。两个原因
+    //! 叠在一起——旧版把命令回执丢了（面板超时 → 向导换向重试 → 每次都真开了
+    //! 一条占位），而清理只在"生成新邀请时"顺带做、阈值还是 1 小时。
+    //!
+    //! 这组用例钉住新的契约：**TTL 到点即摘**（不论有没有人再生成邀请），且
+    //! 摘的是 Peer 表里的实体（Panel 显示的就是它）。
+
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        split_expired_placeholders, sweep_expired_invite_placeholders, INVITE_PLACEHOLDER_TTL,
+    };
+
+    fn runtime(dir: &std::path::Path) -> Arc<super::FederationRuntime> {
+        super::remote_tool_install_tests::runtime(dir)
+    }
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("echo-fed-invite-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `now` 之前 `age` 的时刻（`Instant` 不支持 future 相减，统一往过去推）。
+    fn ago(now: Instant, age: Duration) -> Instant {
+        now.checked_sub(age).expect("测试环境的 Instant 太短")
+    }
+
+    /// TTL 边界：差 1 秒保留、恰好到点清理、远超清理。
+    ///
+    /// 恰好到点算过期是**刻意的**（`>=`）：定时器 tick 与 TTL 撞值时不该还
+    /// 留着那条占位，否则"10 分钟"会变成"10 分钟 ~ 11 分钟"里的一段模糊。
+    #[test]
+    fn placeholder_expires_at_the_ttl_boundary() {
+        let now = Instant::now();
+        let mut registry = std::collections::HashMap::from([
+            (
+                "invite-fresh".to_string(),
+                ago(now, INVITE_PLACEHOLDER_TTL - Duration::from_secs(1)),
+            ),
+            ("invite-exact".to_string(), ago(now, INVITE_PLACEHOLDER_TTL)),
+            (
+                "invite-stale".to_string(),
+                ago(now, INVITE_PLACEHOLDER_TTL * 3),
+            ),
+        ]);
+
+        let expired = split_expired_placeholders(&mut registry, INVITE_PLACEHOLDER_TTL, now);
+
+        let mut expired = expired;
+        expired.sort();
+        assert_eq!(
+            expired,
+            vec!["invite-exact".to_string(), "invite-stale".to_string()],
+            "到点即摘；未到点的必须留下"
+        );
+        assert!(registry.contains_key("invite-fresh"), "新鲜占位不该被摘");
+        assert_eq!(registry.len(), 1);
+    }
+
+    /// 端到端：清扫把占位从 **Peer 表**移除（Panel 的列表读的就是这张表），
+    /// 同时保住仍在有效期内的占位与正式 peer 配置。
+    #[tokio::test]
+    async fn sweep_removes_expired_placeholders_from_the_peer_table() {
+        use agent_module_federation::PeerConfig;
+
+        let dir = tmpdir("sweep");
+        let rt = runtime(&dir);
+        for name in ["invite-expired", "invite-fresh"] {
+            rt.federation
+                .add_peer(PeerConfig {
+                    name: name.into(),
+                    url: String::new(), // 占位：仅接受连入
+                    token: format!("{name}-token"),
+                })
+                .await;
+        }
+        // 一条**正式**配置（不是占位、不在登记表里）：清扫绝不能碰它。
+        rt.federation
+            .add_peer(PeerConfig {
+                name: "gpu-box".into(),
+                url: "ws://10.0.0.9:3132".into(),
+                token: "real-token".into(),
+            })
+            .await;
+
+        let now = Instant::now();
+        {
+            let mut registry = rt
+                .invite_placeholders
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            registry.insert(
+                "invite-expired".into(),
+                ago(now, INVITE_PLACEHOLDER_TTL + Duration::from_secs(60)),
+            );
+            registry.insert("invite-fresh".into(), now);
+        }
+
+        let swept = sweep_expired_invite_placeholders(&rt).await;
+        assert_eq!(swept, vec!["invite-expired".to_string()]);
+
+        let names: Vec<String> = rt
+            .federation
+            .peer_configs()
+            .await
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert!(
+            !names.contains(&"invite-expired".to_string()),
+            "过期占位必须从 Peer 表消失: {names:?}"
+        );
+        assert!(
+            names.contains(&"invite-fresh".to_string()),
+            "未过期占位要留着（对端可能正在回连）: {names:?}"
+        );
+        assert!(
+            names.contains(&"gpu-box".to_string()),
+            "正式配置不该被清扫碰到: {names:?}"
+        );
+
+        // 登记表同步：摘掉的不会下次再被扫一遍。
+        let registry = rt
+            .invite_placeholders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!registry.contains_key("invite-expired"));
+        assert!(registry.contains_key("invite-fresh"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

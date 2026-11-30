@@ -222,24 +222,24 @@ impl FederationAdminHost for RuntimeAdminHost {
                 token: token.to_string(),
             })
             .await;
-        // 占位登记 + 存量清扫（2026-10 审计 P1-2）：未配对占位此前只增不减
-        // （面板幽灵 peer、无取消入口）——生成新邀请时顺带清理超过 1 小时且
-        // 未配对的旧占位。
+        // 占位登记 + 顺带清扫（2026-10 审计 P1-2；2026-11 改为共用 10 分钟上限）。
+        //
+        // 这里的一次性清扫只是"举手之劳"：**真正的自动清理在联邦事件泵**
+        // （[`crate::federation_rt::sweep_expired_invite_placeholders`]，每
+        // `INVITE_PLACEHOLDER_SWEEP_EVERY` 一次）。两条路共用同一个 TTL 常量，
+        // 否则"生成邀请时"与"定时清扫"会对同一条占位给出两种判定。
         let stale: Vec<String> = {
             let mut registry = rt
                 .invite_placeholders
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let stale: Vec<String> = registry
-                .iter()
-                .filter(|(_, created)| created.elapsed() > std::time::Duration::from_secs(3600))
-                .map(|(name, _)| name.clone())
-                .collect();
-            for name in &stale {
-                registry.remove(name);
-            }
-            stale
-        }; // 锁在 await 前释放（MutexGuard 非 Send）
+            // 锁在 await 前释放（MutexGuard 非 Send）：纯函数只碰登记表。
+            crate::federation_rt::split_expired_placeholders(
+                &mut registry,
+                crate::federation_rt::INVITE_PLACEHOLDER_TTL,
+                std::time::Instant::now(),
+            )
+        };
         for name in &stale {
             rt.federation.remove_peer(name).await;
         }
