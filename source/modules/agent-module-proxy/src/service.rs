@@ -60,36 +60,63 @@ impl InstallState {
     }
 }
 
-/// 安装进度快照（面板每 ~800ms 读一次，渲染进度条）。
+/// 后台任务快照（面板每 ~800ms 读一次，渲染进度与引导）。
 ///
-/// 为什么状态放在模块里、而不是让 `proxy.install` 一路阻塞着把结果返回：
-/// 下载在慢链路上是分钟级的，而面板的服务超时是 **15 秒**——阻塞式返回必然
-/// 先超时，用户看到"失败"而后台还在下。把进度做成**可查询快照**，调用与观察
-/// 就解耦了：`proxy.install` 只负责"开始"，`proxy.status` 回答"到哪了"。
+/// ## 为什么所有长操作都走这一套
+///
+/// 面板的服务超时是 **15 秒**（`panel-services.ts` 的 `SERVICE_TIMEOUT_MS`），
+/// 而这个模块的写操作几乎都超过它：
+///
+/// | 方法 | 最坏耗时 | 超时吗 |
+/// |---|---|---|
+/// | `proxy.install` | 分钟级（下载 16 MB） | 是 |
+/// | `proxy.start` / `restart` | 65s（20s 等控制口 + 45s 等订阅） | 是 |
+/// | `proxy.refresh` | 65s + 挑节点最坏 150s | 是 |
+/// | `proxy.pick` | 预算 150s | 是 |
+///
+/// 阻塞式返回的后果是**固定的**：界面报"超时/失败"，而后台其实成功了。用户
+/// 于是重复点击，每次又拖长一轮。解法只有一个——调用与观察解耦：写方法只负责
+/// "开始"（1 秒内返回），进度与结果经 `proxy.status.task` 查询。
+///
+/// ## 为什么是单一任务槽而不是队列
+///
+/// 这些操作天然互斥：启动时不能挑节点（控制口还没通），同步订阅时会重启进程
+/// （正在挑的节点会失效）。排队只会让"用户点了三下，代理重启三次"变成常态。
+/// 所以第二请求在入口就被拒，并明确告知"已有任务在跑"。
 #[derive(Debug, Clone)]
-pub struct InstallSnapshot {
+pub struct TaskSnapshot {
+    /// 任务种类：`install` / `start` / `restart` / `refresh` / `pick` / `probe`。
+    /// 空 = 从未跑过。
+    kind: String,
     state: InstallState,
-    /// 阶段标识（`download` / `verify-archive` / `extract` / `verify-binary`
-    /// / `install` / `self-check`），给面板做稳定判断用。
+    /// 阶段标识（`download` / `waiting-controller` / `picking` …），给面板做
+    /// 稳定判断用。
     step: String,
     /// 阶段的人话名称（面板直接显示）。
     label: String,
+    /// 细粒度进度文字（如「已试 3/7 节点」「5.0 MB / 10.0 MB」）。面板直接显示，
+    /// 不做二次解释——这样后端能随时补充线索而不必等前端发版。
+    detail: Option<String>,
     downloaded: u64,
     total: Option<u64>,
+    /// 只有可测的操作才有百分比（安装的下载、挑节点的「已试 N/M」）。
     percent: Option<f64>,
     bytes_per_sec: Option<f64>,
     started_ms: u64,
     finished_ms: Option<u64>,
     error: Option<String>,
-    path: Option<String>,
+    /// 任务自己的结果（安装路径 / 挑中的节点 / 退出码…），成功后才有。
+    result: Option<Value>,
 }
 
-impl InstallSnapshot {
+impl TaskSnapshot {
     fn idle() -> Self {
         Self {
+            kind: String::new(),
             state: InstallState::Idle,
             step: String::new(),
             label: String::new(),
+            detail: None,
             downloaded: 0,
             total: None,
             percent: None,
@@ -97,15 +124,17 @@ impl InstallSnapshot {
             started_ms: 0,
             finished_ms: None,
             error: None,
-            path: None,
+            result: None,
         }
     }
 
-    fn running(started_ms: u64) -> Self {
+    fn running(kind: &str, started_ms: u64) -> Self {
         Self {
+            kind: kind.to_string(),
             state: InstallState::Running,
             step: "starting".into(),
             label: "准备中".into(),
+            detail: None,
             downloaded: 0,
             total: None,
             percent: None,
@@ -113,17 +142,19 @@ impl InstallSnapshot {
             started_ms,
             finished_ms: None,
             error: None,
-            path: None,
+            result: None,
         }
     }
 
-    /// 面板消费的形状。字段名与 Panel 侧的 `ProxyInstall` 接口一一对应。
+    /// 面板消费的形状。字段名与 Panel 侧的 `ProxyTask` 接口一一对应。
     fn to_json(&self) -> Value {
         json!({
+            "kind": self.kind,
             "state": self.state.as_str(),
             "running": self.state == InstallState::Running,
             "step": self.step,
             "label": self.label,
+            "detail": self.detail,
             "downloaded": self.downloaded,
             "total": self.total,
             "percent": self.percent,
@@ -136,7 +167,7 @@ impl InstallSnapshot {
                 self.finished_ms.unwrap_or_else(now_ms).saturating_sub(self.started_ms)
             },
             "error": self.error,
-            "path": self.path,
+            "result": self.result,
         })
     }
 }
@@ -166,8 +197,8 @@ pub struct ProxyState {
     last_pick: RwLock<Option<picker::PickOutcome>>,
     /// 最近一次失败原因（面板展示用；成功后清空）。
     last_error: RwLock<Option<String>>,
-    /// 二进制安装的进度快照（见 [`InstallSnapshot`] 的文档说明）。
-    install: RwLock<InstallSnapshot>,
+    /// 后台任务的进度快照（见 [`TaskSnapshot`] 的文档说明）。
+    task: RwLock<TaskSnapshot>,
     /// 下载阶段的采样器（速率 / 限频），只在安装期间有意义。
     install_track: Mutex<InstallTrack>,
 }
@@ -180,7 +211,7 @@ impl ProxyState {
             running: AtomicBool::new(false),
             last_pick: RwLock::new(None),
             last_error: RwLock::new(None),
-            install: RwLock::new(InstallSnapshot::idle()),
+            task: RwLock::new(TaskSnapshot::idle()),
             install_track: Mutex::new(InstallTrack {
                 last_emit: Instant::now(),
                 last_bytes: 0,
@@ -240,20 +271,21 @@ impl ProxyState {
 }
 
 impl ProxyState {
-    /// 开始一次安装：返回 `false` 表示已有安装在跑（**不重入**）。
+    /// 开始一个后台任务：返回 `false` 表示已有任务在跑（**不重入**）。
     ///
-    /// 重入的后果不是"多下一次"，而是两个线程同时往同一个 `.gz.download`
-    /// 写、同时校验、同时换名——最终可能装上一个半截文件，而校验通过与否
-    /// 取决于谁先 finish。所以入口处就要挡住，而不是靠后面出错。
-    pub(crate) fn begin_install(&self) -> bool {
+    /// 重入的后果不是"多下一次"，而是两个线程同时改同一份配置/同一个单元：
+    /// 两个 install 同写一个 `.gz.download`（可能装上半截文件）、start 与
+    /// refresh 同时 `systemctl start`（transient 单元名相同，后一个会顶掉
+    /// 前一个进程），而"谁先 finish"决定最终状态。所以入口处就要挡住。
+    pub(crate) fn begin_task(&self, kind: &str) -> bool {
         let mut snapshot = self
-            .install
+            .task
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if snapshot.state == InstallState::Running {
             return false;
         }
-        *snapshot = InstallSnapshot::running(now_ms());
+        *snapshot = TaskSnapshot::running(kind, now_ms());
         drop(snapshot);
         if let Ok(mut track) = self.install_track.lock() {
             track.last_emit = Instant::now();
@@ -261,6 +293,34 @@ impl ProxyState {
             track.rate = 0.0;
         }
         true
+    }
+
+    /// 报一个阶段（通用入口）。
+    ///
+    /// `detail` 是**给用户看的细粒度线索**，由调用方组织（如「已试 3/7 节点」）；
+    /// `percent` 只在真能算出来时给，`None` 表示"进度不可测"而不是"0%"。
+    pub(crate) fn update_task(
+        &self,
+        step: &str,
+        label: &str,
+        detail: Option<String>,
+        percent: Option<f64>,
+    ) {
+        let mut snapshot = self
+            .task
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 任务已结束（被 err 收尾）后到达的阶段一律丢弃：picker 的回调可能在
+        // 外层已经判定失败之后才跑完，写进去会让面板看到"失败的任务还在动"。
+        if snapshot.state != InstallState::Running {
+            return;
+        }
+        snapshot.step = step.to_string();
+        snapshot.label = label.to_string();
+        snapshot.detail = detail;
+        snapshot.percent = percent;
+        // 非下载阶段没有瞬时速率可言。
+        snapshot.bytes_per_sec = None;
     }
 
     /// 记录一个安装阶段。下载阶段的调用是高频的（每 64 KB 一次），这里限频。
@@ -279,9 +339,12 @@ impl ProxyState {
             binary::InstallStep::Downloading { .. } => return,
         };
         let mut snapshot = self
-            .install
+            .task
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if snapshot.state != InstallState::Running {
+            return;
+        }
         snapshot.step = step_id.to_string();
         snapshot.label = label.to_string();
         // **不清零字节计数**：校验的是已经下完的那个包，把百分比打回 0 会让
@@ -323,9 +386,12 @@ impl ProxyState {
         };
 
         let mut snapshot = self
-            .install
+            .task
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if snapshot.state != InstallState::Running {
+            return;
+        }
         snapshot.step = "download".to_string();
         snapshot.label = "下载二进制".to_string();
         snapshot.downloaded = downloaded;
@@ -336,27 +402,28 @@ impl ProxyState {
         snapshot.bytes_per_sec = Some(rate);
     }
 
-    /// 安装成功：记下路径，状态转 `Done`。
-    pub(crate) fn finish_install_ok(&self, path: String) {
+    /// 任务成功：记下结果，状态转 `Done`。
+    pub(crate) fn finish_task_ok(&self, label: &str, result: Option<Value>) {
         let mut snapshot = self
-            .install
+            .task
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         snapshot.state = InstallState::Done;
         snapshot.step = "done".to_string();
-        snapshot.label = "已安装".to_string();
+        snapshot.label = label.to_string();
         snapshot.finished_ms = Some(now_ms());
         snapshot.bytes_per_sec = None;
         snapshot.percent = Some(100.0);
-        snapshot.path = Some(path);
+        snapshot.result = result;
         snapshot.error = None;
+        snapshot.detail = None;
     }
 
-    /// 安装失败：原因同时写进 `last_error`（「上次错误」那一行也看得到）。
-    pub(crate) fn finish_install_err(&self, error: String) {
+    /// 任务失败：原因同时写进 `last_error`（「上次错误」那一行也看得到）。
+    pub(crate) fn finish_task_err(&self, error: String) {
         {
             let mut snapshot = self
-                .install
+                .task
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             snapshot.state = InstallState::Failed;
@@ -365,13 +432,14 @@ impl ProxyState {
             snapshot.finished_ms = Some(now_ms());
             snapshot.bytes_per_sec = None;
             snapshot.error = Some(error.clone());
+            snapshot.detail = None;
         }
         self.set_error(Some(error));
     }
 
-    /// 当前安装快照（面板查询）。
-    pub(crate) fn install_snapshot(&self) -> Value {
-        self.install
+    /// 当前任务快照（面板查询）。
+    pub(crate) fn task_snapshot(&self) -> Value {
+        self.task
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .to_json()
@@ -465,8 +533,8 @@ impl ProxyService {
                 "present": binary_present,
                 "pinned_version": binary::PINNED_VERSION,
             },
-            // 安装进度（`proxy.install` 启动后台任务后由这里查询）。
-            "install": self.state.install_snapshot(),
+            // 后台任务进度（所有长操作都经这里查询，见 [`TaskSnapshot`]）。
+            "task": self.state.task_snapshot(),
             "proxy_url": proxy_url,
             "group": super::config::GROUP,
             "member_count": member_count,
@@ -485,15 +553,8 @@ impl ProxyService {
         }))
     }
 
-    /// 生成配置（订阅 → config.yaml）。返回生成的字节数。
-    fn refresh_config(&self) -> Result<usize, String> {
-        super::write_config(&self.state)
-    }
-
-    fn start(&self) -> Result<(), String> {
-        super::start_proxy(&self.state)
-    }
-
+    /// 停代理（保持**同步**：`systemctl stop` 是秒级，不需要进任务槽——
+    /// 进槽反而会让"用户想立刻中断一个跑偏的启动"被自己的互斥挡住）。
     fn stop(&self) -> Result<(), String> {
         super::stop_proxy(&self.state)
     }
@@ -541,12 +602,8 @@ impl PanelService for ProxyService {
                 //
                 // 语义变化只影响这一个调用点（面板的「下载二进制」按钮）；
                 // 需要"等装完"的人应当轮询 status 而不是等这条回执。
-                if !self.state.begin_install() {
-                    return Ok(json!({
-                        "started": false,
-                        "already_running": true,
-                        "note": "已在下载中，进度见代理状态里的 install 字段",
-                    }));
+                if !self.state.begin_task("install") {
+                    return Ok(busy_payload());
                 }
                 let state = self.state.clone();
                 // detach 的阻塞任务：不 await，回执立刻返回；任务自己在结束时
@@ -561,96 +618,88 @@ impl PanelService for ProxyService {
                     match outcome {
                         Ok(path) => {
                             tracing::info!(path = %path.display(), "mihomo 二进制已安装");
-                            state.finish_install_ok(path.to_string_lossy().to_string());
+                            state.finish_task_ok(
+                                "已安装",
+                                Some(json!({ "path": path.to_string_lossy() })),
+                            );
                         }
                         Err(error) => {
                             tracing::warn!(%error, "mihomo 二进制安装失败");
-                            state.finish_install_err(error);
+                            state.finish_task_err(error);
                         }
                     }
                 });
-                Ok(json!({
-                    "started": true,
-                    "poll": "proxy.status",
-                    "note": "已开始下载；进度见代理状态里的 install 字段",
-                }))
+                Ok(started_payload("proxy.status"))
             }
+            // 同步订阅：生成配置（+ 重启已运行的代理 + 可选挑节点）。
+            // 最坏 65s + 150s，必须后台化——见 [`TaskSnapshot`] 的耗时表。
+            //
+            // 用分支体内的 `begin_task` 而不是 match guard：guard 不成立时
+            // match 会继续往下走到 `other => Err("没有方法")`，而用户真正需要
+            // 知道的是"已有任务在跑"，不是"这个方法不存在"。
             "proxy.refresh" => {
-                blocking(self.state.clone(), |state| {
-                    let service = ProxyService::new(state.clone());
-                    let bytes = service.refresh_config()?;
-                    let settings = state.settings();
-                    let running = state.is_running();
-                    let mut restarted = false;
-                    if running {
-                        // 配置换了必须重启：mihomo 只在启动时读配置。
-                        supervisor::stop(&settings.unit_name)?;
-                        service.start()?;
-                        restarted = true;
+                if !self.state.begin_task("refresh") {
+                    return Ok(busy_payload());
+                }
+                let state = self.state.clone();
+                tokio::task::spawn_blocking(move || {
+                    let outcome = run_refresh(&state);
+                    match outcome {
+                        Ok(result) => state.finish_task_ok("订阅已同步", Some(result)),
+                        Err(error) => state.finish_task_err(error),
                     }
-                    let mut pick_summary = None;
-                    if settings.pick_after_refresh && restarted {
-                        match picker::pick(&settings, config::GROUP, picker::default_budget()) {
-                            Ok(outcome) => {
-                                pick_summary = Some(outcome.summary());
-                                state.record_pick(outcome);
-                            }
-                            Err(error) => {
-                                state.set_error(Some(error.clone()));
-                                pick_summary = Some(format!("挑节点失败：{error}"));
-                            }
-                        }
-                    }
-                    Ok(json!({
-                        "config_bytes": bytes,
-                        "restarted": restarted,
-                        "pick": pick_summary,
-                    }))
-                })
-                .await
+                });
+                Ok(started_payload("proxy.status"))
             }
+            // 挑节点：预算 150s（逐节点切换 + 等连接池重建 + trace），必后台化。
+            // 运行态是**前置条件**，在入口同步检查——不能等后台跑起来才发现
+            // 代理没起（那样用户会看到一个必然失败的任务在转圈）。
             "proxy.pick" => {
-                blocking(self.state.clone(), |state| {
-                    let settings = state.settings();
-                    if !state.is_running() {
-                        return Err("代理没在运行，先启动它".into());
+                if !self.state.is_running() {
+                    return Err("代理没在运行，先启动它".into());
+                }
+                if !self.state.begin_task("pick") {
+                    return Ok(busy_payload());
+                }
+                let state = self.state.clone();
+                tokio::task::spawn_blocking(move || {
+                    let outcome = run_pick(&state);
+                    match outcome {
+                        Ok(result) => state.finish_task_ok("已挑到节点", Some(result)),
+                        Err(error) => state.finish_task_err(error),
                     }
-                    match picker::pick(&settings, config::GROUP, picker::default_budget()) {
-                        Ok(outcome) => {
-                            let summary = outcome.summary();
-                            state.record_pick(outcome);
-                            state.set_error(None);
-                            Ok(json!({ "summary": summary }))
-                        }
-                        Err(error) => {
-                            state.set_error(Some(error.clone()));
-                            Err(error)
-                        }
-                    }
-                })
-                .await
+                });
+                Ok(started_payload("proxy.status"))
             }
-            "proxy.start" => {
-                blocking(self.state.clone(), |state| {
-                    ProxyService::new(state.clone()).start()?;
-                    state.set_error(None);
-                    Ok(json!({ "started": true }))
-                })
-                .await
+            // 启动：最坏 65s（20s 等控制口 + 45s 等订阅）——必后台化。
+            "proxy.start" | "proxy.restart" => {
+                let restart = method == "proxy.restart";
+                let kind = if restart { "restart" } else { "start" };
+                // 前置条件同步检查：没订阅地址时后台跑一遍只会转个圈再报错。
+                let settings = self.state.settings();
+                if settings.validate().is_err() || !settings.has_subscription() {
+                    return Err("还没有填订阅地址（在下方「设置」里填机场给的 Clash 订阅链接并保存）".into());
+                }
+                if !self.state.begin_task(kind) {
+                    return Ok(busy_payload());
+                }
+                let state = self.state.clone();
+                tokio::task::spawn_blocking(move || {
+                    let outcome = run_start(&state, restart);
+                    match outcome {
+                        Ok(()) => state.finish_task_ok(
+                            if restart { "已重启" } else { "已启动" },
+                            None,
+                        ),
+                        Err(error) => state.finish_task_err(error),
+                    }
+                });
+                Ok(started_payload("proxy.status"))
             }
             "proxy.stop" => {
                 blocking(self.state.clone(), |state| {
                     ProxyService::new(state.clone()).stop()?;
                     Ok(json!({ "stopped": true }))
-                })
-                .await
-            }
-            "proxy.restart" => {
-                blocking(self.state.clone(), |state| {
-                    let service = ProxyService::new(state.clone());
-                    service.stop()?;
-                    service.start()?;
-                    Ok(json!({ "restarted": true }))
                 })
                 .await
             }
@@ -682,6 +731,147 @@ const METHODS: &[&str] = &[
     "proxy.restart",
     "proxy.probe",
 ];
+
+/// 后台"启动 / 重启"的实体（跑在阻塞线程里）。
+fn run_start(state: &Arc<ProxyState>, restart: bool) -> Result<(), String> {
+    if restart {
+        super::stop_proxy(state)?;
+    }
+    super::start_proxy_with(state, &mut |step| {
+        let (id, label) = match step {
+            super::StartStep::WritingConfig => ("write-config", "生成配置"),
+            super::StartStep::Spawning => ("spawning", "拉起进程"),
+            super::StartStep::WaitingController => ("waiting-controller", "等待控制口就绪"),
+            super::StartStep::WaitingSubscription => {
+                ("waiting-subscription", "等待订阅节点加载")
+            }
+        };
+        state.update_task(id, label, None, None);
+    })?;
+    state.set_error(None);
+    Ok(())
+}
+
+/// 后台"同步订阅"的实体：生成配置 →（在跑则重启）→（可选）挑节点。
+fn run_refresh(state: &Arc<ProxyState>) -> Result<Value, String> {
+    // `refresh_proxy_with` 的返回值是"是否真的重启了"（配置改了但代理没在跑
+    // 时它是 false —— 下次启动自然用新配置）。
+    let restarted = super::refresh_proxy_with(state, &mut |step| {
+        let (id, label) = match step {
+            super::StartStep::WritingConfig => ("write-config", "生成配置"),
+            super::StartStep::Spawning => ("spawning", "拉起进程"),
+            super::StartStep::WaitingController => ("waiting-controller", "等待控制口就绪"),
+            super::StartStep::WaitingSubscription => ("waiting-subscription", "等待订阅节点加载"),
+        };
+        state.update_task(id, label, None, None);
+    })?;
+    let bytes = super::config_size(state);
+
+    let settings = state.settings();
+    let mut pick_summary = None;
+    if settings.pick_after_refresh && restarted {
+        match picker::pick_with_progress(
+            &settings,
+            config::GROUP,
+            picker::default_budget(),
+            &mut |progress| {
+                state.update_task(
+                    "picking",
+                    "挑节点",
+                    Some(format!(
+                        "已试 {}/{} 个节点（当前 {}）",
+                        progress.probed, progress.total, progress.node
+                    )),
+                    Some(if progress.total == 0 {
+                        0.0
+                    } else {
+                        progress.probed as f64 / progress.total as f64 * 100.0
+                    }),
+                );
+            },
+        ) {
+            Ok(outcome) => {
+                pick_summary = Some(outcome.summary());
+                state.record_pick(outcome);
+            }
+            Err(error) => {
+                // 挑节点失败不该让整个"同步订阅"算失败：配置已经生成、进程
+                // 也已经起来了，用户仍然可以手动点「重新挑节点」。
+                state.set_error(Some(error.clone()));
+                pick_summary = Some(format!("挑节点失败：{error}"));
+            }
+        }
+    }
+    Ok(json!({
+        "config_bytes": bytes,
+        "restarted": restarted,
+        "pick": pick_summary,
+    }))
+}
+
+/// 后台"挑节点"的实体。
+fn run_pick(state: &Arc<ProxyState>) -> Result<Value, String> {
+    let settings = state.settings();
+    match picker::pick_with_progress(
+        &settings,
+        config::GROUP,
+        picker::default_budget(),
+        &mut |progress| {
+            state.update_task(
+                "picking",
+                "挑节点",
+                Some(format!(
+                    "已试 {}/{} 个节点（当前 {}）",
+                    progress.probed, progress.total, progress.node
+                )),
+                Some(if progress.total == 0 {
+                    0.0
+                } else {
+                    progress.probed as f64 / progress.total as f64 * 100.0
+                }),
+            );
+        },
+    ) {
+        Ok(outcome) => {
+            let summary = outcome.summary();
+            let node = outcome.node.clone();
+            let location = outcome.location.clone();
+            let exit_ip = outcome.exit_ip.clone();
+            let probed = outcome.probed;
+            state.record_pick(outcome);
+            state.set_error(None);
+            Ok(json!({
+                "summary": summary,
+                "node": node,
+                "location": location,
+                "exit_ip": exit_ip,
+                "probed": probed,
+            }))
+        }
+        Err(error) => {
+            state.set_error(Some(error.clone()));
+            Err(error)
+        }
+    }
+}
+
+/// "已开始"回执：面板拿到后立刻转为轮询，不等结果。
+fn started_payload(poll_method: &str) -> Value {
+    json!({
+        "started": true,
+        "poll": poll_method,
+        "note": "已在后台执行；进度见状态里的 task 字段",
+    })
+}
+
+/// "已有任务在跑"回执：不是错误（用户重复点击很正常），但要当场说清楚。
+fn busy_payload() -> Value {
+    json!({
+        "started": false,
+        "already_running": true,
+        "note": "已有任务在跑，等它结束或先停止代理",
+    })
+}
 
 /// 把阻塞工作丢到阻塞线程池。
 ///
@@ -726,9 +916,57 @@ mod tests {
     // 单测就是不稳定用例）。契约有三条：开始时是 running、进度写进去、
     // 结果留在快照里直到下一次开始。
 
+    /// 任务槽是**跨种类共享**的：启动中不能挑节点（控制口还没通），
+    /// 同步订阅中不能装二进制（会重启进程、把正在写的配置顶掉）。
+    #[test]
+    fn task_slot_is_shared_across_kinds() {
+        let state = state();
+        assert!(state.begin_task("start"));
+        assert_eq!(state.task_snapshot()["kind"], "start");
+        assert!(!state.begin_task("pick"), "启动中不该允许挑节点");
+        assert!(!state.begin_task("install"), "启动中不该允许装二进制");
+        // 槽里仍是启动任务，没被后来的请求顶掉。
+        assert_eq!(state.task_snapshot()["kind"], "start");
+        state.finish_task_ok("已启动", None);
+        assert!(state.begin_task("pick"), "上一个任务结束后应允许新任务");
+        assert_eq!(state.task_snapshot()["kind"], "pick");
+    }
+
+    /// 任务收尾后到达的进度必须被丢弃。
+    ///
+    /// 真实场景：`pick` 的外层已经判定失败（例如控制口在读成员时就断了），
+    /// 而 picker 里某个节点的回调稍后才跑完——写进去会让面板看到"失败的任务
+    /// 还在动"，用户不知道该信哪个。
+    #[test]
+    fn update_task_is_ignored_after_finish() {
+        let state = state();
+        state.begin_task("pick");
+        state.finish_task_err("控制口无响应".into());
+        state.update_task("picking", "挑节点", Some("已试 9/9".into()), Some(100.0));
+        let snapshot = state.task_snapshot();
+        assert_eq!(snapshot["state"], "failed");
+        assert_eq!(snapshot["step"], "failed", "失败后步骤不该被改写");
+        assert_eq!(snapshot["detail"], serde_json::Value::Null);
+    }
+
+    /// 非下载阶段也要能报 detail —— 面板靠它显示「已试 3/7 节点」这类线索。
+    #[test]
+    fn update_task_reports_detail_and_percent() {
+        let state = state();
+        state.begin_task("pick");
+        state.update_task("picking", "挑节点", Some("已试 3/7 个节点".into()), Some(42.8));
+        let snapshot = state.task_snapshot();
+        assert_eq!(snapshot["kind"], "pick");
+        assert_eq!(snapshot["step"], "picking");
+        assert_eq!(snapshot["label"], "挑节点");
+        assert_eq!(snapshot["detail"], "已试 3/7 个节点");
+        assert_eq!(snapshot["percent"], 42.8);
+        assert_eq!(snapshot["bytes_per_sec"], serde_json::Value::Null, "非下载阶段没有速率");
+    }
+
     #[test]
     fn install_snapshot_starts_idle() {
-        let snapshot = state().install_snapshot();
+        let snapshot = state().task_snapshot();
         assert_eq!(snapshot["state"], "idle");
         assert_eq!(snapshot["running"], false);
         assert_eq!(snapshot["percent"], serde_json::Value::Null);
@@ -738,26 +976,26 @@ mod tests {
     #[test]
     fn begin_install_is_not_reentrant() {
         let state = state();
-        assert!(state.begin_install());
-        assert_eq!(state.install_snapshot()["state"], "running");
+        assert!(state.begin_task("install"));
+        assert_eq!(state.task_snapshot()["state"], "running");
         // 第二次必须被挡住：两个线程同写一个 .gz.download 会装上半截文件。
-        assert!(!state.begin_install(), "并发安装必须被拒绝");
-        state.finish_install_ok("/tmp/mihomo".into());
-        assert_eq!(state.install_snapshot()["state"], "done");
+        assert!(!state.begin_task("install"), "并发安装必须被拒绝");
+        state.finish_task_ok("已安装", Some(json!({ "path": "/tmp/mihomo" })));
+        assert_eq!(state.task_snapshot()["state"], "done");
         // 结束后可以再装一次（升级路径）。
-        assert!(state.begin_install(), "上一次已结束，应允许重新开始");
+        assert!(state.begin_task("install"), "上一次已结束，应允许重新开始");
     }
 
     #[test]
     fn download_progress_reports_percent_and_rate() {
         let state = state();
-        state.begin_install();
+        state.begin_task("install");
         // 第一帧：total 刚拿到，percent 为 0，必须立刻可见（不能被限频吃掉）。
         state.update_install(binary::InstallStep::Downloading {
             downloaded: 0,
             total: Some(1000),
         });
-        let snapshot = state.install_snapshot();
+        let snapshot = state.task_snapshot();
         assert_eq!(snapshot["step"], "download");
         assert_eq!(snapshot["total"], 1000);
         assert_eq!(snapshot["percent"], 0.0);
@@ -768,7 +1006,7 @@ mod tests {
             downloaded: 1000,
             total: Some(1000),
         });
-        let snapshot = state.install_snapshot();
+        let snapshot = state.task_snapshot();
         assert_eq!(snapshot["downloaded"], 1000);
         assert_eq!(snapshot["percent"], 100.0);
     }
@@ -776,13 +1014,13 @@ mod tests {
     #[test]
     fn phase_switch_keeps_downloaded_bytes() {
         let state = state();
-        state.begin_install();
+        state.begin_task("install");
         state.update_install(binary::InstallStep::Downloading {
             downloaded: 1000,
             total: Some(1000),
         });
         state.update_install(binary::InstallStep::VerifyingArchive);
-        let snapshot = state.install_snapshot();
+        let snapshot = state.task_snapshot();
         assert_eq!(snapshot["step"], "verify-archive");
         assert_eq!(snapshot["label"], "校验下载包");
         // 校验的是已经下完的包：百分比不能被清零（否则看起来像重下）。
@@ -794,9 +1032,9 @@ mod tests {
     #[test]
     fn install_failure_lands_in_snapshot_and_last_error() {
         let state = state();
-        state.begin_install();
-        state.finish_install_err("网络不通".into());
-        let snapshot = state.install_snapshot();
+        state.begin_task("install");
+        state.finish_task_err("网络不通".into());
+        let snapshot = state.task_snapshot();
         assert_eq!(snapshot["state"], "failed");
         assert_eq!(snapshot["label"], "失败");
         assert_eq!(snapshot["error"], "网络不通");
@@ -813,11 +1051,11 @@ mod tests {
     #[test]
     fn install_done_reports_path_and_elapsed() {
         let state = state();
-        state.begin_install();
-        state.finish_install_ok("/tmp/mihomo".into());
-        let snapshot = state.install_snapshot();
+        state.begin_task("install");
+        state.finish_task_ok("已安装", Some(json!({ "path": "/tmp/mihomo" })));
+        let snapshot = state.task_snapshot();
         assert_eq!(snapshot["state"], "done");
-        assert_eq!(snapshot["path"], "/tmp/mihomo");
+        assert_eq!(snapshot["result"]["path"], "/tmp/mihomo");
         assert_eq!(snapshot["percent"], 100.0);
         assert!(snapshot["finished_ms"].as_u64().unwrap_or(0) > 0, "要有结束时间");
     }

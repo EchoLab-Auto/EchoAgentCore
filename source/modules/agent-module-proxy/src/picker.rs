@@ -61,13 +61,38 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 整个挑选过程的时间上限：超了就返回"已知最好的"，不让面板干等。
 const PICK_BUDGET: Duration = Duration::from_secs(150);
 
-/// 挑节点并钉住。
+/// 挑节点过程中的进度（面板「已试 3/7 节点」）。
+#[derive(Debug, Clone)]
+pub struct PickProgress {
+    /// 已探测的节点数。
+    pub probed: usize,
+    /// 候选总数。
+    pub total: usize,
+    /// 正在试（或刚试完）的节点名。
+    pub node: String,
+}
+
+/// 挑节点并钉住（无进度回调的薄封装）。
 ///
 /// 阻塞式（串行探测），调用方放在阻塞线程里跑。
 pub fn pick(
     settings: &Settings,
     group: &str,
     budget: Duration,
+) -> Result<PickOutcome, String> {
+    pick_with_progress(settings, group, budget, &mut |_| {})
+}
+
+/// 挑节点并钉住，逐节点回调进度。
+///
+/// 为什么需要这个：一次挑选的预算是 150 秒（每个节点要切换 + 等连接池重建
+/// + 打一次 trace），远超面板 15 秒的服务超时。没有进度的话，用户只能盯着
+/// 一个转圈按钮猜"它到底在试第几个、还剩多少"。
+pub fn pick_with_progress(
+    settings: &Settings,
+    group: &str,
+    budget: Duration,
+    on_progress: &mut dyn FnMut(PickProgress),
 ) -> Result<PickOutcome, String> {
     let started = Instant::now();
     let allowed = settings.allowed_country_codes();
@@ -94,6 +119,7 @@ pub fn pick(
     }
 
     let mut outcome = PickOutcome::default();
+    let total = candidates.len();
     for name in candidates {
         if started.elapsed() > budget {
             outcome.skipped.push(format!(
@@ -103,6 +129,11 @@ pub fn pick(
             break;
         }
         outcome.probed += 1;
+        on_progress(PickProgress {
+            probed: outcome.probed,
+            total,
+            node: name.clone(),
+        });
         if let Err(error) = select(&client, &base, group, &name) {
             outcome.skipped.push(format!("{name}: 切换失败（{error}）"));
             continue;

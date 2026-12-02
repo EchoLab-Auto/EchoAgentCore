@@ -227,8 +227,39 @@ pub(crate) fn write_config(state: &Arc<service::ProxyState>) -> Result<usize, St
     Ok(text.len())
 }
 
-/// 启动代理（幂等：内部先 stop）。**阻塞**，调用方放在阻塞线程里跑。
+/// 启动过程中的阶段（给面板显示"卡在哪一步"）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartStep {
+    /// 按当前设置生成配置（配置不存在时）。
+    WritingConfig,
+    /// 拉起 systemd transient 单元。
+    Spawning,
+    /// 等控制口响应（最坏 20 秒）。
+    WaitingController,
+    /// 等 mihomo 拉到订阅成员（最坏 45 秒；失败不阻断）。
+    WaitingSubscription,
+}
+
+/// 当前配置文件的字节数（面板显示"配置 N 字节"用；读不到时 0）。
+pub(crate) fn config_size(state: &Arc<service::ProxyState>) -> usize {
+    std::fs::metadata(config_path(state.data_dir()))
+        .map(|meta| meta.len() as usize)
+        .unwrap_or(0)
+}
+
+/// 启动代理（无进度回调的薄封装）。
 pub(crate) fn start_proxy(state: &Arc<service::ProxyState>) -> Result<(), String> {
+    start_proxy_with(state, &mut |_| {})
+}
+
+/// 启动代理（幂等：内部先 stop）。**阻塞**，调用方放在阻塞线程里跑。
+///
+/// 最坏 65 秒（20s 等控制口 + 45s 等订阅），远超面板 15 秒的服务超时——
+/// 所以面板侧的调用一律走"后台任务 + 轮询进度"，这里的回调就是进度来源。
+pub(crate) fn start_proxy_with(
+    state: &Arc<service::ProxyState>,
+    on_step: &mut dyn FnMut(StartStep),
+) -> Result<(), String> {
     let settings = state.settings();
     settings.validate()?;
     if !settings.has_subscription() {
@@ -237,13 +268,17 @@ pub(crate) fn start_proxy(state: &Arc<service::ProxyState>) -> Result<(), String
     // 配置不存在就先按当前设置生成一份，否则 mihomo 一启动就退出。
     let path = config_path(state.data_dir());
     if !path.exists() {
+        on_step(StartStep::WritingConfig);
         write_config(state)?;
     }
+    on_step(StartStep::Spawning);
     supervisor::start(&settings, state.data_dir())?;
+    on_step(StartStep::WaitingController);
     supervisor::wait_ready(&settings, Duration::from_secs(20))?;
+    // 控制口一通就算起来了：订阅成员是异步拉的，等不到也不该把"启动失败"
+    // 报给用户（代理已经在转发流量了）。
     state.set_running(true);
-    // provider 拉订阅是异步的：拿到成员数只是为了让面板立刻有内容可看，
-    // 失败不阻断启动（订阅可能暂时拉不到，下次 refresh / 自愈会补）。
+    on_step(StartStep::WaitingSubscription);
     let _ = supervisor::wait_provider(&settings, config::GROUP, Duration::from_secs(45));
     Ok(())
 }
@@ -260,13 +295,22 @@ pub(crate) fn stop_proxy(state: &Arc<service::ProxyState>) -> Result<(), String>
 ///
 /// 返回是否真的重启了（配置改了但代理没在跑时，下一次启动自然用新配置）。
 pub(crate) fn refresh_proxy(state: &Arc<service::ProxyState>) -> Result<bool, String> {
+    refresh_proxy_with(state, &mut |_| {})
+}
+
+/// 同 [`refresh_proxy`]，但把启动阶段透传给调用方（面板的进度块）。
+pub(crate) fn refresh_proxy_with(
+    state: &Arc<service::ProxyState>,
+    on_step: &mut dyn FnMut(StartStep),
+) -> Result<bool, String> {
+    on_step(StartStep::WritingConfig);
     write_config(state)?;
     if !state.is_running() {
         return Ok(false);
     }
     // mihomo 只在启动时读配置——改了文件不重启等于没改。
     stop_proxy(state)?;
-    start_proxy(state)?;
+    start_proxy_with(state, on_step)?;
     Ok(true)
 }
 
