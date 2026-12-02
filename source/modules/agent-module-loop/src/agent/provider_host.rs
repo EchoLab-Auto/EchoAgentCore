@@ -21,14 +21,52 @@ use agent_module_provider_llm::commands::{ApiUpdate, ProviderCommandHost};
 
 use crate::agent::Agent;
 
+/// 实时查询出口代理地址的闭包（由组合根注入，见 [`proxy_lookup_from_ctx`]）。
+pub type ProxyLookup = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// 从 `Ctx` 造一个实时代理查询闭包。
+///
+/// ## 为什么要"实时"而不是读 agent 配置
+///
+/// `AgentConfig::proxy_url` 是**建 agent 那一刻**的快照（组合根从服务键读一次
+/// 就写进去）。而代理的生命周期与 agent 无关：用户可能在 Core 跑起来之后才在
+/// 面板里点「启动」，也可能换端口重启它。快照过期时 `proxy_url` 仍是 `None`，
+/// 于是 ChatGPT 登录退化成直连并报 403 地区拒绝——而面板里代理明明在跑。
+///
+/// 闭包捕获 `Ctx` 并在**调用时**查服务表：那时代理模块早已 mount 完，拿到的是
+/// 当前真值。
+pub fn proxy_lookup_from_ctx(ctx: &Arc<echo_context::Ctx>) -> ProxyLookup {
+    let ctx = Arc::clone(ctx);
+    Arc::new(move || {
+        use echo_context::ServiceKey;
+        ctx.service(&ServiceKey::<Arc<dyn echo_defs::proxy::ProxyUrlSource>>::new(
+            echo_defs::proxy::PROXY_URL_SERVICE_KEY,
+        ))
+        .and_then(|source| source.url())
+    })
+}
+
 /// 宿主适配器：一个 persona 视角的 API 管理面。
 pub struct AgentProviderCommandHost {
     agent: Arc<Agent>,
+    /// 实时代理查询；`None` 时退回 agent 配置快照（测试与无 `Ctx` 场景）。
+    proxy_lookup: Option<ProxyLookup>,
 }
 
 impl AgentProviderCommandHost {
     pub fn new(agent: Arc<Agent>) -> Self {
-        Self { agent }
+        Self {
+            agent,
+            proxy_lookup: None,
+        }
+    }
+
+    /// 带实时代理查询（生产路径：见 [`proxy_lookup_from_ctx`]）。
+    pub fn with_proxy_lookup(agent: Arc<Agent>, lookup: ProxyLookup) -> Self {
+        Self {
+            agent,
+            proxy_lookup: Some(lookup),
+        }
     }
 }
 
@@ -117,7 +155,16 @@ impl ProviderCommandHost for AgentProviderCommandHost {
     /// 为什么问宿主而不是让模块自己去查服务键：服务键住在 `Ctx`，而模块
     /// 拿不到 `Ctx`（那正是"模块之间零 Cargo 边"的代价）。宿主同时看得见
     /// 服务表与 agent 配置，是唯一能回答这个问题的地方。
-    fn proxy_url(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
+    fn proxy_url(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
+        // 先问实时的（代理模块当前真在跑就拿到地址）；拿不到再看 agent 配置
+        // 里的快照（例如把代理地址写死在 core.toml 的部署）。
+        if let Some(lookup) = &self.proxy_lookup {
+            if let Some(url) = lookup() {
+                return Box::pin(async move { Some(url) });
+            }
+        }
         let agent = Arc::clone(&self.agent);
         Box::pin(async move { agent.model.config.read().await.proxy_url.clone() })
     }

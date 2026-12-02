@@ -104,7 +104,11 @@ pub(crate) fn provide(ctx: &Arc<Ctx>, agent: &Arc<Agent>) -> Vec<echo_context::D
         keep.as_mut(),
         ctx,
         &agent_module_provider_llm::host_keys::PROVIDER_HOST,
-        Arc::new(AgentProviderCommandHost::new(agent.clone())) as Arc<dyn ProviderCommandHost>,
+        // 实时代理查询（理由见 `proxy_lookup_from_ctx` 的文档）。
+        Arc::new(AgentProviderCommandHost::with_proxy_lookup(
+            agent.clone(),
+            super::provider_host::proxy_lookup_from_ctx(ctx),
+        )) as Arc<dyn ProviderCommandHost>,
     );
     keep
 }

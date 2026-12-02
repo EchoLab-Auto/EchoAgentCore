@@ -310,8 +310,13 @@ pub(crate) fn register(ctx: &Arc<Ctx>, wiring: HostWiring) -> Vec<Disposer> {
         &mut keep,
         ctx,
         &PROVIDER_HOST,
-        Arc::new(AgentProviderCommandHost::new(wiring.agent.clone()))
-            as Arc<dyn agent_module_provider_llm::commands::ProviderCommandHost>,
+        // 带实时代理查询：`AgentConfig::proxy_url` 是建 agent 时的快照，
+        // 而代理可能在那之后才启动（面板点「启动」）——快照过期会让 ChatGPT
+        // 登录退化成直连并报 403 地区拒绝。
+        Arc::new(AgentProviderCommandHost::with_proxy_lookup(
+            wiring.agent.clone(),
+            agent_module_loop::agent::provider_host::proxy_lookup_from_ctx(ctx),
+        )) as Arc<dyn agent_module_provider_llm::commands::ProviderCommandHost>,
     );
 
     // ── 自更新：只要事件出口 ──

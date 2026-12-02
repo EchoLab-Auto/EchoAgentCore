@@ -137,7 +137,30 @@ pub fn module(version: &str) -> Arc<dyn echo_module::Module> {
                 ),
             }
 
-            // 3) 自动启动。
+            // 3) 真实运行态：**同步**探一次。
+            //
+            // 为什么不能等下面的异步任务：`ProxyState::running` 是个缓存，而
+            // 组合根在建 agent 时会问一次 `url()` 把地址注入 `AgentConfig`。
+            // 异步自动启动任务不保证在那之前跑完——于是 Core 重启后 `running`
+            // 仍是 `false`，注入进去的是 `None`，登录与 provider 都退化成直连。
+            // 实测症状：面板里代理明明 active/running、出口 loc=US，ChatGPT
+            // 登录却报 403 地区拒绝。
+            //
+            // 只阻塞一次 `systemctl show`（正常几十毫秒，上限 10 秒），且只在
+            // 配了订阅时才付这个代价——不配订阅的部署不会因此变慢。
+            if settings.has_subscription() {
+                let initial = supervisor::state(&settings);
+                state.set_running(initial.is_running());
+                if initial.is_running() {
+                    tracing::info!(
+                        module = MODULE_ID,
+                        url = %settings.proxy_url(),
+                        "代理已在运行（复用现有实例）"
+                    );
+                }
+            }
+
+            // 4) 自动启动。
             //
             // 只做"轻量判断 + 丢后台任务"：mount 是同步的，而启动要下载二进制、
             // 等端口就绪（几十秒）。在 mount 里同步等会让整个 Core 起得极慢。
@@ -178,7 +201,7 @@ pub fn module(version: &str) -> Arc<dyn echo_module::Module> {
                 });
             }
 
-            // 4) 后台自愈（2026-11）。
+            // 5) 后台自愈（2026-11）。
             //
             // 这套机制此前失效两次都是"没人知道它什么时候坏了"：节点停了、
             // 订阅换了命名风格。两者都可以被自动发现并自动修好。
