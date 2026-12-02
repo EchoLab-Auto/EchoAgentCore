@@ -122,6 +122,16 @@ pub trait ProviderCommandHost: Send + Sync {
     fn query_api_metrics<'a>(&'a self, name: &'a str) -> BoxFuture<'a, ()>;
     /// 删除一条 profile（激活项删除后回落顶层默认）。
     fn delete_api<'a>(&'a self, name: &'a str) -> BoxFuture<'a, ()>;
+    /// 当前可用的出口代理 URL（来自 `echo-agent.host.proxy` 服务，运行期真值）。
+    ///
+    /// ## 为什么登录流程必须问它
+    ///
+    /// ChatGPT 的登录（预检 / 换令牌 / 刷新）和调用走同一条出境链路。此前登录
+    /// 只认环境变量（`ECHO_CHATGPT_PROXY` / `HTTPS_PROXY`），而代理模块是把
+    /// 地址经**服务键**供给 provider 的——于是"面板里代理跑得好好的、provider
+    /// 调用也通"，登录却仍然直连并报 403 地区拒绝。这不是配置错，是两条路径
+    /// 取地址的方式不一致。
+    fn proxy_url(&self) -> BoxFuture<'_, Option<String>>;
     /// 事件出口。
     fn emit(&self, event: BackendEvent);
 }
@@ -464,12 +474,15 @@ impl ProviderCommandHandler {
                 error: Some(error),
             });
         };
-        if let Err(error) = auth::preflight().await {
+        // 登录与调用必须走同一条出境链路：代理地址问宿主（它从
+        // `echo-agent.host.proxy` 服务取运行期真值），而不是只看环境变量。
+        let proxy = self.host.proxy_url().await;
+        if let Err(error) = auth::preflight_with(proxy.as_deref()).await {
             fail(error).await;
             return Ok(());
         }
 
-        let pending = match auth::begin_login().await {
+        let pending = match auth::begin_login_with(proxy.as_deref()).await {
             Ok(pending) => pending,
             Err(error) => {
                 fail(error).await;
@@ -529,6 +542,8 @@ mod tests {
         calls: Mutex<Vec<String>>,
         events: Mutex<Vec<BackendEvent>>,
         remote: Mutex<Option<Result<RemoteApiProfilesPayload, String>>>,
+        /// 出口代理（`None` = 没配，与真实默认一致）。
+        proxy: Option<String>,
     }
 
     impl FakeHost {
@@ -559,6 +574,11 @@ mod tests {
         fn system_prompt(&self) -> BoxFuture<'_, String> {
             self.log("system_prompt");
             Box::pin(async { "PROMPT".to_string() })
+        }
+        fn proxy_url(&self) -> BoxFuture<'_, Option<String>> {
+            // 默认没有代理：多数用例不关心它。需要代理的用例用
+            // `FakeHost::with_proxy` 造。
+            Box::pin(async { self.proxy.clone() })
         }
         fn update_api<'a>(&'a self, update: ApiUpdate) -> BoxFuture<'a, ()> {
             self.log(format!("update_api:{}", update.name));

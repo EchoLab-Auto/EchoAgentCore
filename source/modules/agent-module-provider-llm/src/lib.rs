@@ -655,6 +655,9 @@ mod login_slot_owner_tests {
         fn system_prompt(&self) -> BoxFuture<'_, String> {
             Box::pin(async { String::new() })
         }
+        fn proxy_url(&self) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
         fn update_api<'a>(&'a self, _update: ApiUpdate) -> BoxFuture<'a, ()> {
             Box::pin(async {})
         }

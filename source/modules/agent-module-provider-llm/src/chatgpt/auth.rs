@@ -603,15 +603,18 @@ pub(crate) fn proxy_context_with(explicit: Option<&str>) -> String {
     match proxy_url_with(explicit) {
         Some(proxy) => format!(
             "当前使用的是本通道代理：{proxy}\n\
-             先确认代理本身可用：\n  \
+             先确认代理本身可用（面板「代理」页的「测试连通性」就是这件事）：\n  \
              curl -x {proxy} https://chatgpt.com/cdn-cgi/trace | grep loc=\n\
-             常见原因：代理进程没起 / 节点挂了 / 节点落地在被封地区。\n\
-             换节点：~/.local/share/echo-agent-chatgpt-proxy/pick-node.sh"
+             常见原因：代理进程没起 / 节点挂了 / 节点落地在被封地区（HK、CN 会被拒）。\n\
+             换节点：面板「代理」页的节点列表点选，或点「重新挑节点」"
         ),
-        None => "当前**没有配置**本通道代理（ECHO_CHATGPT_PROXY / HTTPS_PROXY 都为空），\n\
-             而这台机器直连不到 openai.com。给 Core 配代理：\n  \
-             systemctl --user edit echo-agent-core\n    [Service]\n    \
-             Environment=ECHO_CHATGPT_PROXY=http://127.0.0.1:7897"
+        None => "当前**没有配置**本通道代理，而这台机器直连不到 openai.com。\n\
+             推荐：面板「设置 → 代理」启动代理（它经服务键在运行期把地址供给\n\
+             provider，不需要改环境变量、不需要重启 Core）。\n\
+             没有装代理模块时才走环境变量：\n  \
+             systemctl edit echo-agent-core\n    [Service]\n    \
+             Environment=ECHO_CHATGPT_PROXY=http://127.0.0.1:17897\n\
+             （system 部署不要加 `--user`——那是另一套互不可见的 manager）"
             .to_string(),
     }
 }
@@ -672,20 +675,48 @@ pub async fn preflight_with(explicit: Option<&str>) -> Result<(), String> {
     classify_preflight(status.as_u16(), &body)
 }
 
+/// 「出口地区被拒」的完整提示。
+///
+/// ## 为什么不再教用户改 systemd 单元
+///
+/// 这段文案此前指向 `systemctl --user edit echo-agent-core` + `HTTPS_PROXY`
+/// 环境变量。三处都过时了：
+///
+/// - **作用域**：本仓部署常见的是 **system** service，`--user` 根本接不上
+///   那个 manager（`Failed to connect to bus`）；
+/// - **谁来供地址**：现在有 `echo-agent.proxy` 模块，地址经服务键在运行期
+///   供给 provider，改环境变量是绕过它、还要重启 Core；
+/// - **端口**：7897 是 Clash Verge 的默认值，本模块用的是 17897。
+///
+/// 正确的一步是：在面板「代理」页把代理跑起来并挑一个支持的地区（模块默认
+/// 白名单已排除 HK / CN），登录会自动用上它——不需要碰环境变量。
+fn region_rejected_hint(status: u16) -> String {
+    // 全角空格在 Rust 的续行里不被跳过（只有 ASCII 空白算），所以缩进一律
+    // 用两个半角空格。
+    let text = "网络预检失败：OpenAI 拒绝当前出口地区（HTTP {status}）。\n\
+登录前必须换到一个支持的出口：`loc=` 需要是 US / JP / KR / SG 这类，\n\
+**`loc=HK` 与 `loc=CN` 都会被拒**。\n\n\
+推荐做法（面板，无需改环境变量）：\n  \
+设置 → 代理 → 填订阅并启动 → 在「节点」里挑一个 US/JP/SG 节点\n  \
+（模块默认白名单已排除 HK / CN，自动挑选也不会选到它们）\n  \
+挑好后回到这里重试登录——登录会自动使用该代理。\n\n\
+自检出口地区：\n  \
+面板「代理」页的「测试连通性」显示的就是 `loc=` 与出口 IP\n  \
+或 curl -x http://127.0.0.1:17897 https://chatgpt.com/cdn-cgi/trace\n\n\
+若坚持用环境变量（没有装代理模块时）：\n  \
+systemctl edit echo-agent-core\n    \
+[Service]\n    \
+Environment=ECHO_CHATGPT_PROXY=http://127.0.0.1:17897\n  \
+（system 部署不要加 --user，那是另一套互不可见的 manager）";
+    text.replace("{status}", &status.to_string())
+}
+
 /// 预检结论的判定（纯函数，便于单测）。
 ///
 /// 只把"地区被拒"当失败：其余任何响应都说明网络层已到达上游。
 pub(crate) fn classify_preflight(status: u16, body: &str) -> Result<(), String> {
     if body.contains("unsupported_country_region_territory") {
-        return Err(format!(
-            "网络预检失败：OpenAI 拒绝当前出口地区（HTTP {status}）。\n\
-             登录前必须换到一个支持的出口。自检办法：\n  \
-             curl -x $HTTPS_PROXY https://chatgpt.com/cdn-cgi/trace | grep loc=\n\
-             `loc=` 需要是 US / JP / KR / SG 这类，`loc=HK` 与 `loc=CN` 都会被拒。\n\
-             给 Core 配代理（服务不继承 shell 环境变量）：\n  \
-             systemctl --user edit echo-agent-core\n    [Service]\n    \
-             Environment=HTTPS_PROXY=http://127.0.0.1:7897"
-        ));
+        return Err(region_rejected_hint(status));
     }
     // 任何非"地区"错误都算通过——上游总得回点什么（400/405/invalid_request）。
     let _ = status;
@@ -1414,7 +1445,10 @@ mod tests {
         let hint = transport_hint("connect error");
         assert!(hint.contains("http://127.0.0.1:17897"), "{hint}");
         assert!(hint.contains("curl -x http://127.0.0.1:17897"), "{hint}");
-        assert!(hint.contains("pick-node.sh"), "应给出换节点的办法：{hint}");
+        // 换节点的办法必须指向**现在存在的东西**：那个 pick-node.sh 脚本
+        // 已随代理模块一起删除（模块头文档写着"三样都不在仓库里"）。
+        assert!(hint.contains("面板"), "应给出换节点的办法：{hint}");
+        assert!(!hint.contains("pick-node.sh"), "不能指向已删除的脚本：{hint}");
 
         unsafe {
             std::env::remove_var("ECHO_CHATGPT_PROXY");
@@ -1434,7 +1468,12 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("拒绝当前出口地区"), "{error}");
         assert!(error.contains("loc="), "应给出自检办法：{error}");
-        assert!(error.contains("systemctl --user edit"), "应给出服务端配法");
+        // 首选路径是面板（代理模块），环境变量只是没装模块时的退路。
+        assert!(error.contains("设置 → 代理"), "应先指向面板：{error}");
+        assert!(error.contains("17897"), "端口要用本模块的默认值：{error}");
+        // system 部署下 `--user` 接不上那个 manager——文案里必须提醒。
+        assert!(error.contains("不要加 --user"), "要提醒作用域：{error}");
+        assert!(!error.contains("systemctl --user edit"), "不能教错作用域：{error}");
     }
 
     /// 其余任何响应都算"地区通过"：假 code 本来就该被拒（400/invalid_grant），

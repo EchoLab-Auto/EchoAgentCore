@@ -111,6 +111,17 @@ impl ProviderCommandHost for AgentProviderCommandHost {
         Box::pin(async move { agent.model.config.read().await.system_prompt.clone() })
     }
 
+    /// 出口代理地址：读 `AgentConfig.proxy_url`（组合根从
+    /// `echo-agent.host.proxy` 服务注入的运行期真值）。
+    ///
+    /// 为什么问宿主而不是让模块自己去查服务键：服务键住在 `Ctx`，而模块
+    /// 拿不到 `Ctx`（那正是"模块之间零 Cargo 边"的代价）。宿主同时看得见
+    /// 服务表与 agent 配置，是唯一能回答这个问题的地方。
+    fn proxy_url(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
+        let agent = Arc::clone(&self.agent);
+        Box::pin(async move { agent.model.config.read().await.proxy_url.clone() })
+    }
+
     fn update_api<'a>(
         &'a self,
         update: ApiUpdate,

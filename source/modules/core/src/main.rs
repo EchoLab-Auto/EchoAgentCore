@@ -249,17 +249,47 @@ async fn main() -> Result<()> {
 /// 循环：起回调服务器 → 打印 URL（让用户在自己浏览器打开）→ 等回调 →
 /// 换令牌 → 落盘。**不自动打开浏览器**：Core 经常跑在无桌面的机器/容器里，
 /// `webbrowser` 在那只会静默失败；把 URL 打出来交给用户是最可靠的形态。
+/// CLI 登录时该用哪个代理：**问代理模块当前是否在跑**，而不是只看环境变量。
+///
+/// ## 为什么 CLI 也要这么做
+///
+/// 面板里的登录走命令域，能经宿主拿到运行期代理地址；CLI 没有 `Ctx`，此前
+/// 只认 `ECHO_CHATGPT_PROXY` / `HTTPS_PROXY`。于是同一个部署出现两种结果：
+/// 面板登录成功，而手工跑 `login-chatgpt` 报 403 地区拒绝——明明代理就在跑。
+///
+/// 读的是模块自己的设置文件（`agent_module_proxy::settings`），并用
+/// `supervisor::state` 确认单元真的在跑：**只配了订阅不代表代理起来了**，
+/// 拿一个没在监听的端口去连只会得到 "connection refused"。
+fn cli_proxy_url() -> Option<String> {
+    use agent_module_proxy::{settings as proxy_settings, supervisor};
+    let dir = proxy_settings::default_data_dir();
+    let settings = proxy_settings::load(&dir).ok()?;
+    if !settings.has_subscription() {
+        return None;
+    }
+    if !supervisor::state(&settings).is_running() {
+        return None;
+    }
+    Some(settings.proxy_url())
+}
+
 async fn login_chatgpt_command(print_url: bool) -> Result<()> {
     use agent_module_provider_llm::chatgpt::auth;
 
-    // 先预检再绑端口：地区被拒时没必要让用户走完浏览器授权才发现。
+    let proxy = cli_proxy_url();
+    match proxy.as_deref() {
+        Some(url) => println!("使用代理模块运行中的出口：{url}"),
+        None => println!("代理模块未运行；按环境变量 / 直连尝试"),
+    }
+
+    // 先预检再绑端口：地区被拒时没必要让用户走到浏览器授权才发现。
     // 顺序也重要——预检失败时不会占住 1455（那是 codex CLI 也要用的端口）。
-    auth::preflight()
+    auth::preflight_with(proxy.as_deref())
         .await
         .map_err(|error| anyhow::anyhow!(error))?;
     println!("网络预检通过（地区未被拒）。");
 
-    let pending = auth::begin_login()
+    let pending = auth::begin_login_with(proxy.as_deref())
         .await
         .map_err(|error| anyhow::anyhow!(error))?;
     println!("在浏览器里打开这个地址完成授权：\n\n{}\n", pending.url);
