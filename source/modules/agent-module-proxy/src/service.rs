@@ -24,8 +24,8 @@
 //! 卡在那里会让整个面板的其它请求一起挂住。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use echo_defs::panel_service::PanelService;
@@ -35,6 +35,125 @@ use super::{binary, config, picker, settings as settings_mod, supervisor, MODULE
 
 /// 服务名（面板按它寻址）。
 pub const SERVICE_NAME: &str = "echo-agent.proxy";
+
+/// 一次二进制安装的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallState {
+    /// 从未在本进程里装过（面板据此判断"没有进度可显示"）。
+    Idle,
+    /// 正在装。
+    Running,
+    /// 装完且校验通过。
+    Done,
+    /// 失败（`error` 有原因）。
+    Failed,
+}
+
+impl InstallState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// 安装进度快照（面板每 ~800ms 读一次，渲染进度条）。
+///
+/// 为什么状态放在模块里、而不是让 `proxy.install` 一路阻塞着把结果返回：
+/// 下载在慢链路上是分钟级的，而面板的服务超时是 **15 秒**——阻塞式返回必然
+/// 先超时，用户看到"失败"而后台还在下。把进度做成**可查询快照**，调用与观察
+/// 就解耦了：`proxy.install` 只负责"开始"，`proxy.status` 回答"到哪了"。
+#[derive(Debug, Clone)]
+pub struct InstallSnapshot {
+    state: InstallState,
+    /// 阶段标识（`download` / `verify-archive` / `extract` / `verify-binary`
+    /// / `install` / `self-check`），给面板做稳定判断用。
+    step: String,
+    /// 阶段的人话名称（面板直接显示）。
+    label: String,
+    downloaded: u64,
+    total: Option<u64>,
+    percent: Option<f64>,
+    bytes_per_sec: Option<f64>,
+    started_ms: u64,
+    finished_ms: Option<u64>,
+    error: Option<String>,
+    path: Option<String>,
+}
+
+impl InstallSnapshot {
+    fn idle() -> Self {
+        Self {
+            state: InstallState::Idle,
+            step: String::new(),
+            label: String::new(),
+            downloaded: 0,
+            total: None,
+            percent: None,
+            bytes_per_sec: None,
+            started_ms: 0,
+            finished_ms: None,
+            error: None,
+            path: None,
+        }
+    }
+
+    fn running(started_ms: u64) -> Self {
+        Self {
+            state: InstallState::Running,
+            step: "starting".into(),
+            label: "准备中".into(),
+            downloaded: 0,
+            total: None,
+            percent: None,
+            bytes_per_sec: None,
+            started_ms,
+            finished_ms: None,
+            error: None,
+            path: None,
+        }
+    }
+
+    /// 面板消费的形状。字段名与 Panel 侧的 `ProxyInstall` 接口一一对应。
+    fn to_json(&self) -> Value {
+        json!({
+            "state": self.state.as_str(),
+            "running": self.state == InstallState::Running,
+            "step": self.step,
+            "label": self.label,
+            "downloaded": self.downloaded,
+            "total": self.total,
+            "percent": self.percent,
+            "bytes_per_sec": self.bytes_per_sec,
+            "started_ms": self.started_ms,
+            "finished_ms": self.finished_ms,
+            "elapsed_ms": if self.started_ms == 0 {
+                0
+            } else {
+                self.finished_ms.unwrap_or_else(now_ms).saturating_sub(self.started_ms)
+            },
+            "error": self.error,
+            "path": self.path,
+        })
+    }
+}
+
+/// 下载阶段的高频采样状态（速率用 EMA 平滑）。
+struct InstallTrack {
+    last_emit: Instant,
+    last_bytes: u64,
+    rate: f64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// 模块运行期状态（挂在模块实例上，随模块存活）。
 pub struct ProxyState {
@@ -47,6 +166,10 @@ pub struct ProxyState {
     last_pick: RwLock<Option<picker::PickOutcome>>,
     /// 最近一次失败原因（面板展示用；成功后清空）。
     last_error: RwLock<Option<String>>,
+    /// 二进制安装的进度快照（见 [`InstallSnapshot`] 的文档说明）。
+    install: RwLock<InstallSnapshot>,
+    /// 下载阶段的采样器（速率 / 限频），只在安装期间有意义。
+    install_track: Mutex<InstallTrack>,
 }
 
 impl ProxyState {
@@ -57,6 +180,12 @@ impl ProxyState {
             running: AtomicBool::new(false),
             last_pick: RwLock::new(None),
             last_error: RwLock::new(None),
+            install: RwLock::new(InstallSnapshot::idle()),
+            install_track: Mutex::new(InstallTrack {
+                last_emit: Instant::now(),
+                last_bytes: 0,
+                rate: 0.0,
+            }),
         })
     }
 
@@ -107,6 +236,145 @@ impl ProxyState {
         } else {
             None
         }
+    }
+}
+
+impl ProxyState {
+    /// 开始一次安装：返回 `false` 表示已有安装在跑（**不重入**）。
+    ///
+    /// 重入的后果不是"多下一次"，而是两个线程同时往同一个 `.gz.download`
+    /// 写、同时校验、同时换名——最终可能装上一个半截文件，而校验通过与否
+    /// 取决于谁先 finish。所以入口处就要挡住，而不是靠后面出错。
+    pub(crate) fn begin_install(&self) -> bool {
+        let mut snapshot = self
+            .install
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if snapshot.state == InstallState::Running {
+            return false;
+        }
+        *snapshot = InstallSnapshot::running(now_ms());
+        drop(snapshot);
+        if let Ok(mut track) = self.install_track.lock() {
+            track.last_emit = Instant::now();
+            track.last_bytes = 0;
+            track.rate = 0.0;
+        }
+        true
+    }
+
+    /// 记录一个安装阶段。下载阶段的调用是高频的（每 64 KB 一次），这里限频。
+    pub(crate) fn update_install(&self, step: binary::InstallStep) {
+        if let binary::InstallStep::Downloading { downloaded, total } = step {
+            self.record_download(downloaded, total);
+            return;
+        }
+        let (step_id, label) = match step {
+            binary::InstallStep::VerifyingArchive => ("verify-archive", "校验下载包"),
+            binary::InstallStep::Extracting => ("extract", "解压"),
+            binary::InstallStep::VerifyingBinary => ("verify-binary", "校验二进制"),
+            binary::InstallStep::Installing => ("install", "写入并设置权限"),
+            binary::InstallStep::SelfCheck => ("self-check", "版本自检"),
+            // 上面已经处理并 return 了，这个分支只为模式匹配完整性。
+            binary::InstallStep::Downloading { .. } => return,
+        };
+        let mut snapshot = self
+            .install
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        snapshot.step = step_id.to_string();
+        snapshot.label = label.to_string();
+        // **不清零字节计数**：校验的是已经下完的那个包，把百分比打回 0 会让
+        // 进度条从 100% 瞬移回起点，看起来像"又重下了一遍"。
+        snapshot.bytes_per_sec = None;
+    }
+
+    /// 下载阶段：限频 + EMA 速率。
+    fn record_download(&self, downloaded: u64, total: Option<u64>) {
+        let now = Instant::now();
+        let reached_end = total.map(|total| downloaded >= total).unwrap_or(false);
+        let rate = {
+            let mut track = match self.install_track.lock() {
+                Ok(track) => track,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let elapsed = now.duration_since(track.last_emit).as_secs_f64();
+            // 150ms 或收尾时必须写：太密会让面板看到抖动的速率，太疏则慢链路
+            // 上进度条像卡住。收尾无条件写——否则最后一个字节永远显示不出来；
+            // 速率样本还没建立（rate == 0）时也写——那正是 total 刚拿到、面板
+            // 第一次该看到"有总量了"的时刻。
+            if !reached_end && track.rate > 0.0 && elapsed < 0.15 {
+                return;
+            }
+            let delta = downloaded.saturating_sub(track.last_bytes) as f64;
+            if elapsed > 0.001 {
+                let instant = delta / elapsed;
+                // EMA：TCP 慢启动与重传会让瞬时速率剧烈抖动，面板上的数字跟着
+                // 跳只会让人以为网速在抽筋。
+                track.rate = if track.rate <= 0.0 {
+                    instant
+                } else {
+                    track.rate * 0.7 + instant * 0.3
+                };
+            }
+            track.last_emit = now;
+            track.last_bytes = downloaded;
+            track.rate
+        };
+
+        let mut snapshot = self
+            .install
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        snapshot.step = "download".to_string();
+        snapshot.label = "下载二进制".to_string();
+        snapshot.downloaded = downloaded;
+        snapshot.total = total;
+        snapshot.percent = total
+            .filter(|total| *total > 0)
+            .map(|total| (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0));
+        snapshot.bytes_per_sec = Some(rate);
+    }
+
+    /// 安装成功：记下路径，状态转 `Done`。
+    pub(crate) fn finish_install_ok(&self, path: String) {
+        let mut snapshot = self
+            .install
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        snapshot.state = InstallState::Done;
+        snapshot.step = "done".to_string();
+        snapshot.label = "已安装".to_string();
+        snapshot.finished_ms = Some(now_ms());
+        snapshot.bytes_per_sec = None;
+        snapshot.percent = Some(100.0);
+        snapshot.path = Some(path);
+        snapshot.error = None;
+    }
+
+    /// 安装失败：原因同时写进 `last_error`（「上次错误」那一行也看得到）。
+    pub(crate) fn finish_install_err(&self, error: String) {
+        {
+            let mut snapshot = self
+                .install
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snapshot.state = InstallState::Failed;
+            snapshot.step = "failed".to_string();
+            snapshot.label = "失败".to_string();
+            snapshot.finished_ms = Some(now_ms());
+            snapshot.bytes_per_sec = None;
+            snapshot.error = Some(error.clone());
+        }
+        self.set_error(Some(error));
+    }
+
+    /// 当前安装快照（面板查询）。
+    pub(crate) fn install_snapshot(&self) -> Value {
+        self.install
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .to_json()
     }
 }
 
@@ -197,6 +465,8 @@ impl ProxyService {
                 "present": binary_present,
                 "pinned_version": binary::PINNED_VERSION,
             },
+            // 安装进度（`proxy.install` 启动后台任务后由这里查询）。
+            "install": self.state.install_snapshot(),
             "proxy_url": proxy_url,
             "group": super::config::GROUP,
             "member_count": member_count,
@@ -264,12 +534,46 @@ impl PanelService for ProxyService {
                 }))
             }
             "proxy.install" => {
-                blocking(self.state.clone(), |state| {
+                // **不再阻塞到装完**（2026-12）：下载在慢链路上是分钟级的，而
+                // 面板的服务超时是 15 秒——阻塞式返回必然先超时，用户看到
+                // "失败"而 Core 还在下，装完了却没人知道。现在这里只负责
+                // "开始"，进度经 `proxy.status.install` 查询。
+                //
+                // 语义变化只影响这一个调用点（面板的「下载二进制」按钮）；
+                // 需要"等装完"的人应当轮询 status 而不是等这条回执。
+                if !self.state.begin_install() {
+                    return Ok(json!({
+                        "started": false,
+                        "already_running": true,
+                        "note": "已在下载中，进度见代理状态里的 install 字段",
+                    }));
+                }
+                let state = self.state.clone();
+                // detach 的阻塞任务：不 await，回执立刻返回；任务自己在结束时
+                // 把结果写进快照（面板轮询能看到 done/failed 与原因）。
+                tokio::task::spawn_blocking(move || {
                     let settings = state.settings();
-                    let path = binary::install(&settings, state.data_dir())?;
-                    Ok(json!({ "path": path.to_string_lossy() }))
-                })
-                .await
+                    let outcome = binary::install_with_progress(
+                        &settings,
+                        state.data_dir(),
+                        &mut |step| state.update_install(step),
+                    );
+                    match outcome {
+                        Ok(path) => {
+                            tracing::info!(path = %path.display(), "mihomo 二进制已安装");
+                            state.finish_install_ok(path.to_string_lossy().to_string());
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "mihomo 二进制安装失败");
+                            state.finish_install_err(error);
+                        }
+                    }
+                });
+                Ok(json!({
+                    "started": true,
+                    "poll": "proxy.status",
+                    "note": "已开始下载；进度见代理状态里的 install 字段",
+                }))
             }
             "proxy.refresh" => {
                 blocking(self.state.clone(), |state| {
@@ -414,6 +718,108 @@ mod tests {
             std::env::temp_dir().join("echo-proxy-service-test"),
             settings_mod::Settings::default(),
         )
+    }
+
+    // ── 二进制安装的进度快照（2026-12）──────────────────────────────
+    //
+    // 这些用例盯的是"面板能问到什么"，而不是下载本身（真下载要网络，进了
+    // 单测就是不稳定用例）。契约有三条：开始时是 running、进度写进去、
+    // 结果留在快照里直到下一次开始。
+
+    #[test]
+    fn install_snapshot_starts_idle() {
+        let snapshot = state().install_snapshot();
+        assert_eq!(snapshot["state"], "idle");
+        assert_eq!(snapshot["running"], false);
+        assert_eq!(snapshot["percent"], serde_json::Value::Null);
+        assert_eq!(snapshot["started_ms"], 0, "没开始过就不该有起点时间");
+    }
+
+    #[test]
+    fn begin_install_is_not_reentrant() {
+        let state = state();
+        assert!(state.begin_install());
+        assert_eq!(state.install_snapshot()["state"], "running");
+        // 第二次必须被挡住：两个线程同写一个 .gz.download 会装上半截文件。
+        assert!(!state.begin_install(), "并发安装必须被拒绝");
+        state.finish_install_ok("/tmp/mihomo".into());
+        assert_eq!(state.install_snapshot()["state"], "done");
+        // 结束后可以再装一次（升级路径）。
+        assert!(state.begin_install(), "上一次已结束，应允许重新开始");
+    }
+
+    #[test]
+    fn download_progress_reports_percent_and_rate() {
+        let state = state();
+        state.begin_install();
+        // 第一帧：total 刚拿到，percent 为 0，必须立刻可见（不能被限频吃掉）。
+        state.update_install(binary::InstallStep::Downloading {
+            downloaded: 0,
+            total: Some(1000),
+        });
+        let snapshot = state.install_snapshot();
+        assert_eq!(snapshot["step"], "download");
+        assert_eq!(snapshot["total"], 1000);
+        assert_eq!(snapshot["percent"], 0.0);
+        assert_eq!(snapshot["running"], true);
+
+        // 收尾：即使距上一帧不到 150ms 也要写——否则 100% 永远显示不出来。
+        state.update_install(binary::InstallStep::Downloading {
+            downloaded: 1000,
+            total: Some(1000),
+        });
+        let snapshot = state.install_snapshot();
+        assert_eq!(snapshot["downloaded"], 1000);
+        assert_eq!(snapshot["percent"], 100.0);
+    }
+
+    #[test]
+    fn phase_switch_keeps_downloaded_bytes() {
+        let state = state();
+        state.begin_install();
+        state.update_install(binary::InstallStep::Downloading {
+            downloaded: 1000,
+            total: Some(1000),
+        });
+        state.update_install(binary::InstallStep::VerifyingArchive);
+        let snapshot = state.install_snapshot();
+        assert_eq!(snapshot["step"], "verify-archive");
+        assert_eq!(snapshot["label"], "校验下载包");
+        // 校验的是已经下完的包：百分比不能被清零（否则看起来像重下）。
+        assert_eq!(snapshot["percent"], 100.0);
+        // 但"当前速率"在非下载阶段没有意义。
+        assert_eq!(snapshot["bytes_per_sec"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn install_failure_lands_in_snapshot_and_last_error() {
+        let state = state();
+        state.begin_install();
+        state.finish_install_err("网络不通".into());
+        let snapshot = state.install_snapshot();
+        assert_eq!(snapshot["state"], "failed");
+        assert_eq!(snapshot["label"], "失败");
+        assert_eq!(snapshot["error"], "网络不通");
+        // 「上次错误」那一行也要看得到同一条原因（否则用户点开状态页只看到
+        // 一个红叉，不知道该修什么）。
+        let last_error = state
+            .last_error
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(last_error.as_deref(), Some("网络不通"));
+    }
+
+    #[test]
+    fn install_done_reports_path_and_elapsed() {
+        let state = state();
+        state.begin_install();
+        state.finish_install_ok("/tmp/mihomo".into());
+        let snapshot = state.install_snapshot();
+        assert_eq!(snapshot["state"], "done");
+        assert_eq!(snapshot["path"], "/tmp/mihomo");
+        assert_eq!(snapshot["percent"], 100.0);
+        assert!(snapshot["finished_ms"].as_u64().unwrap_or(0) > 0, "要有结束时间");
     }
 
     #[test]

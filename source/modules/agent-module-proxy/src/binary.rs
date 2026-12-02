@@ -123,7 +123,43 @@ fn arch_tag() -> Result<&'static str, String> {
 ///
 /// 返回安装路径。整个过程同步放在 `spawn_blocking` 里跑（下载 + gunzip 都可能
 /// 几十秒），调用方负责别阻塞命令泵。
+/// 安装过程里可观察的阶段。
+///
+/// 为什么是这五步而不是"一个百分比"：只有第一步（下载）的进度是**可测**的
+/// ——它来自 HTTP 响应的字节流。后面四步的耗时取决于磁盘与 CPU（sha256 16 MB、
+/// `gzip -dc`、原子换名、跑一次 `-v` 自检），每一步都快到不值得再切分子进度，
+/// 但**必须**报出来：否则下载到 100% 之后界面会僵在那里，看起来像卡死。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallStep {
+    /// 正在下载：已收字节数 + 总字节数（服务端没给 `Content-Length` 时为 `None`）。
+    Downloading { downloaded: u64, total: Option<u64> },
+    /// 校验下载包的 sha256。
+    VerifyingArchive,
+    /// `gzip -dc` 解压。
+    Extracting,
+    /// 校验解压后二进制的 sha256。
+    VerifyingBinary,
+    /// chmod + 原子换名到目标路径。
+    Installing,
+    /// 跑一次 `-v` 自检。
+    SelfCheck,
+}
+
+/// 下载并安装 mihomo 二进制（无进度回调的薄封装）。
 pub fn install(settings: &Settings, data_dir: &Path) -> Result<PathBuf, String> {
+    install_with_progress(settings, data_dir, &mut |_| {})
+}
+
+/// 下载并安装 mihomo 二进制，过程中按阶段回调。
+///
+/// 回调在**调用线程**上同步执行，调用方要保证它廉价（本模块的实现只做一次
+/// 加锁写快照 + 限频日志）。这里刻意不用 channel：安装本身是阻塞的 CPU/IO
+/// 活，多一层异步搬运只会让"进度是哪一刻的"变得难说清。
+pub fn install_with_progress(
+    settings: &Settings,
+    data_dir: &Path,
+    on_step: &mut dyn FnMut(InstallStep),
+) -> Result<PathBuf, String> {
     let arch = arch_tag()?;
     let pin = PINNED
         .iter()
@@ -143,8 +179,11 @@ pub fn install(settings: &Settings, data_dir: &Path) -> Result<PathBuf, String> 
     }
     let archive_path = target.with_extension("gz.download");
     tracing::info!(%url, target = %target.display(), "下载 mihomo 二进制");
-    download(&url, &archive_path)?;
+    download(&url, &archive_path, &mut |downloaded, total| {
+        on_step(InstallStep::Downloading { downloaded, total });
+    })?;
 
+    on_step(InstallStep::VerifyingArchive);
     let actual_archive = sha256_file(&archive_path)?;
     if actual_archive != pin.archive_sha256 {
         let _ = std::fs::remove_file(&archive_path);
@@ -155,10 +194,12 @@ pub fn install(settings: &Settings, data_dir: &Path) -> Result<PathBuf, String> 
         ));
     }
 
+    on_step(InstallStep::Extracting);
     let binary_path = target.with_extension("bin.download");
     gunzip(&archive_path, &binary_path)?;
     let _ = std::fs::remove_file(&archive_path);
 
+    on_step(InstallStep::VerifyingBinary);
     let actual_binary = sha256_file(&binary_path)?;
     if actual_binary != pin.binary_sha256 {
         let _ = std::fs::remove_file(&binary_path);
@@ -169,6 +210,7 @@ pub fn install(settings: &Settings, data_dir: &Path) -> Result<PathBuf, String> 
     }
 
     // 先 chmod 再原子换名：反过来的话有个瞬间是"新文件但不可执行"。
+    on_step(InstallStep::Installing);
     set_executable(&binary_path)?;
     std::fs::rename(&binary_path, &target).map_err(|error| {
         let _ = std::fs::remove_file(&binary_path);
@@ -176,6 +218,7 @@ pub fn install(settings: &Settings, data_dir: &Path) -> Result<PathBuf, String> 
     })?;
 
     // 最后一道：真的能跑。
+    on_step(InstallStep::SelfCheck);
     if let Err(error) = verify_runnable(&target) {
         let _ = std::fs::remove_file(&target);
         return Err(error);
@@ -190,8 +233,19 @@ fn asset_name(arch: &str) -> String {
         .replace("{version}", PINNED_VERSION)
 }
 
-/// 下载到 `path`（16MB 级别的文件给足 5 分钟）。
-fn download(url: &str, path: &Path) -> Result<(), String> {
+/// 下载到 `path`（16MB 级别的文件给足 5 分钟），边写边报字节数。
+///
+/// 为什么不用 `std::io::copy`：它是"一次性搬到完"，中途没有任何可观察点。
+/// 而这一步在慢链路上可以持续几分钟——用户唯一的反馈是按钮一直转圈，直到
+/// 面板 15 秒的服务超时先把它判死（真实踩过：界面报超时，后台其实还在下）。
+/// 分块读 + 每块回调，才能让"下到哪了"成为可查事实。
+fn download(
+    url: &str,
+    path: &Path,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    use std::io::Read;
+
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(300))
         .build()
@@ -204,10 +258,27 @@ fn download(url: &str, path: &Path) -> Result<(), String> {
     if !response.status().is_success() {
         return Err(format!("下载失败：HTTP {}", response.status()));
     }
+    // GitHub 的 release 资产会带 `Content-Length`；拿不到时 total=None，
+    // 前端退化成"不确定进度"（无限流动条），而不是假装有百分比。
+    let total = response.content_length();
     let mut file = std::fs::File::create(path)
         .map_err(|error| format!("创建 {} 失败：{error}", path.display()))?;
-    std::io::copy(&mut response, &mut file)
-        .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
+
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    on_progress(0, total);
+    loop {
+        let read = response
+            .read(&mut buffer)
+            .map_err(|error| format!("读取下载流失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])
+            .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
+        downloaded += read as u64;
+        on_progress(downloaded, total);
+    }
     file.flush()
         .map_err(|error| format!("刷新 {} 失败：{error}", path.display()))?;
     Ok(())
