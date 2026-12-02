@@ -65,6 +65,25 @@ pub struct Settings {
     pub dns_port: u16,
     /// mihomo 二进制路径。空 = `<data_dir>/bin/mihomo`。
     pub binary_path: String,
+    /// 下载二进制时用的 GitHub 加速前缀（逗号分隔；**空 = 用内置候选**）。
+    ///
+    /// ## 为什么需要它
+    ///
+    /// 发布包在 GitHub Releases 上，而直连在国内实测 6 KB/s 且会中途挂死
+    /// （表现为 `request or response body error`）。这个模块存在的理由就是
+    /// "要出境"，但**下载它自己**这一步绕不开 GitHub——鸡生蛋。
+    ///
+    /// ## 为什么走镜像不降低安全性
+    ///
+    /// 校验是**钉死的 sha256**（`binary::PINNED`），不是"信这个域名"：镜像
+    /// 给什么都会被哈希检查一遍，对不上就删掉并报错。所以镜像只是换了条更
+    /// 快的路，不是换了个信任对象。
+    ///
+    /// 取值：
+    /// - 空 —— 用内置候选（`ghfast.top` 等）并由它们回退直连；
+    /// - `direct` —— 只用 GitHub 直连（网络本来就通、或不想经第三方）；
+    /// - 其它 —— 逗号分隔的前缀，按序尝试，最后仍回退直连。
+    pub download_mirror: String,
     /// systemd transient 单元名。
     ///
     /// 用**独立单元**而不是 `--scope`：这样 Core 重启（或自更新）时代理不会
@@ -95,6 +114,7 @@ impl Default for Settings {
             controller_port: 19097,
             dns_port: 11053,
             binary_path: String::new(),
+            download_mirror: String::new(),
             unit_name: "echo-agent-proxy".into(),
             allowed_countries: DEFAULT_ALLOWED_COUNTRIES.into(),
             exclude_keywords: DEFAULT_EXCLUDE_KEYWORDS

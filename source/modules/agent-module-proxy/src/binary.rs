@@ -23,8 +23,9 @@
 //! 钉死版本是校验的前提：给一个"随便什么版本"的开关，哈希就无从钉起。要升级
 //! 就改这里的 `PINNED` 常量——一次显式决定，附上新的实测哈希。
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -37,6 +38,27 @@ pub const PINNED_VERSION: &str = "v1.19.33";
 const ASSET: &str = "mihomo-linux-{arch}-{version}.gz";
 /// 发布页地址前缀。
 const RELEASE_BASE: &str = "https://github.com/MetaCubeX/mihomo/releases/download";
+
+/// 内置 GitHub 加速前缀（按序尝试，失败的自动跳过，最后仍回退直连）。
+///
+/// 为什么内置而不是让用户自己填：装代理是**第一次用这个模块**的第一件事，
+/// 而直连 GitHub 在国内的实测表现是 6 KB/s + 中途挂死——要求用户先知道
+/// "要配个镜像"才能装上二进制，等于把门槛设在入门处。
+///
+/// 列多的意义是容错：这些公益站点会轮着挂（实测 `ghproxy.net` 与
+/// `mirror.ghproxy.com` 已不可用），单个候选不足以保证可用。
+const DEFAULT_MIRRORS: &[&str] = &["https://ghfast.top/", "https://gh-proxy.com/"];
+
+/// 总下载尝试次数（每次失败都从**已下字节**续传，并换下一个源）。
+const MAX_DOWNLOAD_ATTEMPTS: usize = 10;
+
+/// 单次尝试的时间上限。
+///
+/// 这是"总超时"而不是"读超时"（reqwest 的 blocking 客户端没有读超时），所以
+/// 必须大于"正常情况下下完 22 MB"所需的时间：实测镜像 2 MB/s → 11 秒；给
+/// 120 秒，即慢到 190 KB/s 也能一次下完。超过它就当这条连接已死——因为
+/// 直连挂死的表现正是"连着但不再来数据"，等 5 分钟只会白等。
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 一个已核验发布包。
 struct Pin {
@@ -178,8 +200,14 @@ pub fn install_with_progress(
             .map_err(|error| format!("创建 {} 失败：{error}", parent.display()))?;
     }
     let archive_path = target.with_extension("gz.download");
-    tracing::info!(%url, target = %target.display(), "下载 mihomo 二进制");
-    download(&url, &archive_path, &mut |downloaded, total| {
+    let sources = download_sources(settings, &url);
+    tracing::info!(
+        target = %target.display(),
+        sources = sources.len(),
+        first = %sources.first().map(String::as_str).unwrap_or(""),
+        "下载 mihomo 二进制"
+    );
+    download_resilient(&sources, &archive_path, &mut |downloaded, total| {
         on_step(InstallStep::Downloading { downloaded, total });
     })?;
 
@@ -233,40 +261,161 @@ fn asset_name(arch: &str) -> String {
         .replace("{version}", PINNED_VERSION)
 }
 
-/// 下载到 `path`（16MB 级别的文件给足 5 分钟），边写边报字节数。
+/// 本次下载的**候选源列表**（镜像优先，GitHub 直连兜底）。
 ///
-/// 为什么不用 `std::io::copy`：它是"一次性搬到完"，中途没有任何可观察点。
-/// 而这一步在慢链路上可以持续几分钟——用户唯一的反馈是按钮一直转圈，直到
-/// 面板 15 秒的服务超时先把它判死（真实踩过：界面报超时，后台其实还在下）。
-/// 分块读 + 每块回调，才能让"下到哪了"成为可查事实。
-fn download(
-    url: &str,
+/// `release_url` 是 GitHub 上的原始地址。返回的每一项都指向同一份字节——
+/// 校验靠后面的钉死哈希，所以源只是"哪条路更快"，不是"信谁"。
+pub fn download_sources(settings: &Settings, release_url: &str) -> Vec<String> {
+    let configured = settings.download_mirror.trim();
+    let mirrors: Vec<&str> = if configured.eq_ignore_ascii_case("direct") {
+        Vec::new()
+    } else if configured.is_empty() {
+        DEFAULT_MIRRORS.to_vec()
+    } else {
+        configured
+            .split(',')
+            .map(str::trim)
+            .filter(|prefix| !prefix.is_empty())
+            .collect()
+    };
+
+    let mut sources: Vec<String> = mirrors
+        .into_iter()
+        // 前缀式镜像：`https://ghfast.top/` + 完整原始 URL。
+        .map(|prefix| {
+            let prefix = prefix.trim_end_matches('/');
+            format!("{prefix}/{release_url}")
+        })
+        .collect();
+    // 直连永远在最后：它是"兜底"而不是"首选"——国内实测它是所有选项里最慢
+    // 且最容易中途挂死的那个，但网络本来就通的地方直连最快，所以留着。
+    sources.push(release_url.to_string());
+    sources
+}
+
+/// 已有文件大小（续传起点；文件不存在算 0）。
+fn partial_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// 多源 + 断点续传地下载。
+///
+/// ## 为什么要重试而不是"失败就报错"
+///
+/// 直连 GitHub 在这台机器上的实测表现是：能连上、能收到前几百 KB、然后**连接
+/// 挂死不再来数据**（reqwest 报 `request or response body error`）。这类中断
+/// 与"域名解析不了"不同——它不是配置错误，重连一次通常就继续了。所以正确
+/// 的处理不是让用户读一句错误，而是自己重连续传。
+///
+/// ## 为什么每次尝试只有 120 秒
+///
+/// 挂死的连接不会自己报错，它会一直占着。若不设上限，一次挂死就白等 5 分钟
+/// （旧实现的总超时），而期间用户只能看着进度条不动。断开重连比干等更划算：
+/// 已下的字节都留着，续传不会浪费。
+fn download_resilient(
+    sources: &[String],
     path: &Path,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), String> {
-    use std::io::Read;
+    if sources.is_empty() {
+        return Err("没有可用的下载源".into());
+    }
+    let mut last_error = String::new();
+    // 每一轮换一个源（轮转），这样某个镜像挂了不会一直重试它。
+    for attempt in 0..MAX_DOWNLOAD_ATTEMPTS {
+        let source = &sources[attempt % sources.len()];
+        let resume_from = partial_len(path);
+        match download_once(source, path, resume_from, on_progress) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    total = MAX_DOWNLOAD_ATTEMPTS,
+                    %source,
+                    resume_from,
+                    %error,
+                    "下载中断，换源续传"
+                );
+                last_error = error;
+                // 退避：立刻重连在"连接被限流"的场景下只会继续被拒。
+                let backoff = 300u64 * (attempt as u64 + 1);
+                std::thread::sleep(Duration::from_millis(backoff.min(2000)));
+            }
+        }
+    }
+    Err(format!(
+        "下载失败（已尝试 {MAX_DOWNLOAD_ATTEMPTS} 次，每次从断点续传）：{last_error}。\n\
+         常见原因：GitHub 及其加速站在本机网络下不可达或频繁中断。\
+         对策：在「设置」里把「下载镜像」改成可用的前缀（留空=用内置候选，\
+         填 direct=只用直连），或手工把 mihomo {PINNED_VERSION} 放到二进制路径。"
+    ))
+}
 
+/// 从**一个**源下载，支持从 `resume_from` 续传。
+///
+/// 服务器对 `Range` 的三种回应都要处理：
+/// - `206` —— 按请求续传（正常路径）；
+/// - `200` —— 忽略了 Range（部分镜像如此），必须**截断重写**，否则会得到
+///   "旧前缀 + 新全文"的拼接文件（哈希必然对不上，但错因难以自证）；
+/// - `416` —— 请求的起点已超过文件长度，说明之前其实已经下满了。
+fn download_once(
+    url: &str,
+    path: &Path,
+    resume_from: u64,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), String> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(ATTEMPT_TIMEOUT)
         .build()
         .map_err(|error| format!("构造 HTTP 客户端失败：{error}"))?;
-    let mut response = client
-        .get(url)
-        .header("User-Agent", "echo-agent-proxy")
-        .send()
-        .map_err(|error| format!("下载失败：{error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("下载失败：HTTP {}", response.status()));
-    }
-    // GitHub 的 release 资产会带 `Content-Length`；拿不到时 total=None，
-    // 前端退化成"不确定进度"（无限流动条），而不是假装有百分比。
-    let total = response.content_length();
-    let mut file = std::fs::File::create(path)
-        .map_err(|error| format!("创建 {} 失败：{error}", path.display()))?;
 
+    let mut request = client.get(url).header("User-Agent", "echo-agent-proxy");
+    if resume_from > 0 {
+        request = request.header("Range", format!("bytes={resume_from}-"));
+    }
+    let response = request
+        .send()
+        .map_err(|error| format!("连接下载源失败：{error}"))?;
+
+    let status = response.status();
+    if status.as_u16() == 416 {
+        // 服务端说"你要的位置超过文件尾"——之前已经下满了。
+        return Ok(());
+    }
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+
+    let resuming = status.as_u16() == 206;
+    // 总大小：续传时是 `内容范围的总长`，全新下载时是 Content-Length。
+    let total = if resuming {
+        content_range_total(&response).or_else(|| {
+            response
+                .content_length()
+                .map(|length| length.saturating_add(resume_from))
+        })
+    } else {
+        response.content_length()
+    };
+
+    let mut file = if resuming {
+        // append：保留已下的字节。
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .map_err(|error| format!("打开 {} 失败：{error}", path.display()))?
+    } else {
+        // 200（服务器忽略 Range）或全新下载：必须截断，否则拼出坏文件。
+        std::fs::File::create(path)
+            .map_err(|error| format!("创建 {} 失败：{error}", path.display()))?
+    };
+
+    let start_at = if resuming { resume_from } else { 0 };
+    on_progress(start_at, total);
+    let mut downloaded = start_at;
     let mut buffer = vec![0u8; 64 * 1024];
-    let mut downloaded = 0u64;
-    on_progress(0, total);
+    let mut response = response;
     loop {
         let read = response
             .read(&mut buffer)
@@ -281,7 +430,21 @@ fn download(
     }
     file.flush()
         .map_err(|error| format!("刷新 {} 失败：{error}", path.display()))?;
+
+    // 短读判定：连接提前结束但没报错（服务端半关闭）也要当失败，让外层续传。
+    if let Some(total) = total {
+        if downloaded < total {
+            return Err(format!("连接提前结束（已收 {downloaded}/{total} 字节）"));
+        }
+    }
     Ok(())
+}
+
+/// 从 `Content-Range: bytes 100-999/1000` 里取总长 `1000`。
+fn content_range_total(response: &reqwest::blocking::Response) -> Option<u64> {
+    let value = response.headers().get("content-range")?.to_str().ok()?;
+    let total = value.rsplit('/').next()?.trim();
+    total.parse().ok()
 }
 
 /// `gzip -dc` 解压。
@@ -341,6 +504,83 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── 多源下载与续传（2026-12）────────────────────────────────────
+    //
+    // 真实触发场景：直连 GitHub 在国内是"连得上、收到几百 KB、然后挂死"
+    // （reqwest 报 `request or response body error`）。下面这些用例钉住修复
+    // 后必须成立的三件事：源列表以镜像为主、失败要能续传、续传不能被服务器
+    // 忽略 Range 而拼出坏文件。
+
+    fn release_url() -> String {
+        format!("{RELEASE_BASE}/{PINNED_VERSION}/{}", asset_name("amd64"))
+    }
+
+    #[test]
+    fn default_sources_put_mirrors_first_and_direct_last() {
+        let sources = download_sources(&Settings::default(), &release_url());
+        assert_eq!(sources.len(), DEFAULT_MIRRORS.len() + 1);
+        for (index, mirror) in DEFAULT_MIRRORS.iter().enumerate() {
+            assert!(
+                sources[index].starts_with(mirror.trim_end_matches('/')),
+                "第 {index} 个源应是镜像：{}",
+                sources[index]
+            );
+            // 镜像 = 前缀 + 完整原始 URL（不是只拼路径）。
+            assert!(sources[index].ends_with(&release_url()), "{}", sources[index]);
+        }
+        assert_eq!(
+            sources.last().unwrap(),
+            &release_url(),
+            "直连必须留作兜底且排最后"
+        );
+    }
+
+    #[test]
+    fn direct_setting_drops_mirrors() {
+        let settings = Settings {
+            download_mirror: "direct".into(),
+            ..Settings::default()
+        };
+        let sources = download_sources(&settings, &release_url());
+        assert_eq!(sources, vec![release_url()], "direct = 只用直连");
+    }
+
+    #[test]
+    fn custom_mirror_replaces_defaults_and_tolerates_slash() {
+        let settings = Settings {
+            // 尾斜杠、多余空白都要容错——用户是手填的。
+            download_mirror: " https://example.com/gh/ , https://b.test ".into(),
+            ..Settings::default()
+        };
+        let sources = download_sources(&settings, &release_url());
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0], format!("https://example.com/gh/{}", release_url()));
+        assert_eq!(
+            sources[1],
+            format!("https://b.test/{}", release_url()),
+            "前缀自带斜杠时不能拼出 //，没有时也不能漏"
+        );
+        assert_eq!(sources[2], release_url(), "自定义镜像失败仍回退直连");
+    }
+
+    #[test]
+    fn partial_len_reads_existing_bytes_and_missing_is_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "echo-proxy-len-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("part");
+        assert_eq!(partial_len(&path), 0, "文件不存在 = 从 0 开始");
+        std::fs::write(&path, b"0123456789").unwrap();
+        assert_eq!(partial_len(&path), 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn asset_name_matches_the_release_layout() {
