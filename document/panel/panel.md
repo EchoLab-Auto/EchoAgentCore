@@ -10,6 +10,7 @@ link: ["desktop-layout | 桌面端布局", "mobile-layout | 移动端布局", "i
 # Panel 前端
 
 > **定位**：Panel（EchoAgentPanel）是 EchoAgent 的 Web 管理面板——Rust 后端（axum）托管 Vue 3 + TypeScript 前端（`@echolab-auto/ui-frame` 新拟态组件库），并把浏览器 WebSocket 中继到 Core 的 management WS。默认 `:8080` 提供服务；Core 连不上时页面照常加载并显示「连接中…」（指数退避自动重连）。读者：需要了解 Panel 前后端结构、中继模型（含事件流连续性契约与丢帧诊断）、多窗口状态归属、配置运维的开发者。
+> **职责边界（准则）**：Panel **只渲染**——能力与事实（有哪些供应商通道、字段是否生效、能不能查余额、限值多少）一律由 Core 经事件下发，前端不保留第二份判断。写任何 Panel 代码前先读 [前后端职责边界](../dev/frontend-boundary.md)。
 > 本页之下分三支：**交互与视图契约**见 [交互定义](./interaction.md)（→ 会话视图 / 设置视图 / 实例任务 · Shell / 系统反馈）；**呈现与参考**见[桌面端布局](./desktop-layout.md)、[移动端布局](./mobile-layout.md)（各带一篇模态与覆盖层）、[图标体系](./icons.md)、[关键常量与设计边界](./constants.md)；外壳几何与连接生命周期见[桌面端布局](./desktop-layout.md)，窄屏形态见[移动端布局](./mobile-layout.md)。
 >
 > 📌 **协议名**：Core 与 Panel 已统一用 `Instance*`（`StartInstance` / `RequestInstanceStatus` /

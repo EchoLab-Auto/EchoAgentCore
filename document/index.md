@@ -74,6 +74,7 @@ EchoAgent 是运行在本机的 **Agent 核心服务 + Web 管理面板**框架�
 **开发层**
 
 - [guide.md](./dev/guide.md) — 开发指南：仓库结构、关键抽象、编码约定、治理门禁
+- [frontend-boundary.md](./dev/frontend-boundary.md) — **前后端职责边界（开发准则）**：能力归 Core、Panel 只渲染 —— 判据、三种落地形态、版本偏斜降级、例外登记、自检清单与守护
 - [testing.md](./dev/testing.md) — 测试策略：测试分层、Mock 与夹具、质量门禁
 - [documentation-guide.md](./documentation-guide.md) — 文档规范：目录分层、单篇体例、模板与放置规则
 
@@ -94,6 +95,7 @@ graph LR
   Proto --> ContractArtifact[管理面契约归档|/protocol/contract-artifact.md]
   Home --> Ops[部署与自更新|/ops/deploy.md]
   Home --> Dev[开发指南|/dev/guide.md]
+  Dev --> Boundary[前后端职责边界|/dev/frontend-boundary.md]
   Core --> Frame[框架（内核）|/core/frame.md]
   Core --> Modules[模块化设计|/modules/modules.md]
   Frame --> Agents[多 Agent 与会话|/core/agents.md]

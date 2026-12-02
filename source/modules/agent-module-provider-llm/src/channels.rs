@@ -247,7 +247,9 @@ const SPECS: &[Spec] = &[
         base_url: "",
         thinking: ThinkingMode::Enabled,
         reasoning: ReasoningEffort::Max,
-        base_url_rule: USED,
+        // 网关既可能只提供 OpenAI 兼容接口、也可能给出 `/anthropic` 端点
+        // （Core 按 URL 结尾自动切客户端）——这条知识属于 Core，面板只显示它。
+        base_url_rule: used_with("需为 OpenAI 兼容接口；若网关提供 /anthropic 端点也会自动识别。"),
         api_key_rule: USED,
         thinking_rule: used_with("仅作推理强度总开关（/anthropic 端点则作为思考开关）"),
         reasoning_rule: USED,

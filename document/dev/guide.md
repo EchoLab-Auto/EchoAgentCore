@@ -4,7 +4,7 @@ id: guide
 title: "开发指南"
 x: 348
 y: 8316
-link: ["testing | 测试策略", "documentation-guide | 文档规范"]
+link: ["frontend-boundary | 前后端职责边界", "testing | 测试策略", "documentation-guide | 文档规范"]
 ---
 
 # 开发指南
@@ -22,6 +22,7 @@ link: ["testing | 测试策略", "documentation-guide | 文档规范"]
 | [框架（内核）](../core/frame.md) | 内核机制：组合与装配、服务定位、事件总线、模块宿主、进程结构 |
 | [协议与数据流](../protocol/protocol.md) | 前后端线协议（management WS 契约） |
 | [模块化设计](../modules/modules.md) | 模块模型、内置清单、能力开关与扩展方式 |
+| [前后端职责边界](./frontend-boundary.md) | **开发准则**：能力归 Core、Panel 只渲染（判据 / 落地形态 / 降级 / 守护） |
 | [测试策略](./testing.md) | 测试分层、Mock 夹具、质量门禁 |
 | [文档规范](../documentation-guide.md) | 目录分层、单篇体例与模板 |
 | [部署与自更新](../ops/deploy.md) | 安装、容器化、受控自更新 |
@@ -104,6 +105,7 @@ EchoAgentCore/
 - **锁**：持锁期间不 `.await` 的同步锁优先用 `parking_lot`（无中毒、`lock()` 直接返回 guard）；必须用 `std::sync` 锁的 crate 一律 `.lock().unwrap_or_else(std::sync::PoisonError::into_inner)`，生产代码不 `unwrap()` / `expect()` 锁（测试代码不限）
 - **异步路径不阻塞**：async 函数及其同步调用链里不 `std::thread::sleep` / 自旋重试；阻塞 IO（git、子进程）经 `tokio::task::spawn_blocking`
 - **文件规模**：单个源文件超过 ~1500 行（测试文件除外）即按职责拆子模块（`impl` 可分布在多个文件）
+- **职责边界（准则）**：能力与事实归 Core，Panel 只渲染——「有哪些通道 / 字段生效吗 / 能不能查余额 / 限值多少」一律由 Core 经事件下发；前端不得保留第二份判断。判据、落地形态、降级契约与例外登记见 [前后端职责边界](./frontend-boundary.md)；机械守护是 Panel 的 `panel-renders-only.test.ts` 与 Core 的能力表一致性测试
 
 ## 关键流程
 
@@ -140,6 +142,7 @@ cargo test -p echo-agent
 - **无全局态门禁**（`source/modules/core/tests/no_global_state.rs`）：全 source 扫 `static` + `OnceLock`/`LazyLock`，白名单只有 `echo-context/kernel.rs`（相等断言，只减不增）
 - **文档门禁**（`source/modules/core/tests/doc_catalog.rs`）：工具目录新鲜度（`UPDATE_DOCS=1` 重新生成）+ 内置模块 id 不许漏 + `document/` 全树死链检查
 - **config 模板测试**（`source/modules/core/tests/config_template.rs`）：`config/echo-agent-core.toml` 必须是合法 TOML 且含运行时依赖的 section，防模板漂移；并入 `cargo test`
+- **前端职责边界门禁**（`web/src/__tests__/panel-renders-only.test.ts`，Panel 仓）：非测试源码里出现 `provider === '…'`、`.includes('…​.com')` 或 `api-providers.ts` 里的具名通道条目即失败——拦「把能力知识抄回前端」，判据见 [前后端职责边界](./frontend-boundary.md)
 - **跨仓库清单同步**（人工核对 + 测试守护）：新增/移除模块时——Core `BUILTIN_MODULE_IDS`（与 catalog 双向相等，测试守着）、更新器 `expected_ids`、Panel `PACKAGE_DISPLAY_NAMES`（**门控清单已删除**：按 `kind` 派生后由 Core 下发，见 `modules/scope.rs`）；新增**模块类型**（`ModuleKind`）时 Core `as_str` wire 名与 Panel `MODULE_KIND_LABELS` 同改；协议新增命令/事件时 agent-module-management ⇄ `web/src/protocol.ts` 同改。守护测试：`capabilities.test.ts`（Panel 清单对齐）、`instance_manifests.rs` 的单测（Core `BUILTIN_MODULE_IDS` + 实例前缀 ⇄ 更新器 `expected_ids`；曾因 `orchestration` 移除后清单残留、每次更新误报缺 manifest 而补齐）、`update.sh` 模块感知校验（安装后核对二进制）、`protocol-sync.test.ts`（Panel 协议镜像：事件 reduce⊆union、联邦命令存在性快照、unit 命令字符串形态、禁止 `as unknown as` 双重断言绕过——补齐联邦 4 命令后归零）。详见 [模块化设计](../modules/modules.md)「新增包维度门控模块时的同步清单」
 
 命令与 CI 作业矩阵见 [测试策略](./testing.md)「质量门禁（CI）」。
