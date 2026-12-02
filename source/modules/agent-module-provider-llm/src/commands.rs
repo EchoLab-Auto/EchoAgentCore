@@ -25,7 +25,7 @@ use agent_module_management::protocol::{BackendCommand, BackendEvent};
 use echo_defs::api_profile::{ReasoningEffort, ThinkingMode};
 
 /// 本模块处理的命令名（`RenameApi` 是**进程级**命令，归组合根，不在此列）。
-pub const COMMANDS: [&str; 17] = [
+pub const COMMANDS: [&str; 18] = [
     "SwitchModel",
     "SwitchProvider",
     "SetSystemPrompt",
@@ -38,6 +38,8 @@ pub const COMMANDS: [&str; 17] = [
     "TestApi",
     "QueryApiBalance",
     "QueryApiMetrics",
+    // 供应商通道能力表（2026-12）：面板设置页只渲染，不再自带一份通道知识。
+    "QueryApiChannels",
     "DeleteApi",
     // ChatGPT 订阅登录（2026-11）：设置页直接发起，不再依赖 CLI。
     // 三条都在本模块——`chatgpt` 模块就在这里（登录流程 + 令牌落盘）。
@@ -380,6 +382,15 @@ impl ProviderCommandHandler {
             }
             BackendCommand::QueryApiMetrics { name } => {
                 self.host.query_api_metrics(&name).await;
+                Ok(())
+            }
+            BackendCommand::QueryApiChannels => {
+                // 纯静态知识：本模块自己的表就是真值，不需要宿主接缝。
+                let (categories, channels) = crate::channels::catalog();
+                self.host.emit(BackendEvent::ApiChannels {
+                    categories,
+                    channels,
+                });
                 Ok(())
             }
             BackendCommand::DeleteApi { name } => {
@@ -754,6 +765,8 @@ mod tests {
             // 无载荷变体：线格式是裸字符串 `"RequestChatGptStatus"`，
             // payload 传 null 即"没有字段"。
             "RequestChatGptStatus": serde_json::Value::Null,
+            // 无载荷变体：同上，线格式是裸字符串。
+            "QueryApiChannels": serde_json::Value::Null,
         });
         for name in COMMANDS {
             if exempt.contains(&name) {

@@ -317,6 +317,7 @@ impl Agent {
             | BackendCommand::TestApi { .. }
             | BackendCommand::QueryApiBalance { .. }
             | BackendCommand::QueryApiMetrics { .. }
+            | BackendCommand::QueryApiChannels
             | BackendCommand::DeleteApi { .. }
             | BackendCommand::StartChatGptLogin
             | BackendCommand::CancelChatGptLogin

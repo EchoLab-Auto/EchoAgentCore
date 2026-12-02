@@ -28,6 +28,7 @@ pub use command::{
 };
 pub use delta_batch::{DeltaBatcher, Emit, DEFAULT_BATCH_WINDOW};
 pub use echo_defs::{ReasoningEffort, ThinkingMode};
+pub use echo_protocol::api_channels::*;
 pub use echo_protocol::event;
 pub use echo_protocol::event::*;
 pub use echo_protocol::federation;

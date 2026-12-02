@@ -883,6 +883,26 @@ pub enum BackendEvent {
         active_api: String,
         profiles: Vec<ApiProfileInfo>,
     },
+    /// **供应商通道能力表**（`QueryApiChannels` 的应答；2026-12）。
+    ///
+    /// ## 为什么走线而不是在 Panel 写死
+    ///
+    /// "哪条通道读哪些配置字段、能不能查余额"是 provider 工厂的实现事实
+    /// （`create_provider` 的 match 分支、`fetch_balance` 的域名判定）。此前
+    /// Panel 抄了一份，于是同一份知识两处维护：抄漏的结果是 ChatGPT 订阅的
+    /// 额度查询没有入口、Ollama 让人填永远不会被读的 API Key。
+    ///
+    /// 现在表只有一份（`agent-module-provider-llm::channels`），本条事件把它
+    /// 原样送到面板；Panel 只按 `used` / `balance` 渲染，不再认识任何通道名。
+    ///
+    /// 老 Core 不会发这条事件——Panel 在收到之前用最小兜底（字段全显示），
+    /// 两侧都不因版本差异报错。
+    ApiChannels {
+        /// 大类（表单 tab 与模板分组，顺序即展示顺序）。
+        categories: Vec<super::ApiChannelCategory>,
+        /// 全部通道（顺序即模板排列顺序）。
+        channels: Vec<super::ApiChannelInfo>,
+    },
     /// Full list of discovered skills (response to `RequestSkillsList`).
     SkillsList {
         skills: Vec<SkillInfo>,
@@ -1876,6 +1896,7 @@ impl BackendEvent {
             Self::SessionApiOverrides { .. } => "SessionApiOverrides",
             Self::RemoteApiProfiles { .. } => "RemoteApiProfiles",
             Self::ApiProfilesUpdated { .. } => "ApiProfilesUpdated",
+            Self::ApiChannels { .. } => "ApiChannels",
             Self::SkillsList { .. } => "SkillsList",
             Self::ToolsList { .. } => "ToolsList",
             Self::ModulesList { .. } => "ModulesList",

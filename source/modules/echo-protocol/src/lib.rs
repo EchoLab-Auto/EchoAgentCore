@@ -34,6 +34,7 @@
 //! - `agent_module_federation::{FederationPeerInfo, FederatedNodeInfo, FederationLinkState}`
 //! - `echo_protocol::module::MODULE_ID`（协议模块 id）
 
+pub mod api_channels;
 pub mod command;
 pub mod emit;
 pub mod envelope;
@@ -42,6 +43,9 @@ pub mod federation;
 #[cfg(feature = "ts-bindings")]
 pub mod ts_bindings;
 
+pub use api_channels::{
+    ApiBalanceCapability, ApiChannelCategory, ApiChannelDefaults, ApiChannelInfo, ApiFieldRule,
+};
 pub use command::{BackendCommand, PendingFile};
 pub use echo_defs::{ReasoningEffort, ThinkingMode};
 pub use emit::Emit;

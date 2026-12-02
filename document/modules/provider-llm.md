@@ -35,12 +35,12 @@ link: ["chatgpt-subscription | ChatGPT 订阅接入"]
 
 | 贡献 | 内容 |
 |---|---|
-| 命令域 × 13 | `SwitchModel` / `SwitchProvider` / `SetSystemPrompt` / `RequestSystemPrompt` / `UpdateApiConfig` / `SwitchApi` / `SetSessionApi` / `ClearSessionApi` / `RequestRemoteApiProfiles` / `TestApi` / `QueryApiBalance` / `QueryApiMetrics` / `DeleteApi` |
+| 命令域 × 18 | `SwitchModel` / `SwitchProvider` / `SetSystemPrompt` / `RequestSystemPrompt` / `UpdateApiConfig` / `SwitchApi` / `SetSessionApi` / `ClearSessionApi` / `RequestRemoteApiProfiles` / `TestApi` / `QueryApiBalance` / `QueryApiMetrics` / `QueryApiChannels`（供应商通道能力表，回 `ApiChannels`；无载荷变体）/ `DeleteApi` / `StartChatGptLogin` / `CancelChatGptLogin` / `SubmitChatGptLoginCode` / `RequestChatGptStatus` |
 | 服务依赖 | `echo-agent.host.provider`（`PROVIDER_HOST`） |
 | 服务提供 | **无**——`mount` 不 provide 任何键 |
 | re-export | `LlmProvider` / `ChatMessage` / `ChatRequest` / `Usage` / `ToolDefinition` / `ReasoningEffort` / token 估算与截断——调用方只需 `use agent_module_provider_llm::…` |
 
-**`mount` 不注册运行期资源**，只把宿主适配器绑到 `PROVIDER_HOST`。所以「启用这个模块」的真实含义是**「13 条命令可被派发」**，而不是「多了一个 provider」——provider 实例本身由宿主在配置变更时按需构建。
+**`mount` 不注册运行期资源**，只把宿主适配器绑到 `PROVIDER_HOST`。所以「启用这个模块」的真实含义是**「18 条命令可被派发」**，而不是「多了一个 provider」——provider 实例本身由宿主在配置变更时按需构建。
 
 ## 两条装饰器
 

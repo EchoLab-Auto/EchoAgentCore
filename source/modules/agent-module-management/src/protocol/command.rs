@@ -28,6 +28,7 @@ pub const BROADCAST_READONLY_COMMANDS: &[&str] = &[
     "RequestSystemPrompt",
     "RequestRemoteApiProfiles",
     "RequestChatGptStatus",
+    "QueryApiChannels",
     "RequestWorkspaceSessions",
     // 联邦与自更新
     "RequestFederationStatus",
@@ -62,6 +63,7 @@ pub const PANEL_READONLY_COMMANDS: &[&str] = &[
     "RequestToolsList",
     "RequestSystemPrompt",
     "RequestRemoteApiProfiles",
+    "QueryApiChannels",
     "RequestInstanceStatus",
     "RequestSelfUpdateStatus",
     // 会话与时间线（只读）
@@ -199,6 +201,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "QueryApiChannels",
                 "RequestChatGptStatus",
                 "RequestFederationDirectory",
                 "RequestFederationInvite",

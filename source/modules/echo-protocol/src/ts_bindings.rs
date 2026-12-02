@@ -105,6 +105,13 @@ pub fn declarations() -> String {
     out.push_str(&decl::<super::WorkspaceChangedEntry>());
     out.push_str(&decl::<super::WorkspaceFileEntry>());
     out.push_str(&decl::<super::ApiProfileInfo>());
+    // 供应商通道能力表（2026-12）：`ApiChannels` 事件的载荷。四件套都显式
+    // 声明——ts-rs 不做传递闭包收集，漏一个生成物里就会悬空引用。
+    out.push_str(&decl::<super::ApiChannelCategory>());
+    out.push_str(&decl::<super::ApiFieldRule>());
+    out.push_str(&decl::<super::ApiBalanceCapability>());
+    out.push_str(&decl::<super::ApiChannelDefaults>());
+    out.push_str(&decl::<super::ApiChannelInfo>());
     out.push_str(&decl::<super::SessionApiOverrideEntry>());
     out.push_str(&decl::<super::ApiMetricsEntry>());
     out.push_str(&decl::<super::ApiBalancePoint>());

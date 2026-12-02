@@ -120,6 +120,12 @@ pub enum BackendCommand {
     QueryApiMetrics {
         name: String,
     },
+    /// 请求 **供应商通道能力表**（2026-12）：大类 + 每条通道的字段有效性与
+    /// 余额能力。回 `BackendEvent::ApiChannels`（单事件，全量）。
+    ///
+    /// 无载荷（线格式是裸字符串 `"QueryApiChannels"`）。只读：面板刷新设置页
+    /// 时取一次，只读身份的 Panel 也能发。
+    QueryApiChannels,
     /// Delete an API profile by name.
     DeleteApi {
         name: String,
@@ -826,6 +832,7 @@ impl BackendCommand {
             Self::TestApi { .. } => "TestApi",
             Self::QueryApiBalance { .. } => "QueryApiBalance",
             Self::QueryApiMetrics { .. } => "QueryApiMetrics",
+            Self::QueryApiChannels => "QueryApiChannels",
             Self::DeleteApi { .. } => "DeleteApi",
             Self::RenameApi { .. } => "RenameApi",
             Self::StartChatGptLogin => "StartChatGptLogin",

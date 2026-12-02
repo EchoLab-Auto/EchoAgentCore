@@ -40,6 +40,8 @@ pub mod api_admin;
 pub mod api_pool;
 pub mod balance;
 pub mod chatgpt;
+/// 供应商**通道能力表**（各通道读哪些字段、能不能查余额）——线上唯一真值。
+pub mod channels;
 /// 供应商 / API 命令域（全模块化 S5：17 条命令的归属关系）。
 pub mod commands;
 pub mod host_keys;
