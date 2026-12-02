@@ -464,7 +464,7 @@ impl ProxyService {
 
     fn status(&self) -> Result<Value, String> {
         let settings = self.state.settings();
-        let unit = supervisor::state(&settings.unit_name);
+        let unit = supervisor::state(&settings);
         let binary_path = settings.effective_binary_path(&self.state.data_dir);
         let binary_present = binary_path.exists();
         let proxy_url = settings.proxy_url();

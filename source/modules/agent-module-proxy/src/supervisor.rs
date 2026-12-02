@@ -22,6 +22,16 @@
 //!   报 "unit already exists"）
 //! - `Restart=on-failure` + `RestartSec=3`：mihomo 崩了由 systemd 拉起来，
 //!   不依赖 Core 的看门狗（Core 自己也可能在重启）
+//!
+//! # 作用域（`--user` 还是 system）
+//!
+//! 单元的归属必须与 Core **自己的**归属一致，否则拿不到状态、也停不掉：
+//! 两个 manager 互不可见。此前这里硬编码 `--user`，而实际部署是 system
+//! service，于是每个操作都得到
+//! `Failed to connect to bus: No medium found`——错误信息看不出"作用域错了"。
+//!
+//! 现在按 [`Scope::resolve`] 判定（`ECHO_SERVICE_SCOPE` → 探 unit 文件 →
+//! 兜底 user），与 `scripts/update.sh` 同一口径。
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -44,6 +54,70 @@ impl UnitState {
     pub fn is_running(&self) -> bool {
         self.active_state == "active"
     }
+}
+
+/// systemd 作用域。
+///
+/// 两个 manager 互相看不见：单元在哪一个里，就只能用那一个去查/停。判错的
+/// 表现不是"找不到单元"，而是 `Failed to connect to bus: No medium found`
+/// （system 部署下敲 `--user` 的典型症状，因为根本没有 user bus）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    System,
+    User,
+}
+
+impl Scope {
+    /// 判定当前该用哪个作用域。
+    ///
+    /// 顺序与 `scripts/update.sh` 的 `resolve_service_scope` 一致，理由是同一个：
+    /// 环境变量是"我正被谁管着"的唯一可信来源，文件探测只在手工运行时可用。
+    /// 两处口径分叉会得到"更新脚本敲对了、模块敲错了"这种最难查的组合。
+    pub fn resolve(settings: &Settings) -> Self {
+        match settings.service_scope.trim().to_ascii_lowercase().as_str() {
+            "system" => return Self::System,
+            "user" => return Self::User,
+            // `auto` / 空 / 任何没见过的值：走探测（不认识的配置不该让模块
+            // 直接失败——它只是个托管开关，不是安全边界）。
+            _ => {}
+        }
+        if let Ok(value) = std::env::var("ECHO_SERVICE_SCOPE") {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "system" => return Self::System,
+                "user" => return Self::User,
+                _ => {}
+            }
+        }
+        // 手工在 shell 里跑时环境里没有 ECHO_SERVICE_SCOPE，只能看文件。
+        // 刻意用**文件存在**而不是 `is-active`：服务停着的时候两个作用域都是
+        // inactive，探不出任何东西。
+        if Path::new("/etc/systemd/system/echo-agent-core.service").exists() {
+            return Self::System;
+        }
+        Self::User
+    }
+
+    /// 该作用域下 systemctl / systemd-run 需要的额外参数。
+    fn flag(self) -> &'static [&'static str] {
+        match self {
+            Self::System => &[],
+            Self::User => &["--user"],
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+        }
+    }
+}
+
+/// 把作用域前缀拼到参数前面（`systemctl` 与 `systemd-run` 用同一套前缀）。
+fn with_scope<'a>(scope: Scope, args: &[&'a str]) -> Vec<&'a str> {
+    let mut all: Vec<&str> = scope.flag().to_vec();
+    all.extend_from_slice(args);
+    all
 }
 
 /// systemctl 调用的统一出口（超时 10s：manager 卡死时不能把命令泵一起拖住）。
@@ -96,20 +170,25 @@ fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, String
 }
 
 /// 读单元状态（单元不存在不是错误——回默认空状态）。
-pub fn state(unit: &str) -> UnitState {
-    let Ok(text) = systemctl(&[
-        "--user",
-        "show",
-        unit,
-        "-p",
-        "ActiveState",
-        "-p",
-        "SubState",
-        "-p",
-        "MainPID",
-        "-p",
-        "ExecMainStatus",
-    ]) else {
+pub fn state(settings: &Settings) -> UnitState {
+    let scope = Scope::resolve(settings);
+    let unit = settings.unit_name.trim();
+    let args = with_scope(
+        scope,
+        &[
+            "show",
+            unit,
+            "-p",
+            "ActiveState",
+            "-p",
+            "SubState",
+            "-p",
+            "MainPID",
+            "-p",
+            "ExecMainStatus",
+        ],
+    );
+    let Ok(text) = systemctl(&args) else {
         return UnitState::default();
     };
     let mut state = UnitState::default();
@@ -130,13 +209,32 @@ pub fn state(unit: &str) -> UnitState {
 }
 
 /// 停掉单元（不存在 / 未激活都当成功——幂等）。
-pub fn stop(unit: &str) -> Result<(), String> {
-    match systemctl(&["--user", "stop", unit]) {
+pub fn stop(settings: &Settings) -> Result<(), String> {
+    let scope = Scope::resolve(settings);
+    let unit = settings.unit_name.trim();
+    match systemctl(&with_scope(scope, &["stop", unit])) {
         Ok(_) => Ok(()),
         // "Unit ... not loaded" 是正常状态（第一次启动前就是这个）。
         Err(error) if error.contains("not loaded") || error.contains("not found") => Ok(()),
+        // 接不上 bus 是**配置错误**而不是"单元不存在"，必须点名作用域——
+        // 否则用户只会看到一句 `Failed to connect to bus: No medium found`，
+        // 完全不知道改哪里（实测就是这样卡住的）。
+        Err(error) if is_bus_error(&error) => Err(format!(
+            "{error}\n\
+             这说明 systemd 作用域选错了：Core 当前按 {} 作用域管理代理单元，\
+             但这个 manager 接不上。请在「代理 → 设置 → 服务作用域」里显式指定\
+             （system / user），或确认 Core 自己是以哪个作用域启动的。",
+            scope.as_str()
+        )),
         Err(error) => Err(error),
     }
+}
+
+/// 判断错误是不是"接不上 systemd bus"（作用域选错的典型症状）。
+fn is_bus_error(error: &str) -> bool {
+    error.contains("Failed to connect to bus")
+        || error.contains("No medium found")
+        || error.contains("Connection refused")
 }
 
 /// 启动代理（幂等：先停旧的，再按当前设置起新的）。
@@ -152,31 +250,39 @@ pub fn start(settings: &Settings, data_dir: &Path) -> Result<(), String> {
         ));
     }
     let unit = settings.unit_name.trim();
+    let scope = Scope::resolve(settings);
     // 先停：同名单元正在跑时 `systemd-run --unit` 会报 already exists。
-    stop(unit)?;
+    stop(settings)?;
 
     let workdir = data_dir.to_string_lossy().into_owned();
     let binary_text = binary.to_string_lossy().into_owned();
     let config_text = config_path.to_string_lossy().into_owned();
-    systemd_run(&[
-        "--user",
-        // 独立单元：Core 重启不带走它。
-        &format!("--unit={unit}"),
-        // 失败/退出后 GC：否则同名单元下一次启动会撞 "already exists"。
-        "--collect",
-        "--description=echo-agent proxy egress (managed by echo-agent.proxy module)",
-        "-p",
-        "Restart=on-failure",
-        "-p",
-        "RestartSec=3",
-        "-p",
-        &format!("WorkingDirectory={workdir}"),
-        &binary_text,
-        "-d",
-        &workdir,
-        "-f",
-        &config_text,
-    ])?;
+    let unit_arg = format!("--unit={unit}");
+    let workdir_arg = format!("WorkingDirectory={workdir}");
+    // `systemd-run` 的前缀与 `systemctl` 同一套（`--user` 或无前缀 = system），
+    // 用 `with_scope` 统一，避免这里再分一次叉。
+    let args = with_scope(
+        scope,
+        &[
+            // 独立单元：Core 重启不带走它。
+            &unit_arg,
+            // 失败/退出后 GC：否则同名单元下一次启动会撞 "already exists"。
+            "--collect",
+            "--description=echo-agent proxy egress (managed by echo-agent.proxy module)",
+            "-p",
+            "Restart=on-failure",
+            "-p",
+            "RestartSec=3",
+            "-p",
+            &workdir_arg,
+            &binary_text,
+            "-d",
+            &workdir,
+            "-f",
+            &config_text,
+        ],
+    );
+    systemd_run(&args)?;
     Ok(())
 }
 
@@ -275,10 +381,17 @@ mod tests {
         assert!(urlencode("美国").starts_with('%'));
     }
 
+    fn test_settings() -> Settings {
+        Settings {
+            unit_name: "echo-agent-proxy-nonexistent-unit-for-test".into(),
+            ..Settings::default()
+        }
+    }
+
     /// 单元不存在时读状态不能报错——它是最常见的状态（第一次启动前）。
     #[test]
     fn missing_unit_reads_as_empty_state() {
-        let state = state("echo-agent-proxy-nonexistent-unit-for-test");
+        let state = state(&test_settings());
         assert!(!state.is_running());
         assert_eq!(state.main_pid, 0);
     }
@@ -286,7 +399,76 @@ mod tests {
     /// 停一个不存在的单元是幂等的（启动流程会先 stop）。
     #[test]
     fn stopping_a_missing_unit_is_ok() {
-        stop("echo-agent-proxy-nonexistent-unit-for-test")
-            .expect("停不存在的单元必须当成功");
+        stop(&test_settings()).expect("停不存在的单元必须当成功");
+    }
+
+    // ── 作用域判定（2026-12）──────────────────────────────────────
+    //
+    // 真实事故：Core 以 **system** service 运行，而这里硬编码 `--user`，于是
+    // 每个操作都报 `Failed to connect to bus: No medium found`——错误信息里
+    // 完全看不出"作用域错了"。下面钉住判定顺序与显式覆盖。
+
+    #[test]
+    fn explicit_setting_wins_over_detection() {
+        let settings = Settings {
+            service_scope: "system".into(),
+            ..Settings::default()
+        };
+        assert_eq!(Scope::resolve(&settings), Scope::System);
+
+        let settings = Settings {
+            service_scope: "user".into(),
+            ..Settings::default()
+        };
+        assert_eq!(Scope::resolve(&settings), Scope::User);
+    }
+
+    /// 大小写与空白不该影响判定——面板里的输入框是字符串。
+    #[test]
+    fn explicit_setting_is_case_and_space_insensitive() {
+        let settings = Settings {
+            service_scope: "  SYSTEM ".into(),
+            ..Settings::default()
+        };
+        assert_eq!(Scope::resolve(&settings), Scope::System);
+    }
+
+    /// `auto` 与无法识别的值都走探测，而不是报错：这只是托管开关，
+    /// 不是安全边界，认不出就按环境猜。
+    #[test]
+    fn auto_and_unknown_fall_through_to_detection() {
+        let detected = Scope::resolve(&Settings::default());
+        for value in ["auto", "", "nonsense"] {
+            let settings = Settings {
+                service_scope: value.into(),
+                ..Settings::default()
+            };
+            assert_eq!(
+                Scope::resolve(&settings),
+                detected,
+                "「{value}」应回落到探测结果"
+            );
+        }
+    }
+
+    /// 作用域前缀只该加在 user 上：system 的 `systemctl stop x` 不能变成
+    /// `systemctl --system stop x`（那个参数在某些版本上不被接受）。
+    #[test]
+    fn scope_prefix_shape() {
+        assert_eq!(with_scope(Scope::System, &["stop", "u"]), vec!["stop", "u"]);
+        assert_eq!(
+            with_scope(Scope::User, &["stop", "u"]),
+            vec!["--user", "stop", "u"]
+        );
+    }
+
+    /// 接不上 bus 的错误必须被识别出来（要给它补一句"作用域选错了"）。
+    #[test]
+    fn bus_errors_are_recognized() {
+        assert!(is_bus_error(
+            "systemctl --user stop x 失败：Failed to connect to bus: No medium found"
+        ));
+        assert!(is_bus_error("systemctl 失败：Connection refused"));
+        assert!(!is_bus_error("systemctl stop x 失败：Unit x.service not loaded"));
     }
 }

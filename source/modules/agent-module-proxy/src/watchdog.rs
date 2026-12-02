@@ -131,7 +131,7 @@ pub fn check_once(state: &Arc<ProxyState>, consecutive: u32) -> (Verdict, u32) {
     //
     // 这是确定性事实，不需要连续确认：单元不在跑就是"代理没在工作"，
     // 此刻任何 OpenAI 请求都会失败。直接重启。
-    let unit = supervisor::state(&settings.unit_name);
+    let unit = supervisor::state(&settings);
     if !unit.is_running() {
         state.set_running(false);
         let outcome = super::start_proxy(state);

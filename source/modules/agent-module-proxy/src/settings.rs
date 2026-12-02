@@ -84,7 +84,23 @@ pub struct Settings {
     /// - `direct` —— 只用 GitHub 直连（网络本来就通、或不想经第三方）；
     /// - 其它 —— 逗号分隔的前缀，按序尝试，最后仍回退直连。
     pub download_mirror: String,
-    /// systemd transient 单元名。
+    /// systemd 作用域：`auto`（默认）/ `system` / `user`。
+    ///
+    /// ## 为什么需要它
+    ///
+    /// 单元跑在哪个 manager 里决定了该敲 `systemctl` 还是 `systemctl --user`。
+    /// 两者是**两套互不可见的 manager**：敲错不是报错而是"查无此单元"——不，
+    /// 更糟：这台机器上 `--user` 根本没有 bus，于是报
+    /// `Failed to connect to bus: No medium found`，而用户完全看不出"是作用域
+    /// 选错了"。
+    ///
+    /// `auto` 的判定顺序（与 `scripts/update.sh` 同源，避免两处口径分叉）：
+    /// 1. 环境变量 `ECHO_SERVICE_SCOPE`——install.sh 把它写进 Core 的 unit，
+    ///    是最可信的来源（"我自己正被哪个 manager 管着"）；
+    /// 2. `/etc/systemd/system/echo-agent-core.service` 是否存在——手工在
+    ///    shell 里跑时没有 1，只能看文件；
+    /// 3. 兜底 `user`（历史默认值）。
+    pub service_scope: String,
     ///
     /// 用**独立单元**而不是 `--scope`：这样 Core 重启（或自更新）时代理不会
     /// 跟着退出——重启期间 provider 一挂就要重新等代理就绪，而这些请求本来
@@ -115,6 +131,7 @@ impl Default for Settings {
             dns_port: 11053,
             binary_path: String::new(),
             download_mirror: String::new(),
+            service_scope: "auto".into(),
             unit_name: "echo-agent-proxy".into(),
             allowed_countries: DEFAULT_ALLOWED_COUNTRIES.into(),
             exclude_keywords: DEFAULT_EXCLUDE_KEYWORDS

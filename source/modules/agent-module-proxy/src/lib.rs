@@ -151,7 +151,7 @@ pub fn module(version: &str) -> Arc<dyn echo_module::Module> {
                         // 已经在跑（上一轮 Core 退出时代理没死）就不要重启：
                         // 重启会让正在飞的请求失败，而代理本来就在正常工作。
                         let settings = worker.settings();
-                        let existing = supervisor::state(&settings.unit_name);
+                        let existing = supervisor::state(&settings);
                         if existing.is_running() {
                             worker.set_running(true);
                             return Ok::<&'static str, String>("已被 systemd 拉起，复用现有实例");
@@ -286,7 +286,7 @@ pub(crate) fn start_proxy_with(
 /// 停代理（幂等）。
 pub(crate) fn stop_proxy(state: &Arc<service::ProxyState>) -> Result<(), String> {
     let settings = state.settings();
-    supervisor::stop(&settings.unit_name)?;
+    supervisor::stop(&settings)?;
     state.set_running(false);
     Ok(())
 }
