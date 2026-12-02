@@ -2,9 +2,8 @@
 prodoc: true
 id: instance-tasks
 title: "Panel 实例管理 · 任务 · Shell"
-group: 前端
-x: 14164
-y: 552
+x: 948
+y: 6216
 ---
 
 # Panel 实例管理 · 任务 · Shell

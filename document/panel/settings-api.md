@@ -2,9 +2,8 @@
 prodoc: true
 id: settings-api
 title: "设置 · API"
-group: 前端
-x: 8478
-y: 720
+x: 1248
+y: 5040
 ---
 
 # 设置 · API

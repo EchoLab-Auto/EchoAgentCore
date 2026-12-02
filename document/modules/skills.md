@@ -2,9 +2,8 @@
 prodoc: true
 id: skills
 title: "技能系统"
-group: Core
-x: 3648
-y: 552
+x: 948
+y: 2184
 ---
 
 # 技能系统

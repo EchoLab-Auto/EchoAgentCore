@@ -1,7 +1,9 @@
 ---
 prodoc: true
-x: 6252
-y: 48
+id: federation-reusable
+title: "通用联邦连接模块"
+x: 1248
+y: 3528
 ---
 
 # 将通用联邦连接模块用于其他软件

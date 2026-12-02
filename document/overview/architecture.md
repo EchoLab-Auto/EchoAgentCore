@@ -2,9 +2,8 @@
 prodoc: true
 id: architecture
 title: "架构总览"
-group: 总览
-x: 2298
-y: 216
+x: 348
+y: 0
 ---
 
 # 架构总览

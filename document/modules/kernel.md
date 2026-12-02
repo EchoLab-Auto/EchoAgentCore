@@ -2,9 +2,8 @@
 prodoc: true
 id: kernel
 title: "运行地基（kernel 模块）"
-group: Core
-x: 2148
-y: 552
+x: 948
+y: 1176
 link: []
 ---
 

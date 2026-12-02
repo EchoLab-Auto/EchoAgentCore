@@ -2,9 +2,8 @@
 prodoc: true
 id: desktop-layout
 title: "桌面端布局"
-group: 前端
-x: 8778
-y: 384
+x: 648
+y: 4368
 link: ["desktop-overlays | 模态与覆盖层"]
 ---
 

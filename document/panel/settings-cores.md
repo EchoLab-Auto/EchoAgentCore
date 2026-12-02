@@ -2,9 +2,8 @@
 prodoc: true
 id: settings-cores
 title: "设置 · Core 与联邦"
-group: 前端
-x: 9978
-y: 720
+x: 1248
+y: 5880
 ---
 
 # 设置 · Core 与联邦

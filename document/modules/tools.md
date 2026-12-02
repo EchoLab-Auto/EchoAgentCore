@@ -2,9 +2,8 @@
 prodoc: true
 id: tools
 title: "工具系统"
-group: Core
-x: 1848
-y: 552
+x: 948
+y: 1344
 link: ["tool-catalog | 内置工具目录"]
 ---
 

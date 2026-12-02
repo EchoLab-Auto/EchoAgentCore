@@ -2,9 +2,8 @@
 prodoc: true
 id: chat-tools
 title: "工具卡与图标行"
-group: 前端
-x: 10283
-y: 1056
+x: 1848
+y: 7056
 ---
 
 # 工具卡与图标行

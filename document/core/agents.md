@@ -2,9 +2,8 @@
 prodoc: true
 id: agents
 title: "多 Agent 与会话"
-group: Core
-x: 48
-y: 552
+x: 948
+y: 168
 link: ["agent-loop | Agent 循环"]
 ---
 

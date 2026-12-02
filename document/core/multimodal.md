@@ -2,9 +2,8 @@
 prodoc: true
 id: multimodal
 title: "多模态输入"
-group: Core
-x: 648
-y: 552
+x: 948
+y: 504
 ---
 
 # 多模态输入（图片）

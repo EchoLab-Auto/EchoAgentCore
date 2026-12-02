@@ -2,9 +2,8 @@
 prodoc: true
 id: qq-gating
 title: "QQ 实例门控"
-group: Core
-x: 6648
-y: 552
+x: 948
+y: 4032
 ---
 
 # QQ 实例门控设计

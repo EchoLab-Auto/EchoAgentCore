@@ -2,9 +2,8 @@
 prodoc: true
 id: settings-tools
 title: "设置 · 工具"
-group: 前端
-x: 9078
-y: 720
+x: 1248
+y: 5376
 ---
 
 # 设置 · 工具

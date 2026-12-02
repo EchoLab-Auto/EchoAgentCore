@@ -2,9 +2,8 @@
 prodoc: true
 id: testing
 title: "测试策略"
-group: 工程
-x: 7578
-y: 384
+x: 648
+y: 8232
 ---
 
 # 测试策略

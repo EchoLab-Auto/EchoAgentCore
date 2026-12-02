@@ -2,10 +2,9 @@
 prodoc: true
 id: federation
 title: "联邦（多机去中心化）"
-group: Core
-x: 6048
-y: 552
-link: []
+x: 948
+y: 3528
+link: ["federation-reusable | 通用联邦连接模块"]
 ---
 
 # 联邦（多机去中心化 Agent）

@@ -2,9 +2,8 @@
 prodoc: true
 id: settings-skills
 title: "设置 · 技能"
-group: 前端
-x: 8778
-y: 720
+x: 1248
+y: 5208
 ---
 
 # 设置 · 技能

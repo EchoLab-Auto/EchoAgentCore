@@ -2,9 +2,8 @@
 prodoc: true
 id: panel-service
 title: "面板服务"
-group: Core
-x: 5748
-y: 552
+x: 948
+y: 3360
 ---
 
 # 面板服务（Panel Service）

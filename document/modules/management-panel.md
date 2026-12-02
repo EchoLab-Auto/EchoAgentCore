@@ -2,9 +2,8 @@
 prodoc: true
 id: management-panel
 title: "管理面模块"
-group: Core
-x: 5448
-y: 552
+x: 948
+y: 3192
 ---
 
 # 管理面模块

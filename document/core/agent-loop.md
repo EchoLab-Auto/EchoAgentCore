@@ -2,9 +2,8 @@
 prodoc: true
 id: agent-loop
 title: "Agent 循环"
-group: Core
-x: 355
-y: 720
+x: 1248
+y: 168
 ---
 
 # Agent 循环

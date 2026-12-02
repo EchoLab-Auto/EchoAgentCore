@@ -2,9 +2,8 @@
 prodoc: true
 id: chat-input
 title: "输入区（ChatComposer）"
-group: 前端
-x: 12875
-y: 720
+x: 1248
+y: 7392
 ---
 
 # 输入区（ChatComposer）

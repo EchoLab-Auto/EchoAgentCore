@@ -2,9 +2,8 @@
 prodoc: true
 id: security-redaction
 title: "敏感信息隔离（脱敏服务）"
-group: Core
-x: 1548
-y: 552
+x: 948
+y: 1008
 ---
 
 # 敏感信息隔离（脱敏服务）

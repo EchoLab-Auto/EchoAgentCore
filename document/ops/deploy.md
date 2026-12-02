@@ -2,9 +2,8 @@
 prodoc: true
 id: deploy
 title: "部署与自更新"
-group: 工程
-x: 7428
-y: 216
+x: 348
+y: 8064
 ---
 
 # 部署与自更新

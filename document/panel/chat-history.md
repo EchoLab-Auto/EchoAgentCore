@@ -2,9 +2,8 @@
 prodoc: true
 id: chat-history
 title: "历史快照与实时窗口"
-group: 前端
-x: 10994
-y: 888
+x: 1548
+y: 6720
 ---
 
 # 历史快照与实时窗口

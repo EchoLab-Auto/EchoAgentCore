@@ -2,9 +2,8 @@
 prodoc: true
 id: provider-llm
 title: "LLM Provider 模块"
-group: Core
-x: 3948
-y: 552
+x: 948
+y: 2352
 link: ["chatgpt-subscription | ChatGPT 订阅接入"]
 ---
 

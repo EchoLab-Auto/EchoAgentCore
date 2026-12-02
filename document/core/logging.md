@@ -2,9 +2,8 @@
 prodoc: true
 id: logging
 title: "日志与可观测性"
-group: Core
-x: 1248
-y: 552
+x: 948
+y: 840
 ---
 
 # 日志与可观测性

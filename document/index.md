@@ -2,10 +2,9 @@
 prodoc: true
 id: index
 title: "EchoAgent 文档总览"
-group: 总览
-x: 6552
-y: 48
-link: ["architecture | 架构总览", "core | Core 后端 | r>l", "panel | Panel 前端 | r>l", "protocol | 协议与数据流 | r>l", "deploy | 部署与自更新 | r>l", "guide | 开发指南 | r>l"]
+x: 48
+y: 4158
+link: ["architecture | 架构总览", "core | Core 后端", "panel | Panel 前端", "protocol | 协议与数据流", "deploy | 部署与自更新", "guide | 开发指南"]
 ---
 
 # EchoAgent 文档总览
@@ -92,6 +91,7 @@ graph LR
   Home --> Core[Core 后端|/core/core.md]
   Home --> Panel[Panel 前端|/panel/panel.md]
   Home --> Proto[协议与数据流|/protocol/protocol.md]
+  Proto --> ContractArtifact[管理面契约归档|/protocol/contract-artifact.md]
   Home --> Ops[部署与自更新|/ops/deploy.md]
   Home --> Dev[开发指南|/dev/guide.md]
   Core --> Frame[框架（内核）|/core/frame.md]
@@ -117,6 +117,7 @@ graph LR
   Modules --> TransModule[显示层|/modules/transcript.md]
   Modules --> MgmtModule[管理面|/modules/management-panel.md]
   Modules --> Fed[联邦|/federation/federation.md]
+  Fed --> Reusable[通用联邦连接模块|/federation/reusable.md]
   Modules --> SelfUpd[自更新|/modules/selfupdate.md]
   Modules --> Gating[QQ 实例|/modules/qq-gating.md]
   Modules --> Author[模块开发指南|/modules/module-authoring.md]
@@ -157,7 +158,7 @@ graph LR
 - `overview/` 入口与骨架；`core/` 内核与运行时子系统；`modules/` 模块体系与各模块；`federation/` 联邦；`protocol/` 线协议
 - `panel/` 前端及视图契约；`ops/` 部署运维；`dev/` 开发规范
 - 根目录只保留 `index.md`（入口）与 `documentation-guide.md`（写作规范）
-- 画布参数 `group` 分四个：**总览 / Core / 前端 / 工程**。`core/`、`modules/`、`federation/` 同属 `Core`——框架本身是模块化设计的（`core` 由「框架（内核）」与「模块化设计」两支组成），画布上它们是 Core 组内并列的两条分支列，不是两个并列大类。对应关系与坐标规则见 [文档规范](./documentation-guide.md)
+- 画布是一棵**自左向右**的树：`index` 在最左，每一跳往右一列，兄弟竖排。`core/`、`modules/`、`federation/` 都挂在 `core` 之下——框架本身是模块化设计的（`core` 由「框架（内核）」与「模块化设计」两支组成），画布上表现为 `core` 的两个分叉，不是两个并列大类。坐标规则见 [文档规范](./documentation-guide.md)
 
 ### 文档约定（速览）
 

@@ -2,9 +2,8 @@
 prodoc: true
 id: session
 title: "会话模块"
-group: Core
-x: 4848
-y: 552
+x: 948
+y: 2856
 ---
 
 # 会话模块

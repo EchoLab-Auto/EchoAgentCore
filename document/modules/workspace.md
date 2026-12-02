@@ -2,9 +2,8 @@
 prodoc: true
 id: workspace
 title: "工作区会话模块"
-group: Core
-x: 2748
-y: 552
+x: 948
+y: 1680
 ---
 
 # 工作区会话模块

@@ -2,9 +2,8 @@
 prodoc: true
 id: sanitize
 title: "脱敏（安全不变量）"
-group: Core
-x: 4548
-y: 552
+x: 948
+y: 2688
 link: []
 ---
 

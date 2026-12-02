@@ -2,9 +2,8 @@
 prodoc: true
 id: icons
 title: "Panel 图标体系"
-group: 前端
-x: 8178
-y: 384
+x: 648
+y: 4704
 ---
 
 # 图标体系

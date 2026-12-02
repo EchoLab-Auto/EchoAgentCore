@@ -2,9 +2,8 @@
 prodoc: true
 id: settings-agents
 title: "设置 · 智能体"
-group: 前端
-x: 9678
-y: 720
+x: 1248
+y: 5712
 ---
 
 # 设置 · 智能体

@@ -2,9 +2,8 @@
 prodoc: true
 id: desktop-overlays
 title: "桌面端模态与覆盖层"
-group: 前端
-x: 8778
-y: 552
+x: 948
+y: 4368
 ---
 
 # 桌面端模态与覆盖层

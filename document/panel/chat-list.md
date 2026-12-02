@@ -2,9 +2,8 @@
 prodoc: true
 id: chat-list
 title: "消息列表与滚动"
-group: 前端
-x: 10133
-y: 888
+x: 1548
+y: 6552
 ---
 
 # 消息列表与滚动

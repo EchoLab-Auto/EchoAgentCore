@@ -2,9 +2,8 @@
 prodoc: true
 id: transcript
 title: "显示层模块"
-group: Core
-x: 5148
-y: 552
+x: 948
+y: 3024
 ---
 
 # 显示层模块

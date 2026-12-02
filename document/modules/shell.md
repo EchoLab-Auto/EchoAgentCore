@@ -2,9 +2,8 @@
 prodoc: true
 id: shell
 title: "Shell 会话模块"
-group: Core
-x: 2448
-y: 552
+x: 948
+y: 1512
 ---
 
 # Shell 会话模块

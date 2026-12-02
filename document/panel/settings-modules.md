@@ -2,9 +2,8 @@
 prodoc: true
 id: settings-modules
 title: "设置 · 模块"
-group: 前端
-x: 9378
-y: 720
+x: 1248
+y: 5544
 ---
 
 # 设置 · 模块

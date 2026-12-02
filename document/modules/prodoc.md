@@ -2,9 +2,8 @@
 prodoc: true
 id: prodoc
 title: "ProDoc 文档群模块"
-group: Core
-x: 3048
-y: 552
+x: 948
+y: 1848
 ---
 
 # ProDoc 文档群模块

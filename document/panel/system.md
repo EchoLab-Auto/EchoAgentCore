@@ -2,9 +2,8 @@
 prodoc: true
 id: system
 title: "Panel 系统反馈"
-group: 前端
-x: 14464
-y: 552
+x: 948
+y: 6384
 ---
 
 # Panel 系统反馈

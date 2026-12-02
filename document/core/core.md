@@ -2,10 +2,9 @@
 prodoc: true
 id: core
 title: "Core 后端"
-group: Core
-x: 2598
-y: 216
-link: ["frame | 框架（内核）", "modules | 模块化设计 | b>t"]
+x: 348
+y: 1638
+link: ["frame | 框架（内核）", "modules | 模块化设计"]
 ---
 
 # Core 框架

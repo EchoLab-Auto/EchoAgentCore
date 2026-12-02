@@ -2,9 +2,8 @@
 prodoc: true
 id: mobile-layout
 title: "移动端布局"
-group: 前端
-x: 9078
-y: 384
+x: 648
+y: 4536
 link: ["mobile-overlays | 模态与覆盖层"]
 ---
 

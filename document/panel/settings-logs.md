@@ -2,9 +2,8 @@
 prodoc: true
 id: settings-logs
 title: "设置 · 日志与系统"
-group: 前端
-x: 10278
-y: 720
+x: 1248
+y: 6048
 ---
 
 # 设置 · 日志与系统

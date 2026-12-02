@@ -2,9 +2,8 @@
 prodoc: true
 id: selfupdate
 title: "自更新模块"
-group: Core
-x: 6348
-y: 552
+x: 948
+y: 3696
 ---
 
 # 自更新模块
