@@ -72,6 +72,12 @@ pub enum BackendCommand {
         #[serde(default)]
         #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
         reasoning_effort: Option<ReasoningEffort>,
+        /// 这一家要不要走出口代理（三态）。`None` = 不改（保持原值）——
+        /// 面板与 CLI 都可能只改其中几个字段，缺省当成 `auto` 会把用户
+        /// 显式设过的 `always` 悄悄重置掉。
+        #[serde(default)]
+        #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+        proxy: Option<echo_defs::proxy::ProxyMode>,
     },
     /// Switch to an API profile by name (empty = top-level default).
     SwitchApi {

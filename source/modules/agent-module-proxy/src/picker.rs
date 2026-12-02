@@ -61,6 +61,132 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 整个挑选过程的时间上限：超了就返回"已知最好的"，不让面板干等。
 const PICK_BUDGET: Duration = Duration::from_secs(150);
 
+/// 代理组里的一个节点（面板的节点列表）。
+#[derive(Debug, Clone)]
+pub struct GroupNode {
+    /// 节点名（就是面板上要显示、也是 `select` 要回传的那个字符串）。
+    pub name: String,
+    /// mihomo 的节点类型（`Shadowsocks` / `Vmess` / `Hysteria2` / `Direct` …）。
+    pub kind: String,
+    /// 最近一次测得的延迟（毫秒；`None` = 从未测过或测不通）。
+    pub delay_ms: Option<u64>,
+    /// 是否是当前选中的那个。
+    pub current: bool,
+}
+
+/// 读代理组的节点清单（面板据此画"像 Clash 一样的节点列表"）。
+///
+/// ## 为什么只请求一次 `/proxies`
+///
+/// `/proxies/{group}` 只给 `all`（名字数组）与 `now`，不给每个节点的类型与
+/// 延迟；要拿延迟就得再请求 `/proxies`（全量）。而 `/proxies` 的响应里
+/// **每个组的条目本身就带 `all` 与 `now`**，所以一次请求就能拿到全部三样。
+/// 订阅节点多时 `/proxies` 有几十 KB，两次请求的差别不大，但少一次往返、少
+/// 一条"其中一个失败了怎么办"的分支。
+///
+/// ## 延迟是"历史"不是"现在"
+///
+/// mihomo 的 `history` 只在**测过之后**才有值（启动时全空，Clash 也是这个
+/// 行为）。所以 `delay_ms = None` 不是"这条不通"，而是"还没测过"——面板要
+/// 分得清这两件事，否则会把没测过的节点全部标红。
+pub fn nodes(settings: &Settings, group: &str) -> Result<Vec<GroupNode>, String> {
+    let client = http_client()?;
+    let base = format!("http://127.0.0.1:{}", settings.controller_port);
+    let text = client
+        .get(format!("{base}/proxies"))
+        .send()
+        .map_err(|error| format!("读代理列表失败（代理没在运行？）：{error}"))?
+        .text()
+        .map_err(|error| format!("读代理列表响应失败：{error}"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("代理列表不是 JSON：{error}"))?;
+    parse_nodes(&value, group)
+}
+
+/// 从 `/proxies` 的响应里取出某组的节点（纯函数，便于用固定 JSON 测）。
+///
+/// 单独拆出来的理由：这段解析有一串"缺字段就默认"的分支，而它们的正确性
+/// 不该依赖一台正在运行的 mihomo。固定 JSON 能钉住：成员的**顺序**按组的
+/// `all`（Clash 的面板就是这个顺序）、`history` 取最后一条、`delay: 0` 视为
+/// "未测出"而不是"0 毫秒"。
+fn parse_nodes(value: &serde_json::Value, group: &str) -> Result<Vec<GroupNode>, String> {
+    let proxies = value
+        .get("proxies")
+        .and_then(|proxies| proxies.as_object())
+        .ok_or_else(|| "代理列表里没有 proxies 字段（mihomo 版本不兼容？）".to_string())?;
+
+    let group_entry = proxies
+        .get(group)
+        .ok_or_else(|| format!("代理组 {group} 不存在（订阅没拉到？先点「同步订阅」）"))?;
+    let all = group_entry
+        .get("all")
+        .and_then(|all| all.as_array())
+        .ok_or_else(|| format!("代理组 {group} 没有成员列表"))?;
+    let current = group_entry
+        .get("now")
+        .and_then(|now| now.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    let mut nodes = Vec::with_capacity(all.len());
+    for item in all {
+        let Some(name) = item.as_str() else {
+            continue;
+        };
+        let entry = proxies.get(name);
+        let kind = entry
+            .and_then(|entry| entry.get("type"))
+            .and_then(|kind| kind.as_str())
+            .unwrap_or_default()
+            .to_string();
+        // `history` 是数组，取**最后一条**：它是最近一次测速。
+        let delay_ms = entry
+            .and_then(|entry| entry.get("history"))
+            .and_then(|history| history.as_array())
+            .and_then(|history| history.last())
+            .and_then(|last| last.get("delay"))
+            .and_then(|delay| delay.as_u64())
+            .filter(|delay| *delay > 0);
+        nodes.push(GroupNode {
+            name: name.to_string(),
+            kind,
+            delay_ms,
+            current: name == current,
+        });
+    }
+    Ok(nodes)
+}
+
+/// 把组切到**指定名字**的节点（不挑、不重试——用户点名要哪一个）。
+///
+/// 返回切换后的 `(loc, ip)`：切换本身是毫秒级的，但"切过去了"不等于"能
+/// 出去"，所以紧接着打一次 trace。用户点节点最想知道的就是"这个能不能用"。
+///
+/// 名字先对成员表校验：mihomo 对未知名字回 400，而那句 400 看不出是"打错字"
+/// 还是"节点已从订阅里消失"。
+pub fn select_node(
+    settings: &Settings,
+    group: &str,
+    name: &str,
+) -> Result<(String, String), String> {
+    let members = nodes(settings, group)?;
+    if members.is_empty() {
+        return Err(format!("代理组 {group} 没有成员（订阅没拉到？）"));
+    }
+    if !members.iter().any(|node| node.name == name) {
+        return Err(format!(
+            "代理组 {group} 里没有节点「{name}」（可能已被订阅移除；刷新节点列表看看）"
+        ));
+    }
+    let client = http_client()?;
+    let base = format!("http://127.0.0.1:{}", settings.controller_port);
+    select(&client, &base, group, name)?;
+    // 切换后给 mihomo 一点时间重建连接池（与 picker 里同一口径：立即拨会
+    // 偶发仍然走旧节点）。
+    std::thread::sleep(Duration::from_millis(500));
+    probe(settings)
+}
+
 /// 挑节点过程中的进度（面板「已试 3/7 节点」）。
 #[derive(Debug, Clone)]
 pub struct PickProgress {
@@ -300,6 +426,100 @@ pub fn default_budget() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── 节点列表解析（2026-12）────────────────────────────────────
+    //
+    // 面板的"像 Clash 一样的节点列表"完全依赖这段解析。它有几处容易错的地
+    // 方，各用一条用例钉住：顺序、当前项、history 取最后一条、delay:0 的语义。
+
+    fn proxies_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "proxies": {
+                "GLOBAL": {
+                    "type": "Selector",
+                    "now": "香港 01",
+                    "all": ["香港 01", "日本 02", "美国 03", "从未测过"]
+                },
+                "香港 01": {
+                    "type": "Shadowsocks",
+                    "history": [
+                        {"delay": 300},
+                        {"delay": 120}
+                    ]
+                },
+                "日本 02": {
+                    "type": "Vmess",
+                    // delay: 0 在 mihomo 里表示"这次没测出"，不是"0 毫秒"
+                    "history": [{"delay": 0}]
+                },
+                "美国 03": {
+                    "type": "Hysteria2"
+                    // 没有 history 字段：启动后还没测过
+                }
+                // "从未测过" 在 proxies 里完全没有条目（订阅里被移除的残留名）
+            }
+        })
+    }
+
+    #[test]
+    fn nodes_keep_group_order_and_flag_current() {
+        let nodes = parse_nodes(&proxies_fixture(), "GLOBAL").expect("解析应成功");
+        let names: Vec<&str> = nodes.iter().map(|node| node.name.as_str()).collect();
+        // 顺序必须跟组的 `all`（Clash 面板就是这个顺序），不能按字典序或
+        // 按 proxies 的键顺序——那会让用户找不到"我昨天用的那个"。
+        assert_eq!(names, ["香港 01", "日本 02", "美国 03", "从未测过"]);
+
+        assert!(nodes[0].current, "now 指向的那个才是当前节点");
+        assert!(nodes[1..].iter().all(|node| !node.current));
+    }
+
+    #[test]
+    fn nodes_take_the_last_history_sample() {
+        let nodes = parse_nodes(&proxies_fixture(), "GLOBAL").unwrap();
+        // history 有两条（300 / 120）：要的是**最后一条**（最近一次测速）。
+        assert_eq!(nodes[0].delay_ms, Some(120));
+        assert_eq!(nodes[0].kind, "Shadowsocks");
+    }
+
+    #[test]
+    fn delay_zero_means_unmeasured_not_instant() {
+        let nodes = parse_nodes(&proxies_fixture(), "GLOBAL").unwrap();
+        // 0 必须映射成 None："没测出"与"0 毫秒"对用户是两件事——前者要显示
+        // 「未测速」，后者会让人以为这是最快的节点。
+        assert_eq!(nodes[1].delay_ms, None, "delay:0 应视为未测出");
+        assert_eq!(nodes[2].delay_ms, None, "没有 history 也是未测出");
+    }
+
+    #[test]
+    fn nodes_tolerate_missing_metadata() {
+        let nodes = parse_nodes(&proxies_fixture(), "GLOBAL").unwrap();
+        // 名字在组的 `all` 里但 proxies 里没有条目：仍然是组的一个成员，
+        // 只是拿不到类型/延迟。整份列表不能因此报错——那会让面板空白。
+        assert_eq!(nodes[3].name, "从未测过");
+        assert_eq!(nodes[3].kind, "");
+        assert_eq!(nodes[3].delay_ms, None);
+    }
+
+    #[test]
+    fn unknown_group_names_the_group_and_hints_the_fix() {
+        let error = parse_nodes(&proxies_fixture(), "不存在的组").unwrap_err();
+        assert!(error.contains("不存在的组"), "{error}");
+        // 错误要指向下一步动作（同步订阅），而不是只说"没有这个组"。
+        assert!(error.contains("同步订阅"), "{error}");
+    }
+
+    /// `all` 里混进非字符串（mihomo 版本差异）时跳过该项，不整份失败。
+    #[test]
+    fn non_string_members_are_skipped() {
+        let value = serde_json::json!({
+            "proxies": {
+                "G": {"type": "Selector", "now": "", "all": [1, "ok", null]}
+            }
+        });
+        let nodes = parse_nodes(&value, "G").unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "ok");
+    }
 
     #[test]
     fn trace_field_parsing() {

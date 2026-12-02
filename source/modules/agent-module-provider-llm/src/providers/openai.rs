@@ -37,7 +37,7 @@ pub struct OpenAiProvider {
 }
 
 // 传输层（超时口径 + 连接阶段重试）见 `super::transport`。
-use super::transport::{body_text, client, send_with_retry};
+use super::transport::{body_text, client, client_with, send_with_retry, ChannelProxy};
 
 impl OpenAiProvider {
     pub fn new(base_url: &str, api_key: &str, model: &str) -> Self {
@@ -54,6 +54,16 @@ impl OpenAiProvider {
             // 口径见 `super::transport`。
             client: client(),
         }
+    }
+
+    /// 选择出站路线（跟随环境变量 / 指定代理 / 显式直连）。
+    ///
+    /// 重建客户端而不是改字段：reqwest 的 `Client` 在创建时固定代理，运行期
+    /// 不可变。切换 profile / 面板改端口之后本来就要重建 provider，所以这次
+    /// 重建不产生额外开销。
+    pub fn with_proxy(mut self, proxy: ChannelProxy<'_>) -> Self {
+        self.client = client_with(proxy);
+        self
     }
 
     /// DeepSeek 口径：同时启用 `thinking` 字段与 `reasoning_effort`。

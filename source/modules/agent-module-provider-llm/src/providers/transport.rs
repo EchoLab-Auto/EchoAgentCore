@@ -43,14 +43,50 @@ const TRANSPORT_RETRIES: usize = 1;
 /// 每次重试前的等待（抖动是毫秒级的，不需要长退避）。
 const TRANSPORT_BACKOFF_MS: [u64; 1] = [600];
 
-/// 造一个统一口径的客户端。
+/// provider 出站客户端该走哪条路。
+///
+/// 这是 `ProxyMode` 在**传输层**的投影：三态必须落到三个不同的客户端构造，
+/// 而不是压成一个 `Option<&str>`——因为 `None` 有两种相反的含义：
+///
+/// - "没配代理" → 该跟随环境变量（`HTTPS_PROXY` 等），与历史行为一致；
+/// - "明确不要代理" → 必须**关掉**环境变量探测，否则设了直连仍在绕。
+///
+/// 压成 `Option` 就必然丢掉其中一种，而丢掉哪一种都会在某个部署上错。
+#[derive(Debug, Clone, Copy)]
+pub enum ChannelProxy<'a> {
+    /// 跟随 reqwest 默认行为（读环境变量）。"没配"时的正确语义。
+    Environment,
+    /// 经指定代理 URL。
+    Url(&'a str),
+    /// 显式直连：连环境变量代理也不看。
+    Direct,
+}
+
+/// 造一个统一口径的客户端（跟随环境变量，与引入代理开关之前一致）。
 ///
 /// 不设总超时（见模块文档）；`connect_timeout` 之外只留 reqwest 的默认值。
 pub(super) fn client() -> reqwest::Client {
-    match reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .build()
-    {
+    client_with(ChannelProxy::Environment)
+}
+
+/// 按三态选择造客户端。
+pub fn client_with(choice: ChannelProxy<'_>) -> reqwest::Client {
+    let builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
+    let builder = match choice {
+        ChannelProxy::Environment => builder,
+        ChannelProxy::Direct => builder.no_proxy(),
+        ChannelProxy::Url(url) => match reqwest::Proxy::all(url) {
+            Ok(proxy) => builder.proxy(proxy),
+            Err(error) => {
+                // 代理地址写错时**不能静默直连**：那会让"我以为走了代理"
+                // 变成"其实直连"，而这个通道可能因此完全不通。宁可让它
+                // 按直连失败并大声记录，也不要静默走另一条路。
+                tracing::warn!(%url, %error, "代理地址无效，回落直连（请检查代理设置）");
+                builder.no_proxy()
+            }
+        },
+    };
+    match builder.build() {
         Ok(client) => client,
         Err(error) => {
             // 极不可能发生。回落客户端**没有任何超时**，所以要把原因说出来，

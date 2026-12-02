@@ -28,3 +28,5 @@ ts-bindings = ["dep:ts-rs"]
 
 [dev-dependencies]
 proptest = "1"
+# 单测里用 TOML 验证"缺字段回落默认"——配置兼容性是 serde(default) 的关键。
+toml = { workspace = true }

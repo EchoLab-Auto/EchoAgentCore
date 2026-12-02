@@ -79,6 +79,8 @@ pub struct ApiUpdate {
     pub thinking: Option<ThinkingMode>,
     /// 推理强度（`None` = 沿用当前值）。
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// 走不走出口代理（`None` = 沿用当前值）。
+    pub proxy: Option<echo_defs::proxy::ProxyMode>,
 }
 
 /// 宿主接缝：命令域需要而模块不该做的十三件事。
@@ -311,6 +313,7 @@ impl ProviderCommandHandler {
                 api_key,
                 thinking,
                 reasoning_effort,
+                proxy,
             } => {
                 self.host
                     .update_api(ApiUpdate {
@@ -321,6 +324,7 @@ impl ProviderCommandHandler {
                         api_key,
                         thinking,
                         reasoning_effort,
+                        proxy,
                     })
                     .await;
                 Ok(())

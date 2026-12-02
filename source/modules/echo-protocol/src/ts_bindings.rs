@@ -113,6 +113,9 @@ pub fn declarations() -> String {
     // ── 定义层与合作方 crate 的共享类型 ──
     out.push_str(&decl::<echo_defs::ThinkingMode>());
     out.push_str(&decl::<echo_defs::ReasoningEffort>());
+    // 代理三态（2026-12）：`ApiProfileInfo.proxy` 与 `UpdateApiConfig.proxy`
+    // 引用它，不显式声明的话生成物里会出现悬空的 `ProxyMode` 名字。
+    out.push_str(&decl::<echo_defs::proxy::ProxyMode>());
     out.push_str(&decl::<super::FederationPeerInfo>());
     out.push_str(&decl::<super::FederatedNodeInfo>());
     out.push_str(&decl::<super::FederationLinkState>());

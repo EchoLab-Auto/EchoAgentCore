@@ -126,6 +126,7 @@ impl ProviderCommandHost for AgentProviderCommandHost {
                     update.api_key,
                     update.thinking,
                     update.reasoning_effort,
+                    update.proxy,
                 )
                 .await;
         })

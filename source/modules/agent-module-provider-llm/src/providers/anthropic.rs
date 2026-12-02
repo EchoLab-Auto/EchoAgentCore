@@ -34,7 +34,7 @@ pub struct AnthropicProvider {
 }
 
 // 传输层（超时口径 + 连接阶段重试）见 `super::transport`。
-use super::transport::{body_text, client, send_with_retry};
+use super::transport::{body_text, client, client_with, send_with_retry, ChannelProxy};
 
 impl AnthropicProvider {
     pub fn new(base_url: &str, api_key: &str, model: &str) -> Self {
@@ -59,6 +59,15 @@ impl AnthropicProvider {
     ) -> Self {
         self.thinking = Some(thinking);
         self.reasoning_effort = effort;
+        self
+    }
+
+    /// 选择出站路线（跟随环境变量 / 指定代理 / 显式直连）。
+    ///
+    /// 与 OpenAI 客户端同一实现理由：reqwest 的 `Client` 在创建时固定代理，
+    /// 运行期不可变，所以重建客户端。
+    pub fn with_proxy(mut self, proxy: ChannelProxy<'_>) -> Self {
+        self.client = client_with(proxy);
         self
     }
 

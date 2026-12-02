@@ -113,6 +113,16 @@ pub struct ProviderConfig {
     /// 是进程启动时的快照。`None` = 没有代理模块，回落
     /// `ECHO_CHATGPT_PROXY` / `HTTPS_PROXY`（行为与加这个字段之前一致）。
     pub proxy_url: Option<String>,
+    /// 这一路要不要走代理（三态）。与 `proxy_url` 一起决定实际行为。
+    ///
+    /// | `proxy_mode` | `proxy_url` | 结果 |
+    /// |---|---|---|
+    /// | `Never` | 任意 | 直连，**并抑制环境变量回落** |
+    /// | `Always` | `Some(u)` | 所有通道经 `u` |
+    /// | `Always` | `None` | 无处可走 → 回落环境变量（行为见各 provider） |
+    /// | `Auto` | `Some(u)` | 只有 `openai-chatgpt` 经 `u`，其余直连 |
+    /// | `Auto` | `None` | 与加这个字段之前完全一致 |
+    pub proxy_mode: echo_defs::proxy::ProxyMode,
 }
 
 /// `prompt_cache` 默认 **true**：漏配时应落到"省钱"的一侧（缓存断点只在
@@ -127,6 +137,7 @@ impl Default for ProviderConfig {
             thinking: ThinkingMode::default(),
             reasoning_effort: ReasoningEffort::default(),
             proxy_url: None,
+            proxy_mode: echo_defs::proxy::ProxyMode::default(),
             prompt_cache: true,
         }
     }
@@ -226,6 +237,24 @@ pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, Llm
     let deepseek_reasoning = (provider_kind == "deepseek"
         || cfg.base_url.contains("api.deepseek.com"))
     .then_some((cfg.thinking, cfg.reasoning_effort));
+
+    // 出口代理的三态投影（见 `ChannelProxy` 的文档：不能压成 Option）。
+    //
+    // `channel_requires_proxy` 只有一条：ChatGPT 订阅通道没有代理在国内基本
+    // 无法工作。它是 **Auto 的事实来源**，不是写死的规则——用户仍可用
+    // `Always` / `Never` 覆盖。
+    let channel_requires_proxy = matches!(provider_kind, "openai-chatgpt" | "chatgpt");
+    let use_proxy = cfg.proxy_mode.uses_proxy(channel_requires_proxy);
+    let proxy_choice = match (use_proxy, cfg.proxy_url.as_deref()) {
+        // 明确不要代理：连环境变量也抑制（否则 `HTTPS_PROXY` 会把它绕回去）。
+        (false, _) => providers::transport::ChannelProxy::Direct,
+        // 要走代理且知道地址。
+        (true, Some(url)) => providers::transport::ChannelProxy::Url(url),
+        // 要走但不知道地址（代理模块没装 / 没运行）→ 跟随环境变量，与引入
+        // 这个开关之前完全一致。
+        (true, None) => providers::transport::ChannelProxy::Environment,
+    };
+
     match provider_kind {
         // OpenCode Go / Zen（订阅制网关，OpenAI 兼容）：**比普通第三方便多两件
         // 事**——网关把身份与路由放在请求头里：
@@ -239,7 +268,8 @@ pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, Llm
             let provider = providers::openai::OpenAiProvider::new(&base, &cfg.api_key, &cfg.model)
                 .with_reasoning(cfg.thinking, cfg.reasoning_effort)
                 .with_header("x-opencode-session", &new_session_id())
-                .with_header("user-agent", &client_user_agent());
+                .with_header("user-agent", &client_user_agent())
+                .with_proxy(proxy_choice);
             Ok(Box::new(provider))
         }
         // Kimi For Coding（Kimi Code 订阅）：Anthropic 兼容端点
@@ -250,14 +280,16 @@ pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, Llm
             let provider =
                 providers::anthropic::AnthropicProvider::new(&base, &cfg.api_key, &cfg.model)
                     .with_reasoning(cfg.thinking, cfg.reasoning_effort)
-                    .with_prompt_cache(cfg.prompt_cache);
+                    .with_prompt_cache(cfg.prompt_cache)
+                    .with_proxy(proxy_choice);
             Ok(Box::new(provider))
         }
         "openai" | "deepseek" | "third-party" if anthropic_style => {
             // DeepSeek 的 /anthropic 端点只实现 Messages API（POST /v1/messages）
             let mut provider =
                 providers::anthropic::AnthropicProvider::new(&cfg.base_url, &cfg.api_key, &cfg.model)
-                    .with_prompt_cache(cfg.prompt_cache);
+                    .with_prompt_cache(cfg.prompt_cache)
+                    .with_proxy(proxy_choice);
             if let Some((thinking, effort)) = deepseek_reasoning {
                 provider = provider.with_reasoning(thinking, effort);
             }
@@ -265,7 +297,8 @@ pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, Llm
         }
         "openai" | "deepseek" | "third-party" => {
             let mut provider =
-                providers::openai::OpenAiProvider::new(&cfg.base_url, &cfg.api_key, &cfg.model);
+                providers::openai::OpenAiProvider::new(&cfg.base_url, &cfg.api_key, &cfg.model)
+                    .with_proxy(proxy_choice);
             match deepseek_reasoning {
                 // DeepSeek：`thinking` + `reasoning_effort`（前者是它的专有字段）
                 Some((thinking, effort)) => {
@@ -288,7 +321,8 @@ pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, Llm
             let provider =
                 providers::anthropic::AnthropicProvider::new(&cfg.base_url, &cfg.api_key, &cfg.model)
                     .with_reasoning(cfg.thinking, cfg.reasoning_effort)
-                    .with_prompt_cache(cfg.prompt_cache);
+                    .with_prompt_cache(cfg.prompt_cache)
+                    .with_proxy(proxy_choice);
             Ok(Box::new(provider))
         }
         // ChatGPT 订阅（Plus / Pro）：凭据**不是** api_key，而是 OAuth 登录态。
@@ -313,19 +347,29 @@ pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, Llm
                         .into(),
                 ));
             }
+            // 三种路线各自对应一个显式参数：
+            // - Direct：不给地址且禁止环境回落
+            // - Url：给地址
+            // - Environment：不给地址但允许回落
+            let (proxy_url, allow_env) = match proxy_choice {
+                providers::transport::ChannelProxy::Direct => (None, false),
+                providers::transport::ChannelProxy::Url(url) => (Some(url), true),
+                providers::transport::ChannelProxy::Environment => (None, true),
+            };
             Ok(Box::new(
-                chatgpt::ChatGptProvider::new_with_proxy(
+                chatgpt::ChatGptProvider::new_with_proxy_mode(
                     auth,
                     &cfg.model,
-                    cfg.proxy_url.as_deref(),
+                    proxy_url,
+                    allow_env,
                 )?
                 .with_reasoning(cfg.reasoning_effort),
             ))
         }
-        "ollama" => Ok(Box::new(providers::ollama::OllamaProvider::new(
-            &cfg.base_url,
-            &cfg.model,
-        ))),
+        "ollama" => Ok(Box::new(
+            providers::ollama::OllamaProvider::new(&cfg.base_url, &cfg.model)
+                .with_proxy(proxy_choice),
+        )),
         other => Err(LlmError::Config(format!(
             "不支持的 provider: {other} (可选: openai/deepseek/third-party/anthropic/kimi/opencode-go/openai-chatgpt/ollama)"
         ))),

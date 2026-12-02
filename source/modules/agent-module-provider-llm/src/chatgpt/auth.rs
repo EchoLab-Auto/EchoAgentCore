@@ -464,11 +464,26 @@ pub fn proxy_url() -> Option<String> {
 
 /// 同 [`proxy_url`]，但显式值优先。
 pub fn proxy_url_with(explicit: Option<&str>) -> Option<String> {
+    proxy_url_with_fallback(explicit, true)
+}
+
+/// 同 [`proxy_url_with`]，`allow_env = false` 时**不看环境变量**。
+///
+/// ## 为什么需要这个开关
+///
+/// 用户可以把某个 profile 设成"直连"（`ProxyMode::Never`）。此时意图是
+/// "这条通道别绕出去"，但如果进程环境里有 `HTTPS_PROXY`，回落会让请求仍然
+/// 经代理——"设了直连却还在走代理"是最难自查的一类问题，因为配置看起来是
+/// 对的。`allow_env = false` 把"直连"变成真的直连。
+pub fn proxy_url_with_fallback(explicit: Option<&str>, allow_env: bool) -> Option<String> {
     if let Some(value) = explicit {
         let value = value.trim();
         if !value.is_empty() {
             return Some(value.to_string());
         }
+    }
+    if !allow_env {
+        return None;
     }
     for key in ["ECHO_CHATGPT_PROXY", "HTTPS_PROXY", "https_proxy"] {
         if let Ok(value) = std::env::var(key) {
@@ -496,13 +511,28 @@ pub(crate) fn build_client() -> Result<reqwest::Client, String> {
 
 /// 同 [`build_client`]，但显式代理优先（见 [`proxy_url_with`]）。
 pub(crate) fn build_client_with(explicit: Option<&str>) -> Result<reqwest::Client, String> {
+    build_client_with_fallback(explicit, true)
+}
+
+/// 同 [`build_client_with`]，`allow_env = false` 时连环境变量回落也抑制
+/// （`ProxyMode::Never` 的"真的直连"，理由见 [`proxy_url_with_fallback`]）。
+pub(crate) fn build_client_with_fallback(
+    explicit: Option<&str>,
+    allow_env: bool,
+) -> Result<reqwest::Client, String> {
     let mut builder =
         reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15));
-    if let Some(url) = proxy_url_with(explicit) {
-        let proxy =
-            reqwest::Proxy::all(&url).map_err(|error| format!("代理地址无效（{url}）：{error}"))?;
-        builder = builder.proxy(proxy);
-        tracing::debug!(%url, "chatgpt channel using proxy");
+    match proxy_url_with_fallback(explicit, allow_env) {
+        Some(url) => {
+            let proxy = reqwest::Proxy::all(&url)
+                .map_err(|error| format!("代理地址无效（{url}）：{error}"))?;
+            builder = builder.proxy(proxy);
+            tracing::debug!(%url, "chatgpt channel using proxy");
+        }
+        // 显式直连：必须关掉 reqwest 自己的环境变量代理探测，否则
+        // `HTTPS_PROXY` 会把它又绕回去。
+        None if !allow_env => builder = builder.no_proxy(),
+        None => {}
     }
     builder
         .build()
@@ -1005,10 +1035,20 @@ pub async fn refresh(auth: &ChatGptAuth) -> Result<ChatGptAuth, String> {
 
 /// 同 [`refresh`]，但显式代理优先。
 pub async fn refresh_with(auth: &ChatGptAuth, explicit: Option<&str>) -> Result<ChatGptAuth, String> {
+    refresh_with_mode(auth, explicit, true).await
+}
+
+/// 同 [`refresh_with`]，但可抑制环境变量代理回落（见
+/// [`proxy_url_with_fallback`] 的文档）。
+pub async fn refresh_with_mode(
+    auth: &ChatGptAuth,
+    explicit: Option<&str>,
+    allow_env: bool,
+) -> Result<ChatGptAuth, String> {
     if auth.refresh_token.is_empty() {
         return Err("没有 refresh_token（登录时未取得 offline_access），需要重新登录".into());
     }
-    let client = build_client_with(explicit)?;
+    let client = build_client_with_fallback(explicit, allow_env)?;
     let form = [
         ("grant_type", "refresh_token"),
         ("refresh_token", auth.refresh_token.as_str()),

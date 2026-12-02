@@ -656,6 +656,18 @@ mod tests {
         let path = dir.join("fake");
         std::fs::write(&path, b"#!/bin/sh\necho hello\n").unwrap();
         set_executable(&path).unwrap();
+
+        // 前置条件：这个临时目录必须允许执行。`/tmp` 挂 noexec 的机器上
+        // （容器里很常见）这个用例永远跑不起来——它测的是"版本不符要拒绝"，
+        // 而不是"没有执行权限时报什么"。把它当环境限制跳过，而不是让它
+        // 常年红着把真正的失败埋掉（此前就是这样：这条失败与改动无关，
+        // 每次都得人工回忆一遍）。
+        if let Err(error) = std::process::Command::new(&path).arg("-v").output() {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("跳过：临时目录不允许执行（{error}），本机无法验证版本拒绝逻辑");
+            return;
+        }
+
         let error = verify_runnable(&path).unwrap_err();
         assert!(error.contains("不像 mihomo"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);

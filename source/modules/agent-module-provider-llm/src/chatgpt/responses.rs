@@ -69,6 +69,8 @@ pub struct ChatGptProvider {
     reasoning_effort: echo_defs::ReasoningEffort,
     /// 建 provider 时拿到的显式代理（刷新令牌时复用，避免刷新落到直连）。
     proxy_url: Option<String>,
+    /// 是否允许回落环境变量代理。`ProxyMode::Never` 时为 `false`。
+    proxy_allow_env: bool,
 }
 
 impl ChatGptProvider {
@@ -91,13 +93,28 @@ impl ChatGptProvider {
         model: &str,
         proxy_url: Option<&str>,
     ) -> Result<Self, LlmError> {
-        let client = auth::build_client_with(proxy_url).map_err(LlmError::Config)?;
+        Self::new_with_proxy_mode(auth, model, proxy_url, true)
+    }
+
+    /// 同 [`Self::new_with_proxy`]，但可抑制环境变量代理回落。
+    ///
+    /// `allow_env_proxy = false` 用在 `ProxyMode::Never`：此时用户明确要求
+    /// "这条通道直连"，而进程环境里的 `HTTPS_PROXY` 会把请求又绕回代理。
+    pub fn new_with_proxy_mode(
+        auth: ChatGptAuth,
+        model: &str,
+        proxy_url: Option<&str>,
+        allow_env_proxy: bool,
+    ) -> Result<Self, LlmError> {
+        let client = auth::build_client_with_fallback(proxy_url, allow_env_proxy)
+            .map_err(LlmError::Config)?;
         Ok(Self {
             model: model.to_string(),
             auth: tokio::sync::Mutex::new(auth),
             reasoning_effort: echo_defs::ReasoningEffort::default(),
             client,
             proxy_url: proxy_url.map(str::to_string),
+            proxy_allow_env: allow_env_proxy,
         })
     }
 
@@ -113,8 +130,12 @@ impl ChatGptProvider {
         if !guard.is_expired() {
             return Ok(guard.clone());
         }
-        let refreshed = auth::refresh_with(&guard, self.proxy_url.as_deref())
-            .await
+        let refreshed = auth::refresh_with_mode(
+            &guard,
+            self.proxy_url.as_deref(),
+            self.proxy_allow_env,
+        )
+        .await
             .map_err(|error| LlmError::Config(format!("ChatGPT 令牌刷新失败：{error}")))?;
         auth::save(&refreshed)
             .map_err(|error| LlmError::Config(format!("ChatGPT 令牌写回失败：{error}")))?;

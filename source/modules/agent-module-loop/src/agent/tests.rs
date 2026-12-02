@@ -1585,6 +1585,7 @@ async fn update_api_config_persists() {
             api_key: "sk-test-123".into(),
             thinking: None,
             reasoning_effort: None,
+            proxy: None,
         },
     )
     .await;
@@ -2267,6 +2268,7 @@ async fn persist_config_keeps_on_disk_api_key() {
             api_key: String::new(),
             thinking: None,
             reasoning_effort: None,
+            proxy: None,
         },
     )
     .await;
@@ -2307,6 +2309,7 @@ async fn persist_config_preserves_on_disk_teams() {
             api_key: String::new(),
             thinking: None,
             reasoning_effort: None,
+            proxy: None,
         },
     )
     .await;
@@ -2339,6 +2342,7 @@ async fn update_api_config_new_profile_inherits_empty_fields() {
             api_key: "sk-top".into(),
             thinking: None,
             reasoning_effort: None,
+            proxy: None,
         },
     )
     .await;
@@ -2355,6 +2359,7 @@ async fn update_api_config_new_profile_inherits_empty_fields() {
             api_key: String::new(),
             thinking: None,
             reasoning_effort: None,
+            proxy: None,
         },
     )
     .await;
@@ -2381,6 +2386,7 @@ async fn update_api_config_new_profile_inherits_empty_fields() {
             api_key: String::new(),
             thinking: None,
             reasoning_effort: None,
+            proxy: None,
         },
     )
     .await;
@@ -2415,6 +2421,7 @@ async fn test_api_config_profile_empty_fields_fall_back() {
             api_key: "sk-top".into(),
             thinking: None,
             reasoning_effort: None,
+            proxy: None,
         },
     )
     .await;
@@ -2434,7 +2441,9 @@ async fn test_api_config_profile_empty_fields_fall_back() {
             api_key: String::new(),
             thinking: crate::config::ThinkingMode::Enabled,
             reasoning_effort: crate::config::ReasoningEffort::Max,
-        });
+        
+                proxy_mode: echo_defs::proxy::ProxyMode::default(),
+            });
 
     apply_via_provider_module(
         &agent,
@@ -4081,7 +4090,9 @@ fn probe_config_resolves_active_profile_and_named_profiles() {
         api_key: "sk-xxx".into(),
         thinking: crate::config::ThinkingMode::Enabled,
         reasoning_effort: crate::config::ReasoningEffort::Max,
-    });
+    
+            proxy_mode: echo_defs::proxy::ProxyMode::default(),
+        });
     cfg.api_profiles.push(ApiProfile {
         name: "openai".into(),
         provider: "openai".into(),
@@ -4090,7 +4101,9 @@ fn probe_config_resolves_active_profile_and_named_profiles() {
         api_key: String::new(),
         thinking: crate::config::ThinkingMode::Disabled,
         reasoning_effort: crate::config::ReasoningEffort::Low,
-    });
+    
+            proxy_mode: echo_defs::proxy::ProxyMode::default(),
+        });
 
     // 默认配置（name=''）：合并激活 profile → provider 非空。
     let probe = super::api_admin::resolve_probe_config(&cfg, "").expect("default probe resolves");
@@ -5092,7 +5105,7 @@ async fn subagent_provider_resolves_named_profile_and_fails_closed() {
         base_url: "http://localhost:11434/v1".into(),
         api_key: String::new(),
         ..Default::default()
-    });
+        });
     let agent = Agent::new(
         mock(),
         cfg,
@@ -5113,7 +5126,7 @@ async fn subagent_provider_resolves_named_profile_and_fails_closed() {
         base_url: "http://localhost:11434/v1".into(),
         api_key: String::new(),
         ..Default::default()
-    });
+        });
     let agent = Agent::new(
         mock(),
         cfg,

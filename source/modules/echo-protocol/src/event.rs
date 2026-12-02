@@ -1759,6 +1759,9 @@ pub struct ApiProfileInfo {
     pub thinking: echo_defs::mode::ThinkingMode,
     #[serde(default)]
     pub reasoning_effort: echo_defs::mode::ReasoningEffort,
+    /// 这一家走不走出口代理（面板据此渲染三态选择）。
+    #[serde(default)]
+    pub proxy: echo_defs::proxy::ProxyMode,
 }
 
 /// 单个 API profile 的指标序列（[`BackendEvent::ApiMetrics`] 元素）。

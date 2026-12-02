@@ -231,6 +231,7 @@ pub fn api_config_events(snapshot: &ApiSnapshot, model: &str) -> Vec<BackendEven
             api_key_set: !p.api_key.is_empty(),
             thinking: p.thinking,
             reasoning_effort: p.reasoning_effort,
+            proxy: p.proxy_mode,
         })
         .collect();
     vec![

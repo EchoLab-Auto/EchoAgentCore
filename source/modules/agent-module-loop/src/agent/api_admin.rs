@@ -271,6 +271,7 @@ impl Agent {
         api_key: String,
         thinking: Option<crate::config::ThinkingMode>,
         reasoning_effort: Option<crate::config::ReasoningEffort>,
+        proxy: Option<echo_defs::proxy::ProxyMode>,
     ) {
         use agent_module_provider_llm::admin as pool;
         let mut config = self.model.config.write().await;
@@ -288,6 +289,7 @@ impl Agent {
                 api_key: resolved.api_key,
                 thinking: resolved.thinking,
                 reasoning_effort: resolved.reasoning_effort,
+                proxy_mode: resolved.proxy_mode,
             }
         };
         let input = pool::UpsertInput {
@@ -298,6 +300,7 @@ impl Agent {
             api_key,
             thinking,
             reasoning_effort,
+            proxy,
         };
         // 规则在模块里（空字段继承 / 空 key 保留 / 非空 name 立即激活），
         // 宿主只执行它要求的副作用。
@@ -309,6 +312,7 @@ impl Agent {
                 api_key: config.api_key.clone(),
                 thinking: config.thinking,
                 reasoning_effort: config.reasoning_effort,
+                proxy_mode: config.proxy_mode,
             };
             let effects = pool::update_defaults(&mut writable, &input);
             // 把改动搬回配置（视图只覆盖参与规则的那几项）。
@@ -318,6 +322,7 @@ impl Agent {
             config.api_key = writable.api_key;
             config.thinking = writable.thinking;
             config.reasoning_effort = writable.reasoning_effort;
+            config.proxy_mode = writable.proxy_mode;
             effects
         } else {
             // 分离借用两个字段（不是整个 `config`）：`PoolState` 只需要池与
@@ -1005,6 +1010,7 @@ pub(crate) async fn fetch_balance(probe: &AgentConfig) -> Result<BalanceFetch, S
         reasoning_effort: probe.reasoning_effort,
         prompt_cache: probe.prompt_cache,
         proxy_url: probe.proxy_url.clone(),
+        proxy_mode: probe.proxy_mode,
     };
     agent_module_provider_llm::balance::fetch_balance(&projection).await
 }

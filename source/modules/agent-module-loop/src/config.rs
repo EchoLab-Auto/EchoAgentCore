@@ -179,6 +179,17 @@ pub struct AgentConfig {
     /// "配置文件里的旧端口"打架，而真相只有一个——模块当前的状态。
     #[serde(skip)]
     pub proxy_url: Option<String>,
+    /// 这一路 provider 要不要走出口代理（三态）。
+    ///
+    /// 与 [`Self::proxy_url`] 分开是刻意的：
+    /// - `proxy_url` 是**环境事实**（代理模块在不在跑、端口多少），运行期注入；
+    /// - `proxy_mode` 是**用户意图**（这一家我想不想绕出去），配置里可存。
+    ///
+    /// 合成"用不用、用哪个"发生在 provider 构建时（`ProviderConfig`）。
+    /// `serde(default)` 保持老配置语义：没写的 profile 一律 `auto`，即
+    /// "只有 ChatGPT 通道走代理"，与引入这个字段之前逐字一致。
+    #[serde(default)]
+    pub proxy_mode: echo_defs::proxy::ProxyMode,
     /// 多 API 配置列表。
     pub api_profiles: Vec<ApiProfile>,
     /// 当前激活的 profile 名；为空使用顶层字段。
@@ -306,6 +317,7 @@ impl Default for AgentConfig {
             skill_inline_max_chars: default_skill_inline_max_chars(),
             prompt_cache: true,
             proxy_url: None,
+            proxy_mode: echo_defs::proxy::ProxyMode::default(),
             api_profiles: Vec::new(),
             active_api: String::new(),
             system_prompt: "You are a helpful assistant. Respond concisely and clearly.".into(),
@@ -359,6 +371,10 @@ impl AgentConfig {
         }
         self.thinking = p.thinking;
         self.reasoning_effort = p.reasoning_effort;
+        // proxy_mode 无"空值"可言（三态里没有"未设置"），所以无条件覆盖：
+        // 否则切到一个 never 的 profile 后，上一个 profile 的 always 会残留
+        // ——用户看到的配置与生效的不一致，这是最难查的一类 bug。
+        self.proxy_mode = p.proxy_mode;
     }
 
     /// 将**指定名字**的 profile 值合入顶层字段（persona 级 API 用）。
@@ -382,6 +398,7 @@ impl AgentConfig {
         }
         self.thinking = p.thinking;
         self.reasoning_effort = p.reasoning_effort;
+        self.proxy_mode = p.proxy_mode;
         true
     }
 
@@ -545,7 +562,9 @@ mod tests {
             api_key: "sk".into(),
             thinking: ThinkingMode::Disabled,
             reasoning_effort: ReasoningEffort::High,
-        });
+        
+                proxy_mode: echo_defs::proxy::ProxyMode::default(),
+            });
         cfg.active_api = "p".into();
         cfg.apply_active_profile();
         assert_eq!(cfg.provider, "deepseek");

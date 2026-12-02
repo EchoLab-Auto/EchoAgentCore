@@ -16,6 +16,8 @@
 //! | `proxy.settings.set` | 写设置（校验后落盘） | 否 |
 //! | `proxy.install` | 下载并校验 mihomo 二进制 | **是**（分钟级） |
 //! | `proxy.refresh` | 拉订阅 → 生成配置 →（可选）重启 →（可选）挑节点 | **是** |
+//! | `proxy.nodes` | 列代理组成员（名字 / 类型 / 延迟 / 当前） | 否 |
+//! | `proxy.select` | 切到**指定**节点并验证能出去 | **是**（≤15s） |
 //! | `proxy.pick` | 挑一个能落地的节点并钉住 | **是**（十几秒起） |
 //! | `proxy.start` / `proxy.stop` / `proxy.restart` | 进程生命周期 | **是**（等就绪） |
 //! | `proxy.probe` | 经代理打一次 trace，回 loc/ip | **是**（≤10s） |
@@ -651,6 +653,89 @@ impl PanelService for ProxyService {
                 });
                 Ok(started_payload("proxy.status"))
             }
+            // 列节点：一次读 `/proxies`（组条目的 `all`/`now` + 每个节点的
+            // 类型与延迟都在里面）。几百毫秒级，保持同步。
+            "proxy.nodes" => {
+                if !self.state.is_running() {
+                    return Err("代理没在运行，先启动它".into());
+                }
+                let settings = self.state.settings();
+                let group = payload
+                    .get("group")
+                    .and_then(|value| value.as_str())
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(config::GROUP);
+                let nodes = picker::nodes(&settings, group)?;
+                Ok(json!({
+                    "group": group,
+                    "nodes": nodes
+                        .iter()
+                        .map(|node| json!({
+                            "name": node.name,
+                            "type": node.kind,
+                            "delay_ms": node.delay_ms,
+                            // `"current"` 与 `"delay_ms": null` 是两件事：
+                            // 后者是"没测过"，不是"不通"。
+                            "current": node.current,
+                        }))
+                        .collect::<Vec<_>>(),
+                    "current": nodes
+                        .iter()
+                        .find(|node| node.current)
+                        .map(|node| node.name.clone())
+                        .unwrap_or_default(),
+                }))
+            }
+            // 手工选节点：用户点名要哪一个，所以**不挑、不重试**——只切换 +
+            // 打一次 trace 确认能出去。切换是毫秒级，trace 最多 10s，同步等
+            // 得起（比"发起任务再轮询"更符合点一下就好的直觉）。
+            "proxy.select" => {
+                if !self.state.is_running() {
+                    return Err("代理没在运行，先启动它".into());
+                }
+                let name = payload
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "缺少节点名（payload.name）".to_string())?
+                    .to_string();
+                let group = payload
+                    .get("group")
+                    .and_then(|value| value.as_str())
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(config::GROUP)
+                    .to_string();
+                let state = self.state.clone();
+                let chosen = name.clone();
+                let outcome = blocking(state.clone(), move |_| {
+                    let settings = state.settings();
+                    let (loc, ip) = picker::select_node(&settings, &group, &chosen)?;
+                    state.set_error(None);
+                    Ok(json!({
+                        // 手工选择也要记进 `last_pick`：状态页那一行显示的是
+                        // "上次挑节点"，而用户刚做的正是这件事——不记的话它会
+                        // 一直指着上一次自动挑的那个，看起来像没生效。
+                        "node": chosen,
+                        "location": loc,
+                        "exit_ip": ip,
+                        "summary": format!("{chosen} · 落地 {loc} · 出口 {ip}"),
+                    }))
+                })
+                .await?;
+                // 记录到 last_pick（放在 blocking 外面：`record_pick` 要
+                // `PickOutcome`，而它的字段是给"自动挑选"的报告用的）。
+                let node = outcome["node"].as_str().unwrap_or_default().to_string();
+                self.state.record_pick(picker::PickOutcome {
+                    node,
+                    location: outcome["location"].as_str().unwrap_or_default().to_string(),
+                    exit_ip: outcome["exit_ip"].as_str().unwrap_or_default().to_string(),
+                    probed: 1,
+                    elapsed_ms: 0,
+                    skipped: Vec::new(),
+                });
+                Ok(outcome)
+            }
             // 挑节点：预算 150s（逐节点切换 + 等连接池重建 + trace），必后台化。
             // 运行态是**前置条件**，在入口同步检查——不能等后台跑起来才发现
             // 代理没起（那样用户会看到一个必然失败的任务在转圈）。
@@ -725,6 +810,8 @@ const METHODS: &[&str] = &[
     "proxy.settings.set",
     "proxy.install",
     "proxy.refresh",
+    "proxy.nodes",
+    "proxy.select",
     "proxy.pick",
     "proxy.start",
     "proxy.stop",

@@ -42,6 +42,8 @@ pub struct PoolDefaults {
     pub thinking: ThinkingMode,
     /// 顶层推理强度。
     pub reasoning_effort: ReasoningEffort,
+    /// 顶层默认的代理模式（新建 profile 时继承它）。
+    pub proxy_mode: echo_defs::proxy::ProxyMode,
 }
 
 impl PoolDefaults {
@@ -91,6 +93,8 @@ pub struct UpsertInput {
     pub thinking: Option<ThinkingMode>,
     /// `None` = 不改。
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// `None` = 不改（三态里没有"未设置"，所以必须靠外层 `Option` 表达"这次不动"）。
+    pub proxy: Option<echo_defs::proxy::ProxyMode>,
 }
 
 impl UpsertInput {
@@ -182,6 +186,9 @@ pub fn upsert(
     if let Some(effort) = input.reasoning_effort {
         profile.reasoning_effort = effort;
     }
+    if let Some(proxy) = input.proxy {
+        profile.proxy_mode = proxy;
+    }
     *state.active_api = input.name.clone();
     vec![
         PoolEffect::RebuildProvider,
@@ -215,6 +222,9 @@ pub fn update_defaults(defaults: &mut PoolDefaults, input: &UpsertInput) -> Vec<
     }
     if let Some(effort) = input.reasoning_effort {
         defaults.reasoning_effort = effort;
+    }
+    if let Some(proxy) = input.proxy {
+        defaults.proxy_mode = proxy;
     }
     vec![
         PoolEffect::RebuildProvider,

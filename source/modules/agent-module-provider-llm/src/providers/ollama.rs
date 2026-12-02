@@ -26,6 +26,13 @@ impl OllamaProvider {
             inner: OpenAiProvider::new(&v1, "ollama", model),
         }
     }
+
+    /// 选择出站路线。Ollama 在多数部署里是**本机**服务（`127.0.0.1:11434`），
+    /// 走代理只会绕远；但跨机部署或经隧道时才需要它，所以照样开放这个开关。
+    pub fn with_proxy(mut self, proxy: super::transport::ChannelProxy<'_>) -> Self {
+        self.inner = self.inner.with_proxy(proxy);
+        self
+    }
 }
 
 #[async_trait]

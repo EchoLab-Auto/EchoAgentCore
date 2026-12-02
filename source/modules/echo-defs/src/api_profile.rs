@@ -35,6 +35,13 @@ pub struct ApiProfile {
     /// DeepSeek reasoning effort. Defaults to max for old profiles.
     #[serde(default)]
     pub reasoning_effort: ReasoningEffort,
+    /// 这一家要不要走出口代理（三态，默认 `auto` = 只有 ChatGPT 通道走）。
+    ///
+    /// 放在 profile 级而不是全局：同一个部署里经常要"DeepSeek 直连、某个
+    /// 境外网关走代理"。全局开关做不到这件事，而按 provider 名硬编码规则
+    /// 又只能覆盖写代码时想到的那些名字。
+    #[serde(default)]
+    pub proxy_mode: crate::proxy::ProxyMode,
 }
 
 impl ApiProfile {
@@ -51,6 +58,7 @@ impl ApiProfile {
             api_key: String::new(),
             thinking: ThinkingMode::default(),
             reasoning_effort: ReasoningEffort::default(),
+            proxy_mode: crate::proxy::ProxyMode::default(),
         }
     }
 
