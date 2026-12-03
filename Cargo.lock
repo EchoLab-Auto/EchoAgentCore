@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-federation"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-loop"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-module-federation",
  "agent-module-management",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-management"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-module-federation",
  "anyhow",
@@ -141,7 +141,7 @@ dependencies = [
 [[package]]
 name = "agent-module-panel"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=5e470bc7e8709708f4c49a421106b0d5b48e7e73#5e470bc7e8709708f4c49a421106b0d5b48e7e73"
+source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=9b30ce6d45293ff9b41c9b0eb4543feae377fc52#9b30ce6d45293ff9b41c9b0eb4543feae377fc52"
 dependencies = [
  "anyhow",
  "echo-context",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-provider-llm"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-proxy"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-module-management",
  "anyhow",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-sanitize"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "aho-corasick",
  "echo-context",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-self-update"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-module-management",
  "echo-context",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-session"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-shell"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-module-management",
  "agent-module-tools",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-skills"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-tools"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-transcript"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-module-management",
  "chrono",
@@ -1130,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "echo-agent-core"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-module-federation",
  "agent-module-loop",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "echo-config"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "thiserror 2.0.21",
  "toml",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "echo-defs"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "echo-protocol"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "echo-context",
  "echo-defs",
@@ -1272,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "echo-session"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "chrono",
  "echo-defs",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "echo-test-utils"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "async-trait",
  "echo-defs",
@@ -1298,7 +1298,7 @@ dependencies = [
 [[package]]
 name = "echo-web-server"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=5e470bc7e8709708f4c49a421106b0d5b48e7e73#5e470bc7e8709708f4c49a421106b0d5b48e7e73"
+source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=9b30ce6d45293ff9b41c9b0eb4543feae377fc52#9b30ce6d45293ff9b41c9b0eb4543feae377fc52"
 dependencies = [
  "anyhow",
  "axum",
@@ -3393,7 +3393,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
