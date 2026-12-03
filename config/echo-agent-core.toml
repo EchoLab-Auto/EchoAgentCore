@@ -72,86 +72,28 @@ skills_dir = "skills"                    # 用户技能目录（读写：Save/De
 # 留空表示不注入基础系统提示词。
 text = "请你使用中文"
 
-[adapters.qq]
-# 是否启用 QQ 适配器（启动时自动连接 NapCat）。
-enabled = false
-# QQ 适配器以**独立进程模块**运行（stdio 协议，按实例拉起；2026-10
-# 适配器模块化——内置路径已移除）。配置模块二进制（示例）：
+# ── 平台实例（适配器模块）────────────────────────────────────────────
+#
+# 出厂模板**不预置任何平台段**：Core 不认识具体平台，`[instances.<平台名>]`
+# 完全由你按需添加。段名就是平台名，宿主只读 `enabled` / `command_prefix` /
+# `access_token` / `instances` / `module`，其余键原样透传给该平台的实例模块。
+#
+# 以 QQ 为例（模块：agent-module-adapter-qq；配置项与门控说明在它自己仓里的
+# 「QQ 实例门控」文档；`[adapters.qq]` 是 `[instances.qq]` 的旧名，
+# 两者都接受，写回沿用你在用的那个）：
+#
+#   [instances.qq]
+#   enabled = false        # 关掉时 Core 不拉起该模块，也不连平台
+#   owner_qq = 0           # 以下都是模块自定义键，Core 不解释
+#   napcat_auto_start = true
+#
 #   [instances.qq.module]
-#   command = "agent-module-adapter-qq"   # 模块二进制（绝对路径 / PATH 名）。
-#                                 # 不写则按平台名派生 `echo-adapter-<platform>`
-#   args = []
-# 运行期状态（门控 / 名单 / owner）落盘在配置目录的 qq-<实例>.toml，
-# 重启自动回灌；入站消息 / 连接态经 stdio 协议回呼 Core。
-# NapCat OneBot HTTP API，用于读取完整群和好友列表。
-napcat_onebot_url = "http://localhost:3000"
-# NapCat Docker 容器由 QQ 模块托管：启动实例时确保容器在跑（compose up）。
-# 若 Docker CLI 缺失/无权限，启动会在 Panel 中报错。
-napcat_auto_start = true
-# 停止实例（含 Core 停机/自更新）时是否联动停容器。**默认保持 false**：
-# 容器不停则 QQ 始终在线，Core 重启只断反向 WS、重启后自动重连，用户无感知。
-# 联动停止会引入两类事故：① 容器重启 = QQ 下线，需重新扫码登录；
-# ② 频繁重启触发 QQ 安全策略，使快速登录凭证失效（「登录态已失效」）。
-# 确实需要随实例一起停容器时再改成 true。
-napcat_auto_stop = false
-# Docker Compose 文件路径（相对 Core 工作目录或绝对路径）。也可在启动失败时手动准备容器。
-napcat_compose_file = "docker-compose.yml"
-# 允许执行管理员命令（status/shutdown）的 QQ 号，0 表示禁用管理员命令。
-owner_qq = 0
-# 命令前缀。
-command_prefix = "/"
-
-# ── QQ 多实例（可选）──────────────────────────────────────────────
-# 每个实例 = 一个 NapCat 容器 + 一条反向 WS 通道 + 一个 QQ 账号，互不冲突；
-# 实例归属某人格（一个人格可挂多个实例）。启用了本适配器模块的 persona
-# 若没有归属实例，Core 会自动建档并按空闲端口分配（端口写回下方 [...]ports）。
+#   command = "agent-module-adapter-qq"   # 留空 = 按平台名派生 echo-adapter-qq
 #
-# [adapters.qq.instances.alix-two]
-# persona = "alix"
-# napcat_auto_start = false          # 覆盖共享默认
-# [adapters.qq.instances.alix-two.ports]
-# reverse_ws = 3140                  # 缺省自动分配并持久化
-# onebot_http = 3010
-# webui = 6100
-
-[adapters.qq.server]
-# 反向 WebSocket 监听地址，NapCat 将作为客户端连接到这里。
-bind_address = "0.0.0.0:3131"
-# 与 NapCat「网络配置 → WebSocket 客户端」中配置的 Token 保持一致。
-# 留空表示不开启鉴权。也可通过环境变量 ECHO_ACCESS_TOKEN 覆盖。
-access_token = ""
-# 心跳探测间隔（秒），0 表示禁用探测。
-heartbeat_interval = 30
-
-[adapters.qq.trigger]
-dm_auto_reply = true
-group_at_reply = true
-
-# ── QQ 门控与过滤（可在 Panel「适配器」面板交互式维护名单；也可在此配置）──
-# gate.mode：none / allowlist / denylist。allowlist 模式下：
-#   - 白名单为空 = 不限制；user_ids（非空）约束私聊；
-#   - 群消息按 group_ids 校验；是否同时要求发送者在 user_ids 中，
-#     由 group_members_open 决定。
-# [adapters.qq.gate]
-# mode = "allowlist"
+# 运行期状态（门控名单 / owner / 登录态）由模块自己落盘到
+# `<本文件目录>/qq-<实例名>.toml`，Core 不读写。
 #
-# [adapters.qq.filter.allowlist]
-# user_ids = []
-# group_ids = []
-# # 群成员放行：true = 白名单群内全体成员可交互（群消息只校验群名单，
-# # user_ids 仅约束私聊）；false（缺省）= 群消息需同时命中 user_ids 与 group_ids。
-# group_members_open = false
-
-[adapters.qq.files]
-# 接收文件：群文件上传（group_upload 通知）与私聊文件（消息 file 段）会在
-# 过滤通过后下载到本机，并以本地路径（files[].path）随消息送达 agent。
-# 单文件大小上限（MB）；超过则跳过下载（消息仍送达并注明原因）；0 = 回退默认 100。
-max_mb = 100
-# 是否接收群文件上传通知 / 私聊文件。
-accept_group_upload = true
-accept_private_file = true
-# 保存目录；留空 = 默认数据目录（~/.local/share/echo-agent-core/downloads）。
-# dir = ""
+# 集成方式详见 document/modules/module-authoring.md「实例模块」。
 
 [core]
 # Panel 连接用的 management WebSocket 监听地址（0.0.0.0 = 局域网可连；

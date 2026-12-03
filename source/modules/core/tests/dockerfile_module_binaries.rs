@@ -147,7 +147,7 @@ fn dockerfile_module_binaries_land_where_the_runtime_looks() {
 
 // ── 2026-11（A2）：外置模块的提交来源只有一个 ───────────────────────────
 //
-// 背景：镜像里的 QQ 适配器与任务清单来自**外部仓**，Core 的 Cargo.lock 管不到
+// 背景：镜像里的外置模块（实例适配器、任务清单等）来自**外部仓**，Core 的 Cargo.lock 管不到
 // 它们。此前 Dockerfile 直接 `git clone --branch main` + `--locked || 无锁`，
 // 于是"同一个 tag 的镜像"重跑可能换一套模块，而且没有任何元数据能说明镜像里
 // 到底是哪个提交。现在正式入口从 `packaging/external-modules.lock` 取完整
@@ -225,12 +225,21 @@ fn dockerfile_module_copies_are_backed_by_the_lock() {
         "Dockerfile 应从 modules 阶段复制模块二进制（见 final 阶段的 COPY）"
     );
     for name in &copied {
-        // 适配器按平台名派生装成 `echo-adapter-qq`，其余用包名。
-        let backed = name == "echo-adapter-qq" || crates.contains(name);
+        // 两种合法来源，别混：
+        //   1. 包名（= 锁定表 `crate` 列），如 `agent-module-checklist`；
+        //   2. 平台名派生名 `echo-adapter-<platform>`——组合根的装配规则
+        //      （`ModuleLaunchSection.command` 留空即按平台名派生，见
+        //      `config.rs`）要求二进制以这个名字出现在 PATH 里，所以镜像
+        //      把适配器模块**改名安装**。锁表记的是包名，记不得派生名。
+        //
+        // 这里按前缀放行第二种，而不是写死某个平台的名字：Core 不认识任何
+        // 具体平台，这条断言也不该认识。
+        let backed = crates.contains(name) || name.starts_with("echo-adapter-");
         assert!(
             backed,
-            "镜像 COPY 的模块二进制 `{name}` 不在锁定表的 image 目标里（{crates:?}）——\
-             要么补进 packaging/external-modules.lock，要么删掉这条 COPY"
+            "镜像 COPY 的模块二进制 `{name}` 既不在锁定表的 image 目标里（{crates:?}）\
+             也不是 `echo-adapter-<platform>` 形态——要么补进 \
+             packaging/external-modules.lock，要么删掉这条 COPY"
         );
     }
 }

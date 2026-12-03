@@ -42,7 +42,7 @@ pub struct ModuleRuntime {
     /// `modules.toml` **静态条目**的元数据（id / name / kind / 是否启用 /
     /// 启动失败原因）。
     ///
-    /// 只含静态条目：动态 `LaunchSpec`（QQ 实例）另有自己的门控壳，不能
+    /// 只含静态条目：动态 `LaunchSpec`（平台实例）另有自己的门控壳，不能
     /// 重复注册。见 [`ModuleRuntime::gate_shells`]。
     pub entries: Vec<StaticModuleEntry>,
     /// 各启动条目的原始 Hello.config；热替换必须原样沿用。
@@ -180,7 +180,7 @@ pub async fn start_with_specs(
         tracing::warn!(module = %module_id, %error, "subprocess module start failed");
     }
     // 启动失败原因回填到静态条目：模块清单里能直接看到「为什么没起来」。
-    // 只认静态条目 id——动态实例（QQ）的失败另有实例状态通道上报。
+    // 只认静态条目 id——动态实例（平台实例）的失败另有实例状态通道上报。
     for entry in &mut entries {
         if let Some((_, error)) = started.errors.iter().find(|(id, _)| id == &entry.id) {
             entry.error = Some(error.clone());
@@ -208,7 +208,7 @@ pub async fn start_with_specs(
 ///
 /// 持有每个静态条目的 [`ModuleHandle`]：面板的启停开关据此**真正停掉子进程**
 /// （而不是只改注册表状态），重启按钮据此执行兼容热替换。
-/// 动态条目（QQ 实例）不在表里——它们的生命周期归实例模块。
+/// 动态条目（平台实例）不在表里——它们的生命周期归实例模块。
 pub struct SubprocessControl {
     handles: std::collections::HashMap<String, echo_module_host::supervisor::ModuleHandle>,
     /// 配置里 `enabled = false` 的条目（没有 handle，但要显示为**已停止**，

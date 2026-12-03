@@ -646,7 +646,7 @@ elif ((core_was_active)); then
     PHASE=restarting
     # 重启前先落一个"即将重启"的中间终态：正在轮询 update-status 的 agent
     # （self-update 流程）看到 restarting 就应立即结束当前 turn，而不是等
-    # state=updated——updated 在重启+QQ 恢复之后才写入，等它的 turn 会被
+    # state=updated——updated 在重启与健康检查之后才写入，等它的 turn 会被
     # 自己的重启杀死（排空窗口耗尽后 SIGKILL，遗留僵尸 running 工具条目）。
     write_status restarting "binary installed; restarting core (active turns drain first)" "$TARGET"
     if ! "${SYSTEMCTL[@]}" restart echo-agent-core.service; then
@@ -671,68 +671,19 @@ elif ((core_was_active)); then
         false
     fi
 
-    # ── QQ/NapCat 恢复：方案 1 —— NapCat 自带重连（reconnectInterval 5s），
-    #    Core 重启后让它自己重连，尽量不动 NapCat 进程（动它就等于动登录）。
-    #    等待窗口 = 5 个重连周期（25s）+ 2 个心跳探测 + 余量 ≈ 40s；
-    #    仅当超过窗口仍未连上才 docker restart（最后的兜底）。 ──
+    # ── 平台实例的恢复不在本脚本 ──
     #
-    #    仅当 QQ 确实启用（[instances.qq] 或等价的 [adapters.qq] 里 enabled = true）
-    #    时才做恢复：QQ 关闭的部署没有反向 WS 可等，重启容器只会制造噪音。
-    PHASE=restoring_qq
-    qq_connected() {
-        command -v ss >/dev/null 2>&1 || return 1
-        # 多实例：反向 WS 端口为 3131（legacy）或 3140-3190（模块自动分配，
-        # 见 agent-module-adapter-qq 的 deploy::REVERSE_RANGE）。下面刻意放宽到
-        # 3131 + 3140-3399：端口由模块决定、Core 与脚本都不感知。
-        # 注意不要匹配 3132（管理面端口）。
-        ss -Htn state established 2>/dev/null \
-            | grep -qE ':(3131|31[4-9][0-9]|3[2-3][0-9][0-9])\b'
-    }
-    qq_enabled=1
-    qq_config="${XDG_CONFIG_HOME:-$HOME/.config}/echo-agent-core/core.toml"
-    if [[ -f "$qq_config" ]] && ! awk '
-        /^\[(adapters|instances)\.qq\]/{f=1;next}
-        /^\[/{f=0}
-        f && /^enabled[[:space:]]*=/ {gsub(/[[:space:]]/,"");if ($0=="enabled=true") found=1}
-        END{exit !found}' "$qq_config"; then
-        qq_enabled=0
-    fi
-    qq_containers=""
-    if command -v docker >/dev/null 2>&1; then
-        qq_containers=$(docker ps --format '{{.Names}}' 2>/dev/null \
-            | grep -E '^(napcat|echo-napcat-.+)$' || true)
-    fi
-    if (( qq_enabled )) && [[ -n "$qq_containers" ]]; then
-        qq_ok=0
-        echo "等待 NapCat 自动重连（reconnectInterval=5s，窗口 40s）…"
-        for _ in {1..40}; do
-            if qq_connected; then
-                qq_ok=1
-                break
-            fi
-            sleep 1
-        done
-        if ((qq_ok == 0)); then
-            echo "40s 内 NapCat 未自动重连，执行 docker restart 兜底（登录态保存在卷中，会自动恢复）" >&2
-            for container in $qq_containers; do
-                docker restart "$container" >/dev/null 2>&1 || true
-            done
-            for _ in {1..90}; do
-                if qq_connected; then
-                    qq_ok=1
-                    break
-                fi
-                sleep 1
-            done
-        fi
-        if ((qq_ok == 1)); then
-            echo "QQ 连接已恢复（NapCat 自动重连成功）"
-        else
-            echo "警告：等待 QQ 反向 WS 恢复超时，可能需要手动检查 napcat 容器" >&2
-        fi
-    else
-        echo "QQ 未启用（适配器禁用或无 NapCat 容器），跳过 NapCat 恢复"
-    fi
+    # 这里此前有一段 QQ 专属逻辑：等 NapCat 反向 WS 重连（40s 窗口）、
+    # 超时则 `docker restart` 兜底。2026-12 移交：容器编排与连接恢复是
+    # **实例模块自己的部署形状**，Core 的自更新脚本不该认识 NapCat 这个名字。
+    #
+    # - NapCat 自带 `reconnectInterval`（≈5s）会自行重连，无需外部等待；
+    # - 需要「装完模块并确认恢复」的场景走实例模块自己的部署脚本
+    #   （QQ：`agent-module-adapter-qq/scripts/deploy.sh`，那边有同样的
+    #   40s 等待 + restart 兜底 + 回滚）。
+    #
+    # 因此 Core 自更新成功后只保证「Core 自己健康」，平台侧连接由平台模块
+    # 自负；真要等它恢复，请在那之后调用模块部署脚本的 `--check`。
 fi
 
 if [[ "$UPDATE_SCOPE" != modules && -f "$SOURCE_DIR/scripts/update.sh" ]]; then

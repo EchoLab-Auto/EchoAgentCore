@@ -1,6 +1,6 @@
 [package]
 name = "echo-agent-core"
-description = "EchoAgentCore — agent core service: LLM agent loop + QQ adapter + management WebSocket"
+description = "EchoAgentCore — agent core service: LLM agent loop + platform-agnostic instance module host + management WebSocket"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

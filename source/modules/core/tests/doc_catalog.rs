@@ -17,11 +17,11 @@
 //!    也会写 `document/xxx.md` 路径。第 3 类只扫 `document/` 自身，扫不到它们
 //!    ——出厂配置模板指向一个不存在的文件名，用户点开就是 404。
 //! 6. **模块命令名**：每个模块 `COMMANDS` 里的名字都得在文档里出现过。
-//! 7. **模块树一比一**（`document/modules/modules.md`）：12 个内置模块 +
-//!    实例模块 `echo-agent.instance.qq`，每一项都必须写成 `| [`id`](路径) |`
-//!    形态、且那个路径真实存在。第 2 类只查「id 字符串出现过没有」——一行纯
-//!    文本也算过，而画布上 `modules` 的子树正是从这些链接长出来的：漏一个
-//!    链接，模块树就少一个节点，读者从树上走不到它的契约。
+//! 7. **模块树一比一**（`document/modules/modules.md`）：全部静态内置模块，
+//!    每一项都必须写成 `| [`id`](路径) |` 形态、且那个路径真实存在。第 2 类
+//!    只查「id 字符串出现过没有」——一行纯文本也算过，而画布上 `modules` 的
+//!    子树正是从这些链接长出来的：漏一个链接，模块树就少一个节点。
+//!    **实例模块不在此列**（2026-12 起）：它们的机制文档随模块仓走。
 //!
 //! 刷新方式：`UPDATE_DOCS=1 cargo test -p echo-agent-core --test doc_catalog`
 //! 会把生成类文件重写一遍（只改自动生成的部分，人工章节不受影响）。
@@ -237,8 +237,10 @@ fn every_module_has_a_reachable_document_link() {
     let doc = reading(&doc_path);
     let base = doc_path.parent().expect("document/modules");
 
-    let mut ids: Vec<&str> = agent_module_loop::modules::BUILTIN_MODULE_IDS.to_vec();
-    ids.push("echo-agent.instance.qq");
+    // 实例模块（`echo-agent.instance.<platform>`）不在这条约束内：它们的机制文档
+    // 随模块仓走（如 QQ 的在 agent-module-adapter-qq/document/qq-gating.md），
+    // Core 侧只剩一行「外部仓」说明，没有本仓链接可查。
+    let ids: Vec<&str> = agent_module_loop::modules::BUILTIN_MODULE_IDS.to_vec();
 
     let mut missing = Vec::new();
     let mut dangling = Vec::new();

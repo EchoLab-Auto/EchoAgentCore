@@ -4,7 +4,7 @@ id: modules
 title: "模块化设计"
 x: 648
 y: 2688
-link: ["kernel | 运行地基", "tools | 工具集", "shell | Shell 会话", "workspace | 工作区", "prodoc | 文档群", "subagent | Subagent", "skills | 技能目录", "provider-llm | LLM Provider", "loop | 循环", "sanitize | 脱敏", "session | 会话", "transcript | 显示层", "management-panel | 管理面", "panel-service | 面板服务", "federation | 联邦", "selfupdate | 自更新", "proxy | 出口代理", "qq-gating | QQ 实例", "module-authoring | 模块开发"]
+link: ["kernel | 运行地基", "tools | 工具集", "shell | Shell 会话", "workspace | 工作区", "prodoc | 文档群", "subagent | Subagent", "skills | 技能目录", "provider-llm | LLM Provider", "loop | 循环", "sanitize | 脱敏", "session | 会话", "transcript | 显示层", "management-panel | 管理面", "panel-service | 面板服务", "federation | 联邦", "selfupdate | 自更新", "proxy | 出口代理", "module-authoring | 模块开发"]
 ---
 
 # 模块化设计
@@ -150,7 +150,7 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
 | [`echo-agent.federation`](../federation/federation.md) | Federation | 进程内 | Core↔Core 对等链路：远程工具 / 跨机委派 / 会话迁移 |
 | [`echo-agent.selfupdate`](./selfupdate.md) | Orchestration | 进程内 | 自更新触发与状态查询（部署形状归模块） |
 | [`echo-agent.proxy`](./proxy.md) | Networking | 进程内 | 出口代理托管：订阅 → 配置 → 挑节点 → 进程；代理地址供给 provider |
-| [`echo-agent.instance.qq`](./qq-gating.md) | Instance | **进程外** | QQ 模块实例（OneBot v11 反向 WS，独立进程） |
+| `echo-agent.instance.qq` | Instance | **进程外**（**独立仓**） | QQ 模块实例（OneBot v11 反向 WS）。实现与机制文档都在 [`agent-module-adapter-qq`](https://github.com/EchoLab-Auto/agent-module-adapter-qq)：Core 不认识它的平台语义，只按平台名装配 |
 
 **`echo-agent.checklist` 不在这张表里**（2026-11-21 起）：它是第一个"宿主完全不
 认识"的模块——不在 Core 的依赖图里、没有内置目录项，启用方式只有 `modules.toml`

@@ -8,8 +8,8 @@ y: 1008
 
 # 敏感信息隔离（脱敏服务）
 
-> **定位**：本文描述敏感信息隔离服务（脱敏器）——威胁模型、保证边界、各出口卡口（工具结果 / LLM 请求 / QQ 外发 / 入站落盘）、配置与运维（存量扫描与清理）、模块接入点。读者：框架维护者、模块作者与部署运维者。
-> 相关文档：[模块化设计](../modules/modules.md)（服务定位与模块体系）、[工具系统](../modules/tools.md)（工具执行出口）、[QQ 实例门控](../modules/qq-gating.md)（外发语义）、[模块开发指南](../modules/module-authoring.md)（模块侧接入）。
+> **定位**：本文描述敏感信息隔离服务（脱敏器）——威胁模型、保证边界、各出口卡口（工具结果 / LLM 请求 / 平台外发 / 入站落盘）、配置与运维（存量扫描与清理）、模块接入点。读者：框架维护者、模块作者与部署运维者。
+> 相关文档：[模块化设计](../modules/modules.md)（服务定位与模块体系）、[工具系统](../modules/tools.md)（工具执行出口）、[QQ 实例门控](https://github.com/EchoLab-Auto/agent-module-adapter-qq/blob/main/document/qq-gating.md)（外发语义，文档随模块仓）、[模块开发指南](../modules/module-authoring.md)（模块侧接入）。
 
 ## 威胁模型与保证边界
 
@@ -18,7 +18,7 @@ y: 1008
 | 保证（做到了） | 非目标（做不到 / 不在射程） |
 |---|---|
 | 密钥永不进入 LLM 上下文（第三方 API 零暴露） | 阻止 shell 直接读文件内容（同 uid 不可防御） |
-| 密钥永不经 QQ 外发（文本拦内容 + 文件拦敏感目录） | 防御绕过本框架的通道（其他进程、网络侧信道、备份导出） |
+| 密钥永不经 平台外发（文本拦内容 + 文件拦敏感目录） | 防御绕过本框架的通道（其他进程、网络侧信道、备份导出） |
 | 密钥不进**新**会话日志 / 面板事件 / 归档 | 自动擦除**历史**已落盘内容（提供扫描脚本，见「运维」） |
 | 未登记密钥的兜底模式扫描（`sk-…` / `ghp_…` / JWT / PEM 等） | 识别任意形态的自定义密钥（用 `register_secret` / 配置补齐） |
 
@@ -37,7 +37,7 @@ agent-module-sanitize         模块（`echo-agent.security.sanitize`，kind=sec
       ▲                       构造 `build(&RedactorSpec)`；纯身份 mount
 core 组合根                  收集秘密表 → 调模块构造 → 注册 "sanitizer" 键
       ▲                       见 source/modules/core/src/security.rs 与 main.rs
-卡口                         工具出口 / LLM 出口 / QQ 外发 / 入站 / 落盘
+卡口                         工具出口 / LLM 出口 / 平台外发 / 入站 / 落盘
 ```
 
 **宿主与模块的分界**：宿主知道"这台部署上哪些字符串是秘密"（`redactor_spec(&cfg)`：配置里的 api_key、env 回退、实例凭据字段、`extra_*`），模块知道"怎么脱敏"（模式集、Aho-Corasick、占位符形状）。换实现 = 换模块，宿主侧只调 `agent_module_sanitize::build` 一个函数名。模块契约见 [脱敏模块](../modules/sanitize.md)。
@@ -56,7 +56,7 @@ core 组合根                  收集秘密表 → 调模块构造 → 注册 "
 | 1b | 清单持久状态 | `ChecklistStore` 写入前处理清单名和条目文本，快照/摘要出口再次处理 | 清单文件与直接补拉接口也受保护；机器身份不是用户内容 |
 | 2 | LLM 请求出口 | `agent-module-provider-llm::redacting::wrap_redacting`（装饰 provider，请求侧全文扫描；`echo_agent::llm` 只 re-export） | 全部 LLM 出口：turn 循环（agent-module-loop）/ 子代理 / 等待回复 |
 | 3 | 模块实例外发出口 | `agent-module-tools::instance_bridge` 的 `gate_outbound`（**全部**模块实例工具，不按 `send_` 前缀；组合根侧的 `core::instance_tools` 只是 re-export） | 文本命中按策略阻断/替换（`block` 默认 / `redact`）；`file_path`/`file`/`image` 落在敏感目录直接拒发 |
-| 4 | 入站与落盘 | `Agent::process_message` / `process_inbound_branch` / `record_incoming_and_snapshot` / `run_tool` 参数 | 用户与 QQ 输入、工具调用参数（事件与会话日志）、工具结果事件 |
+| 4 | 入站与落盘 | `Agent::process_message` / `process_inbound_branch` / `record_incoming_and_snapshot` / `run_tool` 参数 | 用户与平台输入、工具调用参数（事件与会话日志）、工具结果事件 |
 | 5 | 密钥登记 | 启动构建（`core::security::build_redactor`）+ `Agent::rebuild_provider` 热同步 | 顶层与 profile 的 `api_key`、env 回退、**实例配置里按键名形态识别的凭据**（键名含 `token`/`secret`/`password`/`api_key`/`apikey` 且值 ≥8 字符，递归扫 `shared` 与各实例 `overrides`——不点名平台）、用户追加值 |
 
 设计取舍：
@@ -64,14 +64,14 @@ core 组合根                  收集秘密表 → 调模块构造 → 注册 "
 - **卡口放在注册表出口而非 `ToolPipeline` 中间件**：pipeline 仅 agent-module-loop 路径使用（生产零中间件），注册表出口覆盖全部执行路径（含子代理直呼与联邦）。
 - **双保险**：`run_tool` 在编排工具（如 `spawn_subagent` 结论）路径再脱敏一次；幂等保证重复扫描无副作用。
 - **请求侧脱敏不处理响应侧**：上下文已被保证干净，模型不可能复述未见的秘密；流式 chunk 逐段扫描会破坏跨 chunk 的值，故明确不做。
-- **QQ 出站闸门用「文本全扫 + 文件路径拒发」**：`block` 时不回显任何片段（错误只说命中处数）；`redact` 时占位符替换后照发。
+- **平台出站闸门用「文本全扫 + 文件路径拒发」**：`block` 时不回显任何片段（错误只说命中处数）；`redact` 时占位符替换后照发。
 
 ## 配置
 
 ```toml
 [security.sanitize]
 enabled = true            # 缺省开启；关闭仅能改文件 + 重启（安全不变量）
-outbound = "block"        # QQ 出站命中策略：block（默认）| redact
+outbound = "block"        # 平台出站命中策略：block（默认）| redact
 extra_secrets = []        # 追加精确值（label 自动编号 extra:<序号>）
 [security.sanitize.extra_patterns]
 # 名字 → regex，命中替换为【已隐藏:pattern:<名字>】
@@ -82,7 +82,7 @@ extra_secrets = []        # 追加精确值（label 自动编号 extra:<序号>�
 
 ## 运维
 
-- **审计口径**：静默替换走 `tracing::debug`（每次登记）与工具结果命中的 `tracing::warn`（带 session / tool / 命中部数，**不含明文**）；QQ 出站阻断 `tracing::warn` 且工具返回失败结果（面板经工具结果可见）。不额外发明事件类型——避免每次脱敏都弹面板通知。
+- **审计口径**：静默替换走 `tracing::debug`（每次登记）与工具结果命中的 `tracing::warn`（带 session / tool / 命中部数，**不含明文**）；平台出站阻断 `tracing::warn` 且工具返回失败结果（面板经工具结果可见）。不额外发明事件类型——避免每次脱敏都弹面板通知。
 - **存量扫描**：`scripts/scan-secrets.sh [配置目录]`
   - 从 `core.toml` 提取已知密钥（含 `extra_secrets`；tomllib，缺失时正则回退）；
   - 回扫配置目录全部文件（跳过 `core.toml` 本体），只报 `文件 / label / 次数`，**绝不打印明文**；退出码 1 = 有残留；
@@ -107,6 +107,6 @@ if let Some(redactor) = ctx.service(&agent_module_sanitize::service_key()) {
 
 - `agent-module-sanitize` 单测：字面值 / 模式 / 幂等 / 占位符不二次命中 / 短值忽略；
 - `echo-agent`：工具出口（结果与错误）脱敏、请求侧永不泄漏（RecordingProvider 断言）；
-- `core`：QQ 闸门（block 阻断不回显 / redact 替换 / 敏感目录拒发）、配置构建登记；
+- `core`：平台外发闸门（block 阻断不回显 / redact 替换 / 敏感目录拒发）、配置构建登记；
 - 协议回呼：`echo-module-host/tests/host_call.rs`（HostCall 路由 / 未知服务错误）与 SDK 侧 `HostClient` 往返 / 超时测试（`echo-module-sdk`）；
-- 端到端演练（`echo-agent`：`run_tool_redacts_secrets_from_real_bash_output_and_log`）：真实 bash 读含密钥文件 → 工具结果与会话事件日志零明文、参数日志记占位符而执行不受影响；QQ 零出站由出站闸门测试覆盖。
+- 端到端演练（`echo-agent`：`run_tool_redacts_secrets_from_real_bash_output_and_log`）：真实 bash 读含密钥文件 → 工具结果与会话事件日志零明文、参数日志记占位符而执行不受影响；外发零明文由出站闸门测试覆盖。

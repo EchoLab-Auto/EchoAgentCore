@@ -2,7 +2,7 @@
 //!
 //! **本模块只做与平台无关的三件事**：读实例表、按 persona 门控自动建档、
 //! 给出默认人格。**端口分配、容器名、compose 文件全部归模块**——那些是
-//! NapCat 的部署形状，Core 不认识（2026-10 去适配器化收尾）。
+//! 容器 / 端口 / compose 文件是具体平台的部署形状，Core 不认识（2026-10 去适配器化收尾）。
 
 use std::collections::BTreeMap;
 
@@ -98,7 +98,7 @@ pub fn resolve_instances(
 ///
 /// Core 读取时 `[instances.<platform>]` 与 `[adapters.<platform>]` 是同一个字段的
 /// 两个 `serde(alias)`（`config::CoreConfig::instances_section`），但**写回必须沿用
-/// 用户已经在用的那个名字**：若用户按去适配器化后的 `[instances.qq]` 配置，写回时
+/// 用户已经在用的那个名字**：若用户按去适配器化后的 `[instances.<平台名>]` 配置，写回时
 /// 硬造一个 `adapters` 段会让配置文件里同时出现两个段——下次启动 serde 直接报
 /// `duplicate field`，Core 起不来（自动建档触发写回 → 重启即崩）。
 ///

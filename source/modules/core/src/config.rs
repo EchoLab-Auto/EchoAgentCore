@@ -1,7 +1,7 @@
 //! Core 侧 TOML 配置加载（含环境变量覆盖）。
 //!
 //! [`CoreConfig`] — `config/echo-agent-core.toml`，Core 启动时加载
-//! （`[logging]` / `[agent]` / `[instances.qq]` / `[core]` 中的
+//! （`[logging]` / `[agent]` / `[instances.<平台名>]` / `[core]` 中的
 //! management 监听地址）。支持旧的 `[server]`/`[bot]` 格式自动迁移。
 //! Panel 侧配置由 EchoAgentPanel 仓库自行定义。
 
@@ -99,7 +99,7 @@ pub struct SecuritySection {
 
 /// `[security.sanitize]`：脱敏服务（默认开启）。
 ///
-/// 三层出口卡口（工具结果 / LLM 请求 / QQ 外发）+ 入站与事件落盘脱敏，
+/// 三层出口卡口（工具结果 / LLM 请求 / 平台外发）+ 入站与事件落盘脱敏，
 /// 详见 `document/core/security-redaction.md`。`enabled=false` 需要重启
 /// 生效，且**不再提供运行期一键开关**（安全不变量：脱敏器不可被模型或
 /// 误操作禁用）。
@@ -108,7 +108,7 @@ pub struct SecuritySection {
 pub struct SanitizeSection {
     /// 是否启用脱敏（缺省 true）。
     pub enabled: bool,
-    /// QQ 出站命中策略：`"block"`（缺省，拒绝发送 + 报错）或
+    /// 平台出站命中策略：`"block"`（缺省，拒绝发送 + 报错）或
     /// `"redact"`（替换为占位符后照发）。
     pub outbound: String,
     /// 追加登记的精确值（label 自动编号 `extra:<序号>`）。
@@ -162,11 +162,11 @@ impl InstancesSection {
     }
 }
 
-/// `[instances.qq]`：共享默认 + 多实例表。
+/// `[instances.<平台名>]`：共享默认 + 多实例表。
 ///
 /// - 顶层字段是**共享默认值**（镜像、auto_start、路径模板…）；
 /// - `instances.<id>` 覆盖单实例差异（persona 归属、端口、owner…）。
-/// - 未配置 `instances` 时按「默认值 → 唯一实例 `qq`」解析（legacy 行为）。
+/// - 未配置 `instances` 时按「默认值 → 唯一实例 = 平台名」解析（legacy 行为）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct PlatformSection {
@@ -177,14 +177,14 @@ pub struct PlatformSection {
     /// 模块实例宿主模式（历史字段，2026-10 实例模块化；builtin 模式已移除，
     /// 见 `load()` 的归一化告警）。
     pub mode: String,
-    /// 模块进程启动配置（`[instances.qq.module]`）。
+    /// 模块进程启动配置（`[instances.<平台名>.module]`）。
     ///
     /// **`alias = "plugin"`** 是给旧配置的救生圈：`36c22f9`（2026-11-06
     /// 统一模块体系命名）把这一节从 `[instances.<平台>.plugin]` 改名为
     /// `module`，但**没有留别名**。而本结构有 `#[serde(flatten)] shared`，
     /// 于是旧配置里的 `plugin` 表被**静默吞进共享层**——`command` 退回空值，
-    /// 组合根按平台名派生出 `echo-adapter-qq`，PATH 里没有它，表现为
-    /// `failed to spawn module process "echo-adapter-qq": No such file or
+    /// 组合根按平台名派生出 `echo-adapter-<platform>`，PATH 里没有它，表现为
+    /// `failed to spawn module process "echo-adapter-<platform>": No such file or
     /// directory`，而配置里明明写着绝对路径。这种失败最难查：配置文件看着
     /// 完全正确，日志说的却是另一个路径。
     ///
@@ -246,7 +246,7 @@ impl InstanceHostConfig {
 
     /// 该平台的唯一实例名（无实例表时 = 平台名）。
     ///
-    /// 供后续「多平台实例编排」使用（容器编排仍未泛化，见 `qq_instances`）。
+    /// 供「多平台实例编排」使用（容器编排由实例模块自己负责，宿主不持 schema）。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn default_instance_id(&self) -> String {
         self.instances
@@ -257,13 +257,13 @@ impl InstanceHostConfig {
     }
 }
 
-/// `[instances.qq.module]`：实例模块进程（stdio）启动配置。
+/// `[instances.<平台名>.module]`：实例模块进程（stdio）启动配置。
 ///
 /// 全部字段缺省为空（`derive(Default)`）——**`command` 必须留空**：空值让
 /// 组合根按平台名派生 `echo-adapter-<platform>`（见 `main.rs`）。此前这里
-/// 硬编码 `agent-module-adapter-qq`，配置 `[instances.telegram]` 而没写
-/// `[instances.telegram.module].command` 时会因"默认值非空"跳过派生，直接
-/// 拉起 QQ 的二进制——多平台部署默认拉错模块，且没有任何报错。改配置时
+/// 硬编码某个具体模块包名，配置 `[instances.<平台名>]` 而没写
+/// `[instances.<平台名>.module].command` 时会因"默认值非空"跳过派生，直接
+/// 拉起错误的二进制——多平台部署默认拉错模块，且没有任何报错。改配置时
 /// 不要给 `command` 补默认值。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -276,17 +276,17 @@ pub struct ModuleLaunchSection {
     pub env: std::collections::BTreeMap<String, String>,
     /// 子进程资源限额（`[instances.<platform>.module.limits]`；缺省不限制）。
     ///
-    /// 实例模块通常比工具模块重（Node / NapCat 那类需要大地址空间），
+    /// 实例模块通常比工具模块重（Node / 浏览器自动化那类需要大地址空间），
     /// 所以这里**不设默认值**——限额交给部署自己决定，见
     /// [`echo_module_loader::ModuleLimits`]。
     #[serde(default)]
     pub limits: Option<echo_module_loader::ModuleLimits>,
 }
 
-/// 单个 QQ 实例的配置覆盖项（缺省继承 `[instances.qq]` 共享默认）。
+/// 单个平台实例的配置覆盖项（缺省继承 `[instances.<平台名>]` 共享默认）。
 ///
 /// - `persona` / `enabled` = 宿主字段（实例归属 / 启停）；
-/// - 其余键（`server` / `owner_qq` / `napcat_*` / 模块新增键…）经
+/// - 其余键（`server` / 模块自定义键…）经
 ///   [`overrides`](Self::overrides) 收下，与共享层深合并后原样下发模块
 ///   （宿主不重复模块 schema，新增字段自动透传）。
 ///
@@ -880,7 +880,7 @@ group_at_reply = true
     /// `[instances.qq] mode` / `[instances.qq.module]` 解析（P1.8）：
     /// flatten 共享默认与 mode/module 字段共存；缺省 = builtin（空串）。
     #[test]
-    fn qq_module_mode_parses_alongside_shared_defaults() {
+    fn module_mode_parses_alongside_shared_defaults() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
             "echo-qq-module-mode-test-{}.toml",
@@ -924,7 +924,7 @@ bind_address = "0.0.0.0:9999"
 
     /// 缺省 = builtin：mode 空串、module.command 为缺省二进制名。
     #[test]
-    fn qq_module_mode_defaults_to_builtin() {
+    fn module_mode_defaults_to_builtin() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
             "echo-qq-module-default-test-{}.toml",

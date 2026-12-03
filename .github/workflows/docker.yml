@@ -5,7 +5,7 @@
 #
 # ## 正式性：CI 一律走 MODULE_SOURCE=official
 #
-# 镜像里的外置模块（QQ 适配器、任务清单）是**外部仓**，不受 Core 的 Cargo.lock
+# 镜像里的外置模块（实例适配器、任务清单）是**外部仓**，不受 Core 的 Cargo.lock
 # 管辖。这里强制 official 入口：模块提交只能来自 `packaging/external-modules.lock`
 # （完整 40 位 SHA，与 native tarball 同一份表），按 SHA 匿名拉取、`--locked`
 # 构建、SHA 不符即失败。本地 `docker build .` 的 dev 入口（跟 main、允许无锁

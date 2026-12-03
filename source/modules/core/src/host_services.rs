@@ -225,7 +225,7 @@ pub(crate) fn register(ctx: &Arc<Ctx>, wiring: HostWiring) -> Vec<Disposer> {
             as Arc<dyn agent_module_loop::skill::commands::SkillsCommandHost>,
     );
 
-    // ── 外部模块的技能贡献（qq / subagent / prodoc …）──
+    // ── 外部模块的技能贡献（实例 / subagent / prodoc …）──
     //
     // 键挂在根作用域，人格作用域沿 `Ctx` 父链读同一份：技能表是 per-persona
     // 的（`PERSONA_SCOPED_KINDS` 把 `kind = "skill"` 的模块按人格各挂一份），

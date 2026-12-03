@@ -4,15 +4,16 @@
 # - 典型用法见 `npm/echo-agent`（npm 编排）或仓库根目录的 `docker-compose.yml`；
 # - 关键挂载：
 #     /config  宿主目录绑定：core.toml + 会话/工作区 JSON（Core 会写这里）
-#     /data    持久数据：媒体库（ECHO_MEDIA_DIR）、下载文件、NapCat 编排文件
-# - **镜像自带 QQ 适配器模块二进制**（`echo-adapter-qq`，见下方 modules-* 阶段）：适配器自 2026-10 起是**进程外模块**，不再是 Core 的一部分——
-#   宿主按平台名派生 `echo-adapter-<平台>` 去 PATH 里找它。镜像不装它，
-#   容器里 QQ 就起不来（`failed to spawn module process "echo-adapter-qq"`），
-#   而 compose 模板默认启用 QQ + 起 NapCat 服务。
+#     /data    持久数据：媒体库（ECHO_MEDIA_DIR）、下载文件、实例模块的容器编排文件
+# - **镜像自带实例适配器模块二进制**（`echo-adapter-qq`，见下方 modules-* 阶段）：
+#   适配器自 2026-10 起是**进程外模块**，不再是 Core 的一部分——宿主按平台名
+#   派生 `echo-adapter-<平台>` 去 PATH 里找它。镜像不装它，容器里该平台就起不来
+#   （`failed to spawn module process "echo-adapter-<platform>"`）。本仓的 compose
+#   编排模板默认启用 QQ + 起 NapCat 服务，所以官方镜像把它一起装上。
 # - 内置 docker CLI + compose 模块（可选挂 /var/run/docker.sock）：
-#     取 QQ 登录二维码（docker exec 读容器内 PNG）、发送文件时的 docker cp 桥接、
-#     以及把 NapCat 容器交给 Core 管理（napcat_auto_start=true）时使用。
-#     不挂 socket 时自动降级：二维码走 NapCat WebUI、文件走本地 HTTP 桥。
+#     供实例模块使用：取登录二维码（docker exec 读容器内 PNG）、发文件时的
+#     docker cp 桥接、以及让模块自己管容器（如 napcat_auto_start=true）时使用。
+#     不挂 socket 时自动降级：二维码走平台 WebUI、文件走本地 HTTP 桥。
 #
 # 构建（需在仓库根目录）——**两条入口，语义不同**：
 #
@@ -71,7 +72,7 @@ RUN cargo build --release --locked -p echo-agent-core
 
 # ── 外置模块（独立仓、独立 workspace、独立 Cargo.lock）────────────────
 #
-# 两个模块——QQ 适配器（`agent-module-adapter-qq`）与任务清单
+# 两个模块——实例适配器（`agent-module-adapter-qq`）与任务清单
 # （`agent-module-checklist`）——都不在 Core 的依赖图里（根 Cargo.toml 刻意
 # 没有它们），所以镜像必须在这里单独克隆 + 构建。它们通过 stdio 协议帧与
 # Core 通信（4 字节 LE 长度前缀 + JSON），镜像里只要有一个能跑的二进制即可。

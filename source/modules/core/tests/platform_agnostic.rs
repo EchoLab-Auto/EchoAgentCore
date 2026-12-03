@@ -34,8 +34,14 @@ const PLATFORM_NAMES: [&str; 10] = [
     "napcat",
 ];
 
-/// 业务层与组合根：允许出现平台名（业务本来就是为具体平台服务的）。
-const EXEMPT_DIRS: [&str; 3] = ["echo-agent", "echo-test-utils", "core"];
+/// 业务层：允许出现平台名（业务本来就是为具体平台服务的）。
+///
+/// **组合根（`core`）不在此列**——2026-12 起它也必须平台中立。删除的理由：
+/// 这张豁免名单曾把 `core` 一起放过，于是"去适配器化"之后仍有一批
+/// `qq_*` 命名的装配变量活在里面（`qq_host` / `qq_instances` /
+/// `qq_default_persona`…），说明「Core 不认识具体平台」的承诺只覆盖了
+/// 机制 crate、没覆盖真正写装配逻辑的那一层。豁免是例外，例外会腐烂。
+const EXEMPT_DIRS: [&str; 2] = ["echo-agent", "echo-test-utils"];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

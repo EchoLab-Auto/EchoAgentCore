@@ -48,7 +48,6 @@ EchoAgent 是运行在本机的 **Agent 核心服务 + Web 管理面板**框架�
 - [tool-catalog.md](./modules/tool-catalog.md) — 内置工具目录（**自动生成**：加/改工具后由门禁校验新鲜度）
 - [skills.md](./modules/skills.md) — 技能系统：分层、SKILL.md、热重载、系统提示词技能
 - [subagent.md](./modules/subagent.md) — Subagent 模块：异步委派、隔离上下文、完成回报
-- [qq-gating.md](./modules/qq-gating.md) — QQ 实例门控：五层管道、多实例、消息收发与渲染
 - [module-authoring.md](./modules/module-authoring.md) — 模块开发指南：快速上手、装载、协议约定与本地验证
 - [federation.md](./federation/federation.md) — 联邦（多机去中心化）：链路协议、安全模型、远程工具与调度
 
@@ -121,7 +120,6 @@ graph LR
   Modules --> Fed[联邦|/federation/federation.md]
   Fed --> Reusable[通用联邦连接模块|/federation/reusable.md]
   Modules --> SelfUpd[自更新|/modules/selfupdate.md]
-  Modules --> Gating[QQ 实例|/modules/qq-gating.md]
   Modules --> Author[模块开发指南|/modules/module-authoring.md]
   Panel --> Desk[桌面端布局|/panel/desktop-layout.md]
   Desk --> DeskOv[桌面端模态与覆盖层|/panel/desktop-overlays.md]

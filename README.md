@@ -313,7 +313,7 @@ cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 | [modules/tools.md](document/modules/tools.md) | 工具系统：注册分发、路径约定、调用治理 |
 | [modules/skills.md](document/modules/skills.md) | 技能系统：分层、SKILL.md、热重载、Git 安装 |
 | [modules/subagent.md](document/modules/subagent.md) | Subagent 模块 |
-| [modules/qq-gating.md](document/modules/qq-gating.md) | QQ 实例门控 |
+| [agent-module-adapter-qq](https://github.com/EchoLab-Auto/agent-module-adapter-qq) | QQ 实例模块（独立仓：实现 + 门控文档） |
 
 **协议与联邦**
 

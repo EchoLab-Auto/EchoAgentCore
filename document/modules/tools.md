@@ -52,7 +52,7 @@ link: ["tool-catalog | 内置工具目录"]
 `ToolContribution.visible_reply` 给值，未知工具默认 `false`。
 
 字段全貌与声明示例见 [模块开发指南](./module-authoring.md)「实例模块」节；
-QQ 的 11 个工具与其平台语义见 [QQ 实例门控](./qq-gating.md)。
+平台实例模块（如 QQ）的工具与其平台语义见模块仓自己的文档——外置模块的工具由它在握手中经 `InstanceContribution.tools` 声明，宿主不持清单。QQ 的例子见 [QQ 实例门控](https://github.com/EchoLab-Auto/agent-module-adapter-qq/blob/main/document/qq-gating.md)。
 
 ### 会话只读查询：`list_sessions` / `read_session`
 

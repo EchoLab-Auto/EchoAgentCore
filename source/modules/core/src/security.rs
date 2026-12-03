@@ -3,12 +3,12 @@
 //! - [`redactor_spec`]：从 `[security.sanitize]` 与配置中的凭证字段收集
 //!   「要脱敏哪些值」（**构造本身在 `agent-module-sanitize`**——实现归模块，
 //!   宿主只提供秘密表）；
-//! - [`OutboundPolicy`]：QQ 外发命中策略（`block` / `redact`）；
+//! - [`OutboundPolicy`]：平台外发命中策略（`block` / `redact`）；
 //! - [`sensitive_dirs`]：外发文件需要保护的敏感目录列表（配置目录、
 //!   `~/.ssh` 等——`send_file` 类工具命中即拒发）。
 //!
 //! 脱敏器的消费点（卡口）见 `document/core/security-redaction.md`：
-//! 工具结果出口、LLM 请求出口、QQ 外发出口、入站与事件落盘。
+//! 工具结果出口、LLM 请求出口、平台外发出口、入站与事件落盘。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

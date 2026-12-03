@@ -149,7 +149,7 @@ mode = "fast"
 
 ### 资源限额（可选）
 
-子进程模块可以加 `[module.limits]`——**缺省不限制**，因为限额是部署策略，没有普适默认值（Node / NapCat 那类模块需要很大的地址空间，随手设 256 MiB 会直接起不来）：
+子进程模块可以加 `[module.limits]`——**缺省不限制**，因为限额是部署策略，没有普适默认值（Node / 浏览器自动化那类模块需要很大的地址空间，随手设 256 MiB 会直接起不来）：
 
 ```toml
 [[module]]
@@ -457,11 +457,11 @@ SDK 侧实现 `InstanceModule`（`echo-module-sdk`）：`configure`（收配置�
 **`visible_reply`**：成功调用是否即产生**平台可见输出**（真正把内容送到用户
 眼前）。宿主的「临时等待回复」逻辑据此决定抑制与否——不声明就不抑制。
 
-示例（QQ 模块的做法）：`send_group_msg` / `send_private_msg` / `send_file` /
-`send_image` / `send_voice` / `send_json_card` 声明 `visible_reply: true`；
-`get_group_list` / `get_friend_list` / `get_group_member_info` /
-`get_group_msg_history` 为 `false`。完整 schema 见 `agent-module-adapter-qq` 仓的
-`src/tools.rs`（与迁出前的 Core 内置版逐字一致）。
+一般规律：**真正把内容送到用户眼前的发送类工具**（发文本 / 图片 / 文件 / 语音）
+声明 `visible_reply: true`；**只读查询类**（列群、列好友、查成员、查历史）为
+`false`。完整声明示例见各实例模块仓（如
+[`agent-module-adapter-qq`](https://github.com/EchoLab-Auto/agent-module-adapter-qq)
+的 `crates/agent-module-adapter-qq/src/tools.rs`）——宿主不持任何工具清单。
 
 ### 能力位 ≠ 工具声明
 

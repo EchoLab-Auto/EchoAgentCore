@@ -258,7 +258,7 @@ jobs:
           bash "$script" validate
           install -d -m 755 modules-out
           # 只构建进 tarball 的模块（表里 targets 含 tarball 的）。镜像专用
-          # 模块（QQ 适配器）在这里编了也用不上，白等一轮编译。
+          # 实例适配器模块在这里编了也用不上，白等一轮编译。
           for key in $(bash "$script" list-keys tarball); do
             crate="$(bash "$script" field "$key" crate)"
             src="${RUNNER_TEMP}/modules/${key}"

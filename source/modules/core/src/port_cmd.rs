@@ -11,8 +11,8 @@
 //! | `federation` | `[federation].listen` | 联邦监听（host:port；**缺省 = 合并至管理端口**；`none` = 仅连出） |
 //! | `federation-advertise` | `[federation].advertise` | 邀请串对外宣告地址（host[:port]） |
 //!
-//! **只有这三个目标**。QQ / NapCat 端口于 2026-10 移交模块（`qq` 与
-//! `qq-instance:<id>:<字段>` 已删除）：实例三端口（反向 WS / OneBot HTTP /
+//! **只有这三个目标**。实例端口目标于 2026-10 移交模块（`<平台名>` 与
+//! `<平台名>-instance:<id>:<字段>` 已删除）：实例三端口（反向 WS / 平台 HTTP /
 //! WebUI）由模块分配并持久化到实例 state 的 `[deploy.ports]`，改端口请改
 //! 配置里的显式值。
 //!
@@ -696,7 +696,7 @@ mod tests {
             Target::FederationAdvertise
         );
         assert!(Target::parse("unknown").is_err());
-        // 实例端口（QQ/NapCat 的部署形状）已移交模块：容器编排目标不存在了。
+        // 实例端口（具体平台的部署形状）已移交模块：容器编排目标不存在了。
         assert!(Target::parse("qq").is_err());
         assert!(Target::parse("qq-instance:alix-two:webui").is_err());
     }

@@ -27,7 +27,7 @@ keywords: [自更新, 更新框架, 部署, update, 升级, 重启服务]
 **从 agent 自己的 shell 发起更新时，推荐用 `systemd-run` 瞬态单元启动**——
 直接启动的 updater 身处 `echo-agent-core.service` 的 cgroup：`systemctl
 restart` 清理 cgroup 会把它连带杀死（`setsid`/`nohup` 同 cgroup，救不了；
-已实测复发多次）。被杀的 updater 只剩「二进制替换 + 重启」：QQ 恢复 /
+已实测复发多次）。被杀的 updater 只剩「二进制替换 + 重启」：平台恢复 /
 revision 写入 / 模块校验 / 收尾写 `state=updated` 全跳过，需要人工补写。
 瞬态单元处于**独立 cgroup**（与主服务平级，本机实测验证），restart 不牵连。
 
@@ -51,7 +51,7 @@ systemd-run --user --collect --unit=echo-agent-update \
 > 适用范围：直接 `bash` 启动的回退路径；`systemd-run` 启动的 updater 不受
 > 重启影响——正常结束 turn、稍后读状态文件验证即可，无本约束。
 
-**不要轮询等待 `state=updated`/`done`**：updated 在重启 + QQ 恢复
+**不要轮询等待 `state=updated`/`done`**：updated 在重启 + 健康检查
 （最长约 2 分钟）之后才写入，等它的 turn 会被自己的重启杀死——
 排空窗口耗尽后 SIGKILL，命令永远拿不到结果，Panel 时间线上留下
 一条永远"运行中"的僵尸工具行（已实际发生多次）。
@@ -96,8 +96,9 @@ bash ~/.local/libexec/echo-agent-panel/update.sh \
    背景（已实际发生）：从 agent 的 shell 启动 update.sh 时，脚本身处
    echo-agent-core.service 的 cgroup——`systemctl restart` 清理 cgroup 会
    连带杀死 update.sh 自身（restart 阻塞期间被 SIGTERM），后续阶段
-   （restoring_qq / committing / verifying_modules / 收尾写 updated）全部
-   不执行。二进制已替换、服务已重启、QQ 自行重连，仅状态与收尾残留。
+   （committing / verifying_modules / 收尾写 updated）全部不执行。
+   二进制已替换、服务已重启，仅状态与收尾残留。（2026-12 起脚本里已没有
+   平台恢复阶段——容器编排与连接恢复归实例模块自己的部署脚本。）
    人工补写清单（按成功收尾的实际格式）：
    - `installed-revision` ← `local:<HEAD 短 sha>`（有未提交改动时加 `+dirty`）
    - `update-status` ← state=updated / phase=verifying_modules /

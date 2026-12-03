@@ -36,7 +36,7 @@ Core 支持**多 agent 人格**：`[agent.teams.*]` 每项 = 一个独立 Agent�
 - 不同 agent 的上下文完全隔离（各自独立的事件日志与投影）
 - 上下文快照（`RequestContext`）按会话返回（`session_id`；`ContextSnapshot` 回带归属）；`CompactHistory` 按 `session_id` 只压缩指定会话——**预览 → 归档快照（`archives/*-precompact.json`）→ LLM 交接摘要（失败组保留原事件）→ 落地**（机制与统计见 [会话记忆](./memory.md)§压缩与归档）；`ClearHistory` **按会话清理**（`session_id` 存在时只清该会话的事件日志/上下文投影/时间线条目；缺省 = 拒绝执行，避免误清其他会话）
 - `RequestState` 返回**所有人格**的会话（各会话携带自身 team_id），Panel 按当前 agent 过滤展示
-- **QQ 入站投递**：hook 格式化的消息（`<qq_message_hook>`，带完整平台/发送者元数据）**永远**投递到该 persona 的**默认本地会话**（`local:tui::local_user`）排队跑 turn——不发 QQ 临时回复；`group_id=None` 保证普通输出不推 QQ，**是否回复由 agent 自行判断**（qq-transport 技能：回复必须走 send_* 工具，明显无需回应的消息可不回复）。平台会话键仍按作用域注册，用于**来源聚类**（Panel 会话列表可见）与**控制回执**（取消等命令的回执记在平台会话上），**不承载 turn**
+- **平台入站投递**：hook 格式化的消息（`<X_message_hook>`，X = 平台名，带完整平台/发送者元数据）**永远**投递到该 persona 的**默认本地会话**（`local:tui::local_user`）排队跑 turn——不发平台临时回复；普通输出不回流平台，**是否回复由 agent 自行判断**（平台模块自己的技能教它怎么回：走哪个发送工具、哪些消息不必回）。平台会话键仍按作用域注册，用于**来源聚类**（Panel 会话列表可见）与**控制回执**（取消等命令的回执记在平台会话上），**不承载 turn**。QQ 侧的具体纪律见 [QQ 实例门控](https://github.com/EchoLab-Auto/agent-module-adapter-qq/blob/main/document/qq-gating.md)
 - **Panel 前端切换**：当前 agent 持久化于 localStorage（`echo-panel-active-team`），刷新/重连后停留原 agent；切换 agent 先渲染该 agent 的时间线缓存（零等待），再以 `since_seq` 增量刷新
 
 ### 入站 turn 与串行准入
@@ -140,5 +140,5 @@ enabled_modules = ["echo-agent.tools.builtin", "echo-agent.management.panel"]
 - **兼容性**：无 `[agent.teams]` 配置 = **零 agent**（按用户要求：不再自动合成 `default` 人格；显式配置 `[agent.teams.default]` 时它也只是普通 id、无特权）；`SendMessage`/会话类命令缺少 `team_id` 会被明确拒绝（Panel 与 Core 同版本部署）
 - **删除保护**：仅"至少保留一个智能体"；不再有受保护成员
 - **Provider 粒度**：支持 persona 级 API 引用（见上「Persona 装配」）；运行期 `SaveTeam` 改 `api_profile` 立即经 `apply_persona_api` 重建该人格 provider（全局 `UpdateApiConfig`/`SwitchApi` 只作用于管理面/全局默认，不自动广播到其他人格）
-- QQ/平台消息按**实例归属人格**路由：每个启用 `echo-agent.instance.qq` 的人格拥有自己的 QQ 实例（容器 + 反向 WS 通道），见 [QQ 实例门控](../modules/qq-gating.md)「多实例」
+- 平台消息按**实例归属人格**路由：每个启用某个实例模块的人格拥有自己的平台实例（容器 + 反向 WS 通道）。平台语义、容器形状与多实例细节全在实例模块仓——Core 只按平台名装配。QQ 的例子见 [QQ 实例门控](https://github.com/EchoLab-Auto/agent-module-adapter-qq/blob/main/document/qq-gating.md)「多实例」
 - 每人格可独立配置记忆预算：`[agent.teams.{id}].memory_limit_tokens` / `context_window_tokens`（未配置 = 继承全局）

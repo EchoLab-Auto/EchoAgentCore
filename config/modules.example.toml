@@ -11,15 +11,16 @@ name = "default"
 bundles = []
 patches = []
 
-# ── 适配器模块（2026-10 适配器模块化） ──
+# ── 适配器模块（实例模块，2026-10 适配器模块化） ──
 #
-# 适配器模块（如 agent-module-adapter-qq）不走本文件的静态条目：Core 按 QQ 实例
-# 组装其 Hello.config（实例名 / persona / 端口分配 / 状态文件），在
-# core.toml 的 [adapters.qq] 里声明：
+# 适配器模块不走本文件的静态条目：Core 按**平台实例**组装它的 Hello.config
+# （实例名 / persona / 端口分配 / 状态文件都归模块自己），在 core.toml 的
+# `[instances.<平台名>]` 里声明（旧名 `[adapters.<平台名>]` 仍接受）：
 #
-#   mode = "module"
-#   [adapters.qq.module]
-#   command = "/path/to/agent-module-adapter-qq"
+#   [instances.<平台名>]
+#   enabled = true
+#   [instances.<平台名>.module]
+#   command = "/path/to/the-instance-module"
 #
 # 本文件面向普通（工具 / 服务）模块。
 
@@ -90,7 +91,7 @@ patches = []
 # ── 子进程资源限额（可选） ──
 #
 # 只对 kind = "stdio" 生效（进程内实现没有独立进程可限）。
-# **缺省不限制**——限额是部署策略，没有普适默认值：Node / NapCat 那类模块
+# **缺省不限制**——限额是部署策略，没有普适默认值：Node / 浏览器自动化那类模块
 # 需要很大的地址空间，随手设 256 MiB 会直接起不来。
 #
 # 超限是**硬失败**（不是先警告）：CPU 用尽 → SIGXCPU；地址空间用尽 →

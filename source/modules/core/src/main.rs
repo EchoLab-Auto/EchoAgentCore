@@ -1061,7 +1061,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // 本组合根当前只**接线一个平台**：取配置里第一个 `enabled = true` 的
     // `[instances.<name>]`（都没有则取第一个配置段，再无则空串）。
     //
-    // **不写死平台名**：Core 二进制不认识 "qq"——平台名完全来自用户配置。
+    // **不写死平台名**：Core 二进制不认识任何具体平台——平台名完全来自用户配置。
     // 多平台同时接线是后续工作（下面整段接线按单平台推导：一个 manifest、
     // 一组 specs）；今天只有一个平台被编排时行为与从前一致。
     let platform = cfg
@@ -1073,7 +1073,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         .unwrap_or_default();
     // persona 门控：启用了 `echo-agent.instance.<platform>` 的人格各自获得实例
     // （未配置实例时自动建档），legacy 单实例部署行为不变。
-    let qq_enabled_personas: Vec<String> = cfg
+    let platform_enabled_personas: Vec<String> = cfg
         .agent
         .teams
         .iter()
@@ -1086,52 +1086,52 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         })
         .map(|(id, _)| id.clone())
         .collect();
-    let qq_default_persona = qq_enabled_personas
+    let platform_default_persona = platform_enabled_personas
         .first()
         .cloned()
         .unwrap_or_else(|| cfg.agent.teams.keys().next().cloned().unwrap_or_default());
     // 数据目录：实例 compose / 卷命名都从这里派生（配置同目录）。
     // 配置存储（实例端口持久化、Agent 配置写回等都依赖它）。
     let config_store = echo_config::ConfigStore::new(args.config_path());
-    let qq_data_dir = args
+    let platform_data_dir = args
         .config_path()
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let qq_host = cfg.instances.get(&platform).cloned().unwrap_or_default();
-    let qq_instances = instance_deploy::resolve_instances(
+    let platform_host = cfg.instances.get(&platform).cloned().unwrap_or_default();
+    let platform_instances = instance_deploy::resolve_instances(
         &platform,
-        &qq_host,
-        &qq_host.instances,
-        &qq_enabled_personas,
-        &qq_default_persona,
+        &platform_host,
+        &platform_host.instances,
+        &platform_enabled_personas,
+        &platform_default_persona,
     );
     // 模块实例仅以独立进程模块运行（P1.9，2026-10 实例模块化收尾——
     // 内置路径已移除；`builtin` 模式配置在加载期告警并按 module 处理）。
-    let mut qq_handles: Vec<(
+    let mut platform_handles: Vec<(
         String,
         String,
         Arc<dyn echo_defs::module_instance::ModuleInstance>,
     )> = Vec::new();
     info!(
-        instances = qq_instances.len(),
+        instances = platform_instances.len(),
         "adapter instances launch as modules"
     );
     // 模块实例 specs：每实例一条 `LaunchSpec`——`Hello.config` 携带实例身份 /
     // 归属人格 / 运行期状态文件（门控 / 名单 / owner 落盘回灌）与完整模块实例
     // 配置（共享层 ⊕ 实例覆盖 + 端口分配结果；TOML 表透传）。
-    let qq_module_specs: Vec<echo_module_host::bootstrap::LaunchSpec> = {
-        let launch = &qq_host.launch;
+    let platform_module_specs: Vec<echo_module_host::bootstrap::LaunchSpec> = {
+        let launch = &platform_host.launch;
         let command = if launch.command.trim().is_empty() {
             // 约定：模块可执行文件名为 `echo-adapter-<platform>`（与模块仓库同名）
             format!("echo-adapter-{platform}")
         } else {
             launch.command.trim().to_string()
         };
-        qq_instances
+        platform_instances
             .iter()
             .map(|instance| {
-                let state_file = qq_data_dir.join(format!("{platform}-{}.toml", instance.id));
+                let state_file = platform_data_dir.join(format!("{platform}-{}.toml", instance.id));
                 echo_module_host::bootstrap::LaunchSpec {
                     module_id: format!("instance-{platform}-{}", instance.id),
                     kind: echo_module_host::bootstrap::LaunchKind::Stdio,
@@ -1143,17 +1143,17 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                     limits: launch.limits,
                     // 三个字段各有读者，**都不再由 Core 派生**：
                     // - `shared` / `overrides`：新模块自己深合并 + 分配端口 +
-                    //   派生容器名 / compose（NapCat 部署形状归模块）；
+                    //   派生容器名 / compose（容器部署形状归模块）；
                     // - `config`：合并结果，只给**已部署的旧模块**读（过渡窗口）。
                     config: serde_json::json!({
                         "name": instance.id,
                         "persona": instance.persona,
                         "state_file": state_file.to_string_lossy(),
-                        "data_dir": qq_data_dir.to_string_lossy(),
-                        "shared": qq_host.shared,
+                        "data_dir": platform_data_dir.to_string_lossy(),
+                        "shared": platform_host.shared,
                         "overrides": instance.overrides,
                         "config": instance_deploy::legacy_merged_config(
-                            &qq_host,
+                            &platform_host,
                             &instance.overrides,
                         ),
                     }),
@@ -1162,17 +1162,17 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             .collect()
     };
     // 实例持久化：自动建档实例的**归属人格**写回
-    // `[instances.qq.instances.<id>]`，保证跨重启稳定（否则重启后 persona
+    // `[instances.<平台名>.instances.<id>]`，保证跨重启稳定（否则重启后 persona
     // 缺失会被重新分配给默认人格，实例归属漂移）。
     //
     // 端口不再写回——端口由模块自行分配并持久化到它自己的 state_file。
     {
         let mut patches: Vec<(String, String)> = Vec::new();
-        for instance in &qq_instances {
+        for instance in &platform_instances {
             if instance.id == platform {
                 continue; // legacy 实例沿用默认归属，不写配置
             }
-            let has_persona = qq_host
+            let has_persona = platform_host
                 .instances
                 .get(&instance.id)
                 .and_then(|s| s.persona.clone())
@@ -1185,8 +1185,8 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             if let Err(error) = config_store.patch(|root| {
                 let section = instance_deploy::instance_section_key(root, &platform);
                 let instances = echo_config::ensure_table(root, section);
-                let qq = echo_config::ensure_table(instances, &platform);
-                let instances = echo_config::ensure_table(qq, "instances");
+                let platform_section = echo_config::ensure_table(instances, &platform);
+                let instances = echo_config::ensure_table(platform_section, "instances");
                 for (id, persona) in &patches {
                     let entry = echo_config::ensure_table(instances, id);
                     entry.insert("persona".into(), toml::Value::String(persona.clone()));
@@ -1255,7 +1255,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 );
             }
         },
-        qq_module_specs,
+        platform_module_specs,
     )
     .await;
     // P1（2026-10 实例模块化）：把模块的模块实例贡献注册进
@@ -1267,7 +1267,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // module 模式的模块实例：远程模块实例融入统一实例表（工具注册 /
     // 自启停 / 默认句柄共用），入站队列（`inbound_rx`）留给 wiring 段的
     // 串行 worker（IncomingMessage → AgentMessageHook）。
-    let mut qq_module_workers: Vec<(String, String, modules_runtime::RemoteInstanceHandle)> =
+    let mut platform_module_workers: Vec<(String, String, modules_runtime::RemoteInstanceHandle)> =
         Vec::new();
     for handle in module_instances {
         let name = handle.instance.name.clone();
@@ -1281,28 +1281,28 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         // 实例匹配放宽（泛化 S6 / 01b §D.4）：命中实例表 → 用其归属人格；
         // 未命中（其他平台的实例模块 / 未登记实例）→ 默认人格，仍注册
         // 入站 worker 与消息工具，不再跳过。
-        let persona = match qq_instances.iter().find(|instance| instance.id == name) {
+        let persona = match platform_instances.iter().find(|instance| instance.id == name) {
             Some(instance) => instance.persona.clone(),
             None => {
                 tracing::info!(
                     instance = %name,
-                    persona = %qq_default_persona,
+                    persona = %platform_default_persona,
                     "module adapter has no instance entry; wired to the default persona"
                 );
-                qq_default_persona.clone()
+                platform_default_persona.clone()
             }
         };
-        qq_handles.push((
+        platform_handles.push((
             name.clone(),
             persona.clone(),
             handle.instance.clone() as Arc<dyn echo_defs::module_instance::ModuleInstance>,
         ));
-        qq_module_workers.push((name, persona, handle));
+        platform_module_workers.push((name, persona, handle));
     }
-    // 进程级默认句柄：第一个实例（通常是 `qq`；自动启动/停机与登录兜底用）；
+    // 进程级默认句柄：第一个平台实例（自动启动/停机与登录兜底用）；
     // 无实例时 `None`（不再有内置空壳）。
-    let qq_instance: Option<Arc<dyn echo_defs::module_instance::ModuleInstance>> =
-        qq_handles.first().map(|(_, _, instance)| instance.clone());
+    let platform_instance: Option<Arc<dyn echo_defs::module_instance::ModuleInstance>> =
+        platform_handles.first().map(|(_, _, instance)| instance.clone());
     // persona → 该人格的模块实例集合（工具注册按人格隔离；实例统一表）。
     let instances_by_persona: std::collections::HashMap<
         String,
@@ -1312,7 +1312,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             String,
             Vec<Arc<dyn echo_defs::module_instance::ModuleInstance>>,
         > = std::collections::HashMap::new();
-        for (_, persona, instance) in &qq_handles {
+        for (_, persona, instance) in &platform_handles {
             map.entry(persona.clone())
                 .or_default()
                 .push(instance.clone());
@@ -1348,7 +1348,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     let factory_skill_dirs = skill_dirs.clone();
     let factory_instances = instances.clone();
     let factory_default_instances: Vec<Arc<dyn echo_defs::module_instance::ModuleInstance>> =
-        qq_instance.iter().cloned().collect();
+        platform_instance.iter().cloned().collect();
     let factory_instances_by_persona = instances_by_persona.clone();
     let factory_base_cfg = agent_config.clone();
     let factory_event_sink = event_sink.clone();
@@ -1840,15 +1840,15 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // ---- Module host: mount built-in modules as modules ----
     // 模块化组合根：每个内置模块（工具集/技能/模块实例/编排/管理面/LLM/Loop）
     // 以 ModuleManifest + mount 闭包挂入 ModuleHost。实化模块
-    //（tools.builtin / skills.dir / instance.qq / management.panel /
+    //（tools.builtin / skills.dir / instance.<平台名> / management.panel /
     // loop.runner）的 mount 闭包执行真实副作用（禁用即卸载效果）；
     // provider.llm 仍为名义挂载（重启生效）。
     //
     // 模块实例的接线（hook/handler/config store）在模块挂载之后才完成；
-    // qq_wired 标志保证启动期 mount 不抢跑启动模块实例（启动期由接线后的
+    // platform_wired 标志保证启动期 mount 不抢跑启动模块实例（启动期由接线后的
     // 门控启动负责），运行期由重启（stop + start）换实现。
-    let qq_wired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let qq_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let platform_wired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let platform_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // 回合驱动：**由 `agent-module-loop` 在挂载时 provide**，本块结束时解析出来。
     // 声明在这里（块外）是为了后面每个人格接线（`set_loop_runner`）用同一实例。
     let loop_runner: Arc<agent_module_loop::TurnRunner>;
@@ -1967,9 +1967,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 agent: agent.clone(),
                 event_sink: event_sink.clone(),
                 federation: federation_ports.clone(),
-                instance: qq_instance.clone(),
-                instance_wired: qq_wired.clone(),
-                instance_running: qq_running.clone(),
+                instance: platform_instance.clone(),
+                instance_wired: platform_wired.clone(),
+                instance_running: platform_running.clone(),
                 bridge: bridge.clone(),
                 management_address: cfg.core.management_address.clone(),
                 management_token: cfg.core.management_access_token.clone(),
@@ -2518,7 +2518,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // 每个实例把入站消息投给**归属人格**（不再是"默认人格"）；实例间互相隔离。
     // 每实例一个串行 worker（入站队列 → AgentMessageHook）。队列由
     // `core_api` 的反压回执语义保序（模块侧退避重试）。
-    for (instance_id, persona_id, handle) in qq_module_workers {
+    for (instance_id, persona_id, handle) in platform_module_workers {
         // 启动期只校验人格存在，**不**把它的 Arc 钉死在这里（2026-11 C）：
         // 人格禁用后会重建出新一代实例，硬捕获的旧 Arc 会让入站消息永远
         // 投给已下线的那一代（新实例收不到，两代还同时写同一份会话档）。
@@ -2567,7 +2567,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     if let Some(rt) = &module_runtime {
         let mut states = rt.core_api().subscribe_states();
         let supervisor_for_states = Arc::clone(&supervisor);
-        let persona_by_instance: std::collections::HashMap<String, String> = qq_instances
+        let persona_by_instance: std::collections::HashMap<String, String> = platform_instances
             .iter()
             .map(|instance| (instance.id.clone(), instance.persona.clone()))
             .collect();
@@ -2595,11 +2595,11 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         let mut ui_states = rt.core_api().subscribe_ui_states();
         let supervisor_for_ui = Arc::clone(&supervisor);
         let ui_fallback_agent: Arc<agent_module_loop::Agent> = core_agent.clone();
-        let ui_persona_by_instance: std::collections::HashMap<String, String> = qq_instances
+        let ui_persona_by_instance: std::collections::HashMap<String, String> = platform_instances
             .iter()
             .map(|instance| (instance.id.clone(), instance.persona.clone()))
             .collect();
-        let ui_default_persona = qq_default_persona.clone();
+        let ui_default_persona = platform_default_persona.clone();
         tokio::spawn(async move {
             while let Some(change) = ui_states.recv().await {
                 // persona 解析（01a §1.2-3）：优先状态文档自带
@@ -2775,19 +2775,19 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         .await?;
 
     // ---- Auto-start instance instances if enabled ----
-    // 接线完成，标记 wired：此后 instance.qq 模块的运行期 enable 才会真正
+    // 接线完成，标记 wired：此后实例模块的运行期 enable 才会真正
     // start 模块实例（启动期 mount 不抢跑）。启动受配置与模块状态双重门控。
-    qq_wired.store(true, std::sync::atomic::Ordering::SeqCst);
+    platform_wired.store(true, std::sync::atomic::Ordering::SeqCst);
     // 没有平台配置时**根本没有**实例模块条目（目录里不建幽灵模块），所以
     // 这里直接算作"未启用"，不去问一个不存在的 id。
-    let qq_module_enabled = !platform.is_empty()
+    let platform_module_enabled = !platform.is_empty()
         && agent
             .module_host()
             .registry
             .is_enabled(&crate::instance_manifests::module_id_for(&platform));
-    if qq_host.enabled && qq_module_enabled {
+    if platform_host.enabled && platform_module_enabled {
         // 多实例：逐个生成 compose（非 legacy）并启动；单个失败不影响其余。
-        for (instance_id, persona_id, instance) in &qq_handles {
+        for (instance_id, persona_id, instance) in &platform_handles {
             match instance.start().await {
                 Ok(()) => {
                     info!(instance = %instance_id, persona = %persona_id, "adapter instance started");
@@ -2797,7 +2797,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 }
             }
         }
-        qq_running.store(true, std::sync::atomic::Ordering::SeqCst);
+        platform_running.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     // ---- Main loop ----
@@ -2812,8 +2812,8 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     if let Some(control) = &deployment_control {
         control.abort();
     }
-    if let Some(qq) = &qq_instance {
-        let _ = qq.stop().await;
+    if let Some(instance) = &platform_instance {
+        let _ = instance.stop().await;
     }
     // 所有人格都要优雅关闭（drain + save_now）。只保存 default 时，非默认
     // 人格（如 self-coding）的最近会话 flush 不到磁盘——叠加此前没有周期
