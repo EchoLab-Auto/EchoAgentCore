@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-federation"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-loop"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-module-federation",
  "agent-module-management",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-management"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-module-federation",
  "anyhow",
@@ -141,7 +141,7 @@ dependencies = [
 [[package]]
 name = "agent-module-panel"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=9b30ce6d45293ff9b41c9b0eb4543feae377fc52#9b30ce6d45293ff9b41c9b0eb4543feae377fc52"
+source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=017e4d00c902ad356056d58acaf9233e7d4177e6#017e4d00c902ad356056d58acaf9233e7d4177e6"
 dependencies = [
  "anyhow",
  "echo-context",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-provider-llm"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-proxy"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-module-management",
  "anyhow",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-sanitize"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aho-corasick",
  "echo-context",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-self-update"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-module-management",
  "echo-context",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-session"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-shell"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-module-management",
  "agent-module-tools",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-skills"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-tools"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-transcript"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-module-management",
  "chrono",
@@ -1130,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "echo-agent-core"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agent-module-federation",
  "agent-module-loop",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "echo-config"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "thiserror 2.0.21",
  "toml",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "echo-defs"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "echo-protocol"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "echo-context",
  "echo-defs",
@@ -1272,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "echo-session"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "echo-defs",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "echo-test-utils"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "echo-defs",
@@ -1298,7 +1298,7 @@ dependencies = [
 [[package]]
 name = "echo-web-server"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=9b30ce6d45293ff9b41c9b0eb4543feae377fc52#9b30ce6d45293ff9b41c9b0eb4543feae377fc52"
+source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=017e4d00c902ad356056d58acaf9233e7d4177e6#017e4d00c902ad356056d58acaf9233e7d4177e6"
 dependencies = [
  "anyhow",
  "axum",
