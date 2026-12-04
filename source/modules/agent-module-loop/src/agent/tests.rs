@@ -2476,7 +2476,9 @@ async fn update_api_config_new_profile_inherits_empty_fields() {
     .await;
 
     let cfg = agent.api_config().await;
-    assert_eq!(cfg.active_api, "backup");
+    // 保存不激活（2026-12）：新建 profile 后全局激活项**仍是空**（顶层默认）。
+    // 要切过去必须显式发 `SwitchApi`——见下方断言。
+    assert_eq!(cfg.active_api, "", "保存不得窃取激活项");
     let profile = cfg
         .api_profiles
         .iter()
@@ -2509,8 +2511,16 @@ async fn update_api_config_new_profile_inherits_empty_fields() {
         .expect("profile exists");
     assert_eq!(profile.provider, "deepseek", "provider kept, not inherited");
     assert_eq!(profile.model, "deepseek-y");
-}
+    assert_eq!(cfg.active_api, "", "改配置不改激活项");
 
+    // 切换是**另一条**命令（2026-12）：显式 `SwitchApi` 才动 active_api。
+    apply_via_provider_module(&agent, BackendCommand::SwitchApi { name: "backup".into() }).await;
+    assert_eq!(agent.api_config().await.active_api, "backup", "SwitchApi 必须激活");
+
+    // 切回顶层默认：空名 = 清空 active（不是"找不到"）。
+    apply_via_provider_module(&agent, BackendCommand::SwitchApi { name: String::new() }).await;
+    assert_eq!(agent.api_config().await.active_api, "");
+}
 #[tokio::test]
 async fn test_api_config_profile_empty_fields_fall_back() {
     let provider = Arc::new(MockProvider {

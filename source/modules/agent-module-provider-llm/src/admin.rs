@@ -108,14 +108,15 @@ impl UpsertInput {
     }
 }
 
-/// 新建或更新一个 profile（`name` 为空则改顶层默认）。
-///
 /// 三条规则（逐条对应一次历史修复）：
 ///
 /// 1. **新建时空字段从当前生效配置继承**——否则写出残缺 profile，`TestApi`
 ///    必然失败且误导用户；
 /// 2. **更新时"空 = 保留原值"**——`api_key` 留空表示"不改密钥"，不是清空；
-/// 3. **非空 name 立即设为 active**（用户刚配的就是要用的）。
+/// 3. **保存不改变激活项**（2026-12 用户要求）——"改配置"与"切到某个配置"
+///    是两件事。此前靠 `UpdateApiConfig` 顺手激活，于是「只想改个 base_url」
+///    会把正在用的通道换掉，且面板没有任何显式入口能切回去。现在切换只走
+///    [`switch`]（面板的「全局默认激活」下拉）。
 pub fn upsert(
     state: &mut PoolState<'_>,
     defaults: &PoolDefaults,
@@ -189,12 +190,16 @@ pub fn upsert(
     if let Some(proxy) = input.proxy {
         profile.proxy_mode = proxy;
     }
-    *state.active_api = input.name.clone();
+    // 不碰 `active_api`：保存 ≠ 切换（见函数头规则 3）。
+    //
+    // `RebuildProvider` 仍然照发：编到的可能就是当前激活项（或某个人格引用的
+    // profile），宿主按解析结果重建是幂等的；编的不是它时重建出来的仍是同一份，
+    // 代价只有一次对象构造。
     vec![
         PoolEffect::RebuildProvider,
         PoolEffect::Persist,
         PoolEffect::BroadcastApiConfig,
-        PoolEffect::Notice(format!("API saved and activated: {target}")),
+        PoolEffect::Notice(format!("API saved: {target}")),
     ]
 }
 
@@ -393,9 +398,39 @@ mod tests {
         assert_eq!(profiles[0].provider, "deepseek", "空 provider 要继承");
         assert_eq!(profiles[0].model, "deepseek-flash", "空 model 要继承");
         assert_eq!(profiles[0].base_url, "https://api.deepseek.com");
-        assert_eq!(active, "work", "新建后立即激活");
         assert!(effects.contains(&PoolEffect::RebuildProvider));
         assert!(effects.contains(&PoolEffect::Persist));
+    }
+
+    /// 保存**不**窃取激活项（2026-12）：新建时激活保持空（= 顶层默认），
+    /// 更新时激活保持原值——两件事分别由 [`upsert`] 与 [`switch`] 承担。
+    #[test]
+    fn saving_a_profile_never_changes_the_active_pointer() {
+        let mut existing = ApiProfile::new("work", "openai", "gpt-x");
+        existing.api_key = "sk-old".into();
+        let (mut profiles, mut active) = pool(vec![existing], "other");
+        upsert(
+            &mut state(&mut profiles, &mut active),
+            &defaults(),
+            UpsertInput {
+                name: "work".into(),
+                model: "gpt-y".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(active, "other", "更新已有 profile 不得改激活项");
+
+        // 新建路径同样不激活。
+        upsert(
+            &mut state(&mut profiles, &mut active),
+            &defaults(),
+            UpsertInput {
+                name: "fresh".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(active, "other", "新建 profile 不得改激活项");
+        assert!(profiles.iter().any(|p| p.name == "fresh"));
     }
 
     /// 更新时不继承（空字段 = 保留该 profile 原值）。

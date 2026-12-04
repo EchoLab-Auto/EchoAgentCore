@@ -357,13 +357,23 @@ impl Agent {
             }
         }
         // 回执文案由模块给（它知道改的是什么），宿主只补"生效的是哪个模型"。
+        //
+        // 走 `Notice` 而不是 `Error`（2026-12）：这是**成功**回执。用 Error 会让
+        // 面板弹一条红色 toast——"保存一个 API 配置"这种日常操作看起来像出错了。
         let label = if name.is_empty() {
             format!("default API updated: {provider} / {model}")
         } else {
-            format!("API saved and activated: {name} ({provider} / {model})")
+            // 取**落盘后**的值：入参在"只改 base_url"这类局部更新里是空串，
+            // 照抄会得到 `( / )`。
+            match cfg_snapshot.api_profiles.iter().find(|p| p.name == name) {
+                Some(p) => format!("API saved: {} ({} / {})", p.name, p.provider, p.model),
+                None => format!("API saved: {name}"),
+            }
         };
-        self.emit(BackendEvent::Error {
+        self.emit(BackendEvent::Notice {
+            team_id: None,
             session_id: None,
+            ok: true,
             message: label,
         });
         // 先落盘、再广播：emit_api_config 以共享存储为准，必须等本次变更写入
@@ -415,8 +425,11 @@ impl Agent {
                     self.rebuild_provider(&cfg_snapshot).await;
                 }
                 pool::PoolEffect::Notice(message) => {
-                    self.emit(BackendEvent::Error {
+                    // 切成功 = 回执（`Notice`），不是错误：面板按 `ok` 选配色。
+                    self.emit(BackendEvent::Notice {
+                        team_id: None,
                         session_id: None,
+                        ok: true,
                         message,
                     });
                 }
