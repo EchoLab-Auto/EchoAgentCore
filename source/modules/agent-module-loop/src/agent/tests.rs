@@ -1658,6 +1658,117 @@ async fn session_provider_override_resolves_and_clears() {
     );
 }
 
+/// 「跟随 agent 默认」必须与"从未设过"区分开（2026-12 单一权威改造）。
+///
+/// 三态里最容易漏的一态就是这个：用户点了跟随，如果实现成"删键"，会话就回到
+/// "从未设过"，而工作区对话文档里的旧 `api_profile` 正是靠这个状态才允许迁入
+/// ——下一次工作区变更把旧值搬回来，用户看到的就是"点了跟随又变回去了"。
+#[tokio::test]
+async fn clearing_a_session_override_leaves_an_explicit_inherit_marker() {
+    let persona_provider: Arc<dyn LlmProvider> = Arc::new(MockProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        reply: "persona".into(),
+    });
+    let agent = test_agent(persona_provider.clone());
+    {
+        let mut cfg = agent.model.config.write().await;
+        cfg.api_profiles
+            .push(crate::config::ApiProfile::new("kimi", "openai", "kimi-k3"));
+        cfg.api_profiles[0].api_key = "sk-kimi-test".into();
+        cfg.api_profiles[0].base_url = "http://kimi.test".into();
+    }
+    assert!(agent.set_session_provider("sess-1", "kimi").await);
+    assert!(agent.set_session_provider("sess-1", "").await);
+
+    assert!(
+        agent.model.session_api.profile("sess-1").is_none(),
+        "清除后不生效 profile"
+    );
+    assert!(
+        agent.model.session_api.is_explicit_inherit("sess-1"),
+        "清除必须留下显式继承标记，否则工作区文档的旧值会被迁回来"
+    );
+    // 路由仍然回落到 persona provider。
+    let p = agent.resolve_session_provider("sess-1").await;
+    assert!(Arc::ptr_eq(&p, &persona_provider));
+
+    // 生命周期结束（clear / archive / 删除对话）才是真删除。
+    agent.model.session_api.remove("sess-1");
+    assert!(agent.model.session_api.override_of("sess-1").is_none());
+}
+
+/// 工作区对话文档 → 会话级存储的**单向迁移**：三种情况各一条断言。
+///
+/// 这条钉住 2026-12 用户报障的根因：旧实现在"文档没有 api_profile"时调
+/// `set_session_provider("")` 清除覆盖，于是任何一次工作区变更都会抹掉用户
+/// 刚选的会话级 API——表现为"选完 gpt，刷新又变回默认"。
+#[tokio::test]
+async fn workspace_document_migrates_once_and_never_clears() {
+    let persona_provider: Arc<dyn LlmProvider> = Arc::new(MockProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        reply: "persona".into(),
+    });
+    let agent = test_agent(persona_provider.clone());
+    {
+        let mut cfg = agent.model.config.write().await;
+        cfg.api_profiles
+            .push(crate::config::ApiProfile::new("kimi", "openai", "kimi-k3"));
+        cfg.api_profiles[0].api_key = "sk-kimi-test".into();
+        cfg.api_profiles[0].base_url = "http://kimi.test".into();
+    }
+    let sid = "local:workspace:ws/main:local_user";
+
+    // ① 文档有值、store 无条目 → 迁入（origin = migrated）。
+    assert!(
+        agent.adopt_workspace_api_profile(sid, Some("kimi")).await,
+        "首次采纳应当成功"
+    );
+    assert_eq!(agent.model.session_api.profile(sid).as_deref(), Some("kimi"));
+    assert_eq!(
+        agent
+            .model
+            .session_api
+            .override_of(sid)
+            .map(|entry| entry.origin)
+            .as_deref(),
+        Some("migrated"),
+        "出处要能区分「文档迁入」与「用户手选」"
+    );
+
+    // ② 文档没值（这次快照没带 / 用户清了）→ **什么都不做**。
+    //    旧实现在这里会清除覆盖，正是"刷新又变回默认"的直接原因。
+    assert!(!agent.adopt_workspace_api_profile(sid, None).await);
+    assert_eq!(
+        agent.model.session_api.profile(sid).as_deref(),
+        Some("kimi"),
+        "文档为空不等于要求清除：没意见 ≠ 要清除"
+    );
+
+    // ③ 用户显式选择跟随之后，文档里的旧值不许复活。
+    assert!(agent.set_session_provider(sid, "").await);
+    assert!(!agent.adopt_workspace_api_profile(sid, Some("kimi")).await);
+    assert!(
+        agent.model.session_api.profile(sid).is_none(),
+        "显式继承必须挡住迁移，否则点「跟随」毫无意义"
+    );
+}
+
+/// 迁移建 provider 失败（profile 不存在）时不留半条记录。
+#[tokio::test]
+async fn workspace_document_migration_failing_leaves_no_entry() {
+    let persona_provider: Arc<dyn LlmProvider> = Arc::new(MockProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        reply: "persona".into(),
+    });
+    let agent = test_agent(persona_provider);
+    let sid = "local:workspace:ws/main:local_user";
+    assert!(!agent.adopt_workspace_api_profile(sid, Some("does-not-exist")).await);
+    assert!(
+        agent.model.session_api.override_of(sid).is_none(),
+        "解析不了的 profile 不能写进持久化表（否则重启后反复报 profile not found）"
+    );
+}
+
 /// 会话级覆盖不影响其他会话：sess-1 有覆盖，sess-2 无覆盖。
 #[tokio::test]
 async fn session_provider_override_is_scoped() {

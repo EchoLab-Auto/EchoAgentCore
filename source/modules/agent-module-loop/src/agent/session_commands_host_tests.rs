@@ -106,7 +106,7 @@ async fn bound_command_keeps_one_generation_across_registry_replacement() {
     assert!(old.trunk.events_for_session(sid).is_empty());
     assert!(!new.trunk.events_for_session(sid).is_empty());
     assert!(!old.model.session_providers.contains_key(sid));
-    assert!(old.model.session_api.get(sid).is_none());
+    assert!(old.model.session_api.profile(sid).is_none());
     assert!(new.model.session_providers.contains_key(sid));
     assert!(representative.model.session_providers.contains_key(sid));
     // Snapshot and compression on the same handle must not re-resolve either.
@@ -157,14 +157,14 @@ async fn clear_command_clears_only_target_cached_and_persisted_override() {
     assert!(target.trunk.events_for_session(sid).is_empty());
     assert!(!representative.trunk.events_for_session(sid).is_empty());
     assert!(!target.model.session_providers.contains_key(sid));
-    assert!(target.model.session_api.get(sid).is_none());
+    assert!(target.model.session_api.profile(sid).is_none());
     assert!(
         crate::agent::session_api_store::SessionApiStore::open(&path)
-            .get(sid)
+            .profile(sid)
             .is_none()
     );
     assert!(representative.model.session_providers.contains_key(sid));
-    assert!(representative.model.session_api.get(sid).is_some());
+    assert!(representative.model.session_api.profile(sid).is_some());
     assert_eq!(registry.calls.load(Ordering::SeqCst), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }

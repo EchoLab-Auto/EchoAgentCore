@@ -1462,7 +1462,7 @@ impl Agent {
         // 中路径：持久化表里有覆盖但还没构建 provider（进程刚起来，或该会话
         // 第一次被用到）→ 补建。这是**跨重启生效**的关键一步：没有它，重启后
         // 所有非工作区会话都会静默回落成 persona 配置。
-        if self.model.session_api.get(session_id).is_some() {
+        if self.model.session_api.profile(session_id).is_some() {
             self.ensure_session_override(session_id).await;
             if let Some(entry) = self.model.session_providers.get(session_id) {
                 return Arc::clone(&entry.1);
@@ -1488,7 +1488,7 @@ impl Agent {
         // 与 `resolve_session_provider` **成对**：它恢复覆盖后这里必须看到同一个
         // provider，否则请求会打到"覆盖 provider + persona 模型"的组合上（2026-10
         // 的 404 model_not_found 就是这么来的）。两者共用同一条惰性恢复路径。
-        if self.model.session_api.get(session_id).is_some() {
+        if self.model.session_api.profile(session_id).is_some() {
             self.ensure_session_override(session_id).await;
             if let Some(entry) = self.model.session_providers.get(session_id) {
                 return entry.1.default_model().to_string();
@@ -1506,9 +1506,14 @@ impl Agent {
         if profile_name.is_empty() {
             self.model.session_providers.remove(session_id);
             self.model.session_provider_locks.remove(session_id);
-            // 清除也要落盘：否则重启后覆盖会"复活"——用户点了"跟随 persona"，
-            // Core 重启一次又变回旧 profile，且没有任何痕迹。
-            self.model.session_api.clear(session_id);
+            // **显式继承**，不是删除（2026-12 单一权威改造）。
+            //
+            // 删除会让这条会话回到"从未设过"态，而工作区对话文档里的旧
+            // `api_profile` 正是靠"从未设过"才允许迁入——用户点了「跟随
+            // agent 默认」，下一次工作区变更就把旧值搬回来了。留下一条
+            // `profile: None` 的条目同时满足两件事：重启后不回退（落盘），
+            // 迁移不许复活（判定见 `adopt_workspace_api_profile`）。
+            self.model.session_api.set_explicit_inherit(session_id);
             return true;
         }
         // 构建锁：同一会话的并发 set 串行（防重复构建）。
@@ -1518,7 +1523,6 @@ impl Agent {
             .entry(session_id.to_string())
             .or_insert_with(|| tokio::sync::Mutex::new(()));
         let _guard = lock.lock().await;
-        // 双重检查：可能已被并发调用写入。
         if let Some(entry) = self.model.session_providers.get(session_id) {
             if entry.0 == profile_name {
                 return true; // 已是目标 profile
@@ -1578,7 +1582,61 @@ impl Agent {
         true
     }
 
-    /// 惰性恢复：某会话有持久化覆盖但当前没有已构建的 provider 时补建。
+    /// 从工作区对话文档**采纳**会话级 API 覆盖（单向迁移，2026-12）。
+    ///
+    /// ## 为什么需要它
+    ///
+    /// 覆盖有两处载体：Core 的 `SessionApiStore`（所有通道）与 workspace 模块
+    /// 对话文档里的 `api_profile`（只有工作区通道，Panel 的 JSON 编辑与 ProDoc
+    /// 视图会读它）。两处并列就是两份真相，任一方写回都能覆盖另一方——2026-12
+    /// 用户报障就是这个形态。
+    ///
+    /// ## 规则（单向，不可逆）
+    ///
+    /// | store 里 | 文档里 | 动作 |
+    /// |---|---|---|
+    /// | 有条目（profile 或显式继承） | 任意 | **以 store 为准**，不动 |
+    /// | 无条目 | 有 profile | 迁入 store（`origin = migrated`） |
+    /// | 无条目 | 无 | **什么都不做**（旧实现在这里清除覆盖——正是根因） |
+    ///
+    /// "无条目 + 文档无值"不清除，是因为"没意见"不等于"要清除"：文档没值
+    /// 可能只是这次快照没带、模块还没落盘，或用户在别的通道设过。清除只能由
+    /// 用户的显式动作（`ClearSessionApi` / 删除对话）触发。
+    ///
+    /// 迁移建 provider 与 `set_session_provider` 同路径，失败时留给下次——
+    /// 这只是一次采纳，不该让工作区变更报错。
+    pub(crate) async fn adopt_workspace_api_profile(
+        &self,
+        session_id: &str,
+        profile: Option<&str>,
+    ) -> bool {
+        // store 已有决定 → 不碰（含显式继承：用户手点的"跟随"优先于文档旧值）。
+        if self.model.session_api.override_of(session_id).is_some() {
+            return false;
+        }
+        let Some(profile) = profile.map(str::trim).filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        if !self.set_session_provider(session_id, profile).await {
+            tracing::warn!(
+                session = %session_id,
+                %profile,
+                "工作区对话的 API 覆盖无法解析，本次不采纳（会话回落到 agent 默认）"
+            );
+            return false;
+        }
+        // 标记出处：`set_session_provider` 写的是 `origin = user`，这里改成
+        // `migrated`，便于排障时区分"谁设的"。
+        let changed = self.model.session_api.set_migrated(session_id, profile);
+        tracing::info!(
+            session = %session_id,
+            %profile,
+            changed,
+            "工作区对话的 API 覆盖已迁入会话级存储（此后 store 是唯一权威）"
+        );
+        true
+    }
+
     ///
     /// ## 为什么惰性而不是启动时全量恢复
     ///
@@ -1593,7 +1651,7 @@ impl Agent {
         if self.model.session_providers.contains_key(session_id) {
             return;
         }
-        let Some(profile) = self.model.session_api.get(session_id) else {
+        let Some(profile) = self.model.session_api.profile(session_id) else {
             return;
         };
         if self.set_session_provider(session_id, &profile).await {
@@ -1604,7 +1662,7 @@ impl Agent {
             profile = %profile,
             "持久化的会话级 API 覆盖无法解析，已丢弃（该会话回落到 persona 配置）"
         );
-        self.model.session_api.clear(session_id);
+        self.model.session_api.remove(session_id);
     }
 
     /// 本 agent 的会话级覆盖（自己的内存表）。
@@ -1737,7 +1795,7 @@ impl Agent {
             // profile——重启后惰性恢复解析失败、丢弃，面板则在本进程内一直显示
             // 一个悬空覆盖（`profileMissing` 兜底提示"回落顶层默认"，但仍会
             // 出现在选择器里）。
-            self.model.session_api.clear(&sid);
+            self.model.session_api.remove(&sid);
             self.persist_session_api_profile(&sid, None);
             dropped += 1;
             tracing::info!(session = %sid, %profile, "session API override dropped after profile delete");
@@ -2071,7 +2129,7 @@ mod session_api_persistence_tests {
         }
         let reopened = crate::agent::session_api_store::SessionApiStore::open(&path);
         assert_eq!(
-            reopened.get("local:tui::local_user").as_deref(),
+            reopened.profile("local:tui::local_user").as_deref(),
             Some("deepseek")
         );
         let _ = std::fs::remove_file(&path);
@@ -2093,12 +2151,12 @@ mod session_api_persistence_tests {
         store.set("new:session", "from-memory");
         store.attach(&path);
         assert_eq!(
-            store.get("new:session").as_deref(),
+            store.profile("new:session").as_deref(),
             Some("from-memory"),
             "接线前设的条目必须保留（它是本次进程已做出的决定）"
         );
         assert_eq!(
-            store.get("old:session").as_deref(),
+            store.profile("old:session").as_deref(),
             Some("from-disk"),
             "磁盘上的旧条目必须被读进来"
         );

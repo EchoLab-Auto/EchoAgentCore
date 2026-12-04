@@ -1756,13 +1756,36 @@ pub struct WorkspaceFileEntry {
 }
 
 /// 一条会话级 API 覆盖。
+///
+/// ## 为什么有 `origin` 与 `set_at_ms`（2026-12）
+///
+/// 覆盖曾经只是 `{session_id: profile}`，于是三件事分不清：**从未设过**
+/// （继承）、**设成某 profile**、**用户明确选择跟随**。前两者都是"没有键"，
+/// 第三者在用户点「跟随 agent 默认」后也只表现为"没有键"——而工作区对话
+/// 文档里的旧 `api_profile` 会在下一次工作区变更时把它迁回来。字段补上后
+/// 三种状态各自可表达，迁移也有时间戳可判先后。
+///
+/// `set_at_ms` / `origin` 对旧 Core/Panel 是可选字段（`serde(default)`），
+/// 线格式向前兼容。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 pub struct SessionApiOverrideEntry {
     /// 会话 id（含通道前缀，如 `local:tui::local_user`）。
     pub session_id: String,
-    /// profile 名（非空；空覆盖不出现——空 = 无覆盖）。
+    /// profile 名。
+    ///
+    /// **空串 = 用户显式选择「跟随 agent 默认」**（显式继承），与"键不存在"
+    /// （从未设过）不同：后者允许工作区对话文档里的 `api_profile` 迁入，
+    /// 前者禁止任何来源把它复活。Panel 展示上两者都回落到同一层，差别只在
+    /// 迁移与清除的判定。
     pub profile: String,
+    /// 设置时间（epoch 毫秒）。旧文件缺省 = 0；冲突合并时较新的胜。
+    #[serde(default)]
+    pub set_at_ms: i64,
+    /// 出处：`user`（用户在面板/TUI 选择）/ `migrated`（从工作区对话文档
+    /// 迁入）/ 空串（旧数据，无出处）。
+    #[serde(default)]
+    pub origin: String,
 }
 
 /// API profile summary (for TUI list display).

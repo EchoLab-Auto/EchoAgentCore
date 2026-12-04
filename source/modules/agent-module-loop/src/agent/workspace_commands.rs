@@ -61,19 +61,22 @@ impl Agent {
     /// ——它们改的是模块里的 store，事件把变化送回宿主。
     pub(crate) async fn workspace_after_change(&self) {
         if let Some(session) = self.ensure_workspace_channel_for_active() {
-            // 会话级 API 恢复（2026-10 持久化）：激活对话时若该对话有
-            // `api_profile` 覆盖，重建会话级 provider；无覆盖时清除
-            // （避免残留旧覆盖——例如从有覆盖的对话切到无覆盖的）。
+            // 会话级 API：**采纳**对话文档里的覆盖，但绝不因为"文档没值"
+            // 就清除已有覆盖（2026-12 用户报障的根因）。
+            //
+            // 旧实现是无覆盖就 `set_session_provider("")`，于是任何一次工作区
+            // 变更（改目录、保存表单、JSON 导入、甚至刷新触发的回写）都会把
+            // 用户刚设的会话级 API 清掉——表现为"选完刷新又变回默认"。
+            //
+            // 现在的规则是单向的：store 有决定就以 store 为准；store 没有决定
+            // 且文档有值才迁入。三者各自的判定见 `adopt_workspace_api_profile`。
             let session_id = session.id.clone();
             if let Some((_, conv)) = self
                 .workspace_mirror()
                 .and_then(|mirror| mirror.snapshot().active_pair())
             {
-                if let Some(profile) = conv.api_profile.as_deref().filter(|p| !p.is_empty()) {
-                    let _ = self.set_session_provider(&session_id, profile).await;
-                } else {
-                    let _ = self.set_session_provider(&session_id, "").await;
-                }
+                self.adopt_workspace_api_profile(&session_id, conv.api_profile.as_deref())
+                    .await;
             }
             self.emit(BackendEvent::SessionUpdated {
                 session: session.info(String::new(), &self.node_identity()),

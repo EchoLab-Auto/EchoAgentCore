@@ -137,7 +137,11 @@ impl SessionCommandHost for AgentSessionCommandHost {
     fn forget_session_provider(&self, session_id: &str) {
         self.agent.model.session_providers.remove(session_id);
         // 同时清掉持久化意图，避免下一次 resolve/重启惰性恢复旧覆盖。
-        self.agent.model.session_api.clear(session_id);
+        //
+        // `remove` 而不是"显式继承"：这里对应 clear / archive / 删除对话——
+        // 会话生命周期结束，不该再留任何偏好。留着空条目会让重建的同名对话
+        // （`scope_id` 相同）继承上一条的"跟随默认"决定，而它本该是全新会话。
+        self.agent.model.session_api.remove(session_id);
     }
 
     /// 在 clear / archive **动手之前**把目标会话的在途 turn 停下来。

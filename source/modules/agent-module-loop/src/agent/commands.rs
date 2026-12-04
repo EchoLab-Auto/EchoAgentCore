@@ -133,8 +133,19 @@ impl Agent {
 
     /// 会话级 API 覆盖的持久化（2026-10 用户报障修复）：把
     /// `local:workspace:` 通道的覆盖写入对应工作区对话（`profile` = `None`
-    /// 清除）。非工作区会话直接跳过。落盘失败 emit `BackendEvent::Error`
-    /// 带消息（不再静默——存量工作区此前 find 失败导致选择过一会「失效」）。
+    /// 清除）。非工作区会话直接跳过。
+    ///
+    /// ## 谁拥有这份数据（2026-12「单一权威」改造后）
+    ///
+    /// 会话级覆盖的**唯一权威**是 Core 的 `SessionApiStore`
+    /// （`echo-session-api-{persona}.json`）。写进对话文档的 `api_profile`
+    /// 只是给 Panel 的工作区视图 / JSON 编辑 / ProDoc 看的**投影**——读它
+    /// 的地方（`adopt_workspace_api_profile`）只在 store 没有该会话的条目时
+    /// 才采纳，所以这里失败不会改变路由，也不会让选择丢失。
+    ///
+    /// 但**失败必须可见**：旧实现把 `dispatch_raw` 的 `None`（没有模块认领）
+    /// 当"没有 store 就跳过"直接 return，"选完过一会失效"在日志里一片空白，
+    /// 只能靠翻源码定位（2026-12 排障耗时的主要来源）。
     pub(crate) fn persist_session_api_profile(
         self: &std::sync::Arc<Self>,
         session_id: &str,
@@ -160,22 +171,50 @@ impl Agent {
                 "session_id": session_id,
                 "profile": profile,
             });
-            // 回执而不是错误：持久化失败不影响运行期覆盖，也不打断正在跑的
-            // turn（2026-10 作用域普查结论）。`None` = 模块未挂载，静默跳过
-            // （与迁移前"没有 store 就 return"同语义）。
-            if let Some(Err(message)) = host
+            // 三种结果都留痕：`Ok` 记 debug（正常），`Err` 与 `None` 各记一条
+            // warn + Notice。回执而不是错误帧——持久化失败不该冻结该会话的
+            // 流式行（2026-10 作用域普查结论），本次进程的路由仍然生效。
+            match host
                 .dispatch_raw(
                     agent_module_workspace::commands::SET_CONVERSATION_API_PROFILE,
                     payload,
                 )
                 .await
             {
-                agent.emit(BackendEvent::Notice {
-                    team_id: agent.team_id(),
-                    session_id: Some(session_id.clone()),
-                    ok: false,
-                    message: format!("会话 {session_id} API 覆盖持久化失败：{message}"),
-                });
+                Some(Ok(_)) => {
+                    tracing::debug!(
+                        session = %session_id,
+                        "workspace conversation api_profile persisted"
+                    );
+                }
+                Some(Err(message)) => {
+                    tracing::warn!(
+                        session = %session_id,
+                        %message,
+                        "workspace conversation api_profile persist failed"
+                    );
+                    agent.emit(BackendEvent::Notice {
+                        team_id: agent.team_id(),
+                        session_id: Some(session_id.clone()),
+                        ok: false,
+                        message: format!("会话 {session_id} API 覆盖持久化失败：{message}"),
+                    });
+                }
+                None => {
+                    tracing::warn!(
+                        session = %session_id,
+                        command = agent_module_workspace::commands::SET_CONVERSATION_API_PROFILE,
+                        "没有模块认领会话级 API 覆盖的持久化命令（workspace 未挂载？）"
+                    );
+                    agent.emit(BackendEvent::Notice {
+                        team_id: agent.team_id(),
+                        session_id: Some(session_id.clone()),
+                        ok: false,
+                        message: format!(
+                            "会话 {session_id} 的 API 覆盖未能写入工作区对话（workspace 模块未挂载）；本次选择仍对当前进程生效"
+                        ),
+                    });
+                }
             }
         });
     }
