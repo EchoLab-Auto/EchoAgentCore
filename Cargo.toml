@@ -86,7 +86,7 @@ agent-module-subagent = { git = "https://github.com/EchoLab-Auto/agent-module-su
 # Core 只做通用接线）；crate 名保持 agent-module-workspace 不变。
 agent-module-workspace = { git = "https://github.com/EchoLab-Auto/agent-module-workspace", rev = "109e89f" }
 agent-module-management = { package = "agent-module-management", path = "source/modules/agent-module-management" }
-agent-module-panel = { git = "https://github.com/EchoLab-Auto/EchoAgentPanel", rev = "c194a920b6a43308f12e4c96129b5a17ad7a3b5b" }
+agent-module-panel = { git = "https://github.com/EchoLab-Auto/EchoAgentPanel", rev = "a4e6cc386c60b3092e1c2868750fa5891de276e6" }
 agent-module-session = { path = "source/modules/agent-module-session" }
 agent-module-prodoc = { git = "https://github.com/EchoLab-Auto/agent-module-prodoc", branch = "main" }
 agent-module-transcript = { path = "source/modules/agent-module-transcript" }
