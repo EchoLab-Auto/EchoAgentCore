@@ -202,11 +202,12 @@ python3 tools/prodoc_layout.py --verify --from-disk   # 校验磁盘上的现有
 | 文件 | 生成源 | 刷新 |
 | --- | --- | --- |
 | `modules/tool-catalog.md` | `echo-agent::tool::builtin::build_registry` 的真实注册表 | `UPDATE_DOCS=1 cargo test -p echo-agent-core --test doc_catalog` |
+| `modules/*.md` 各篇末尾的「服务与命令」节 | `builtin_modules::catalog_with` 的真实模块目录（每行的 `provides` / `requires` / `handled_commands`） | `UPDATE_DOCS=1 cargo test -p echo-agent-core --bin echo-agent-core` |
 
 约定：
 
 - 文件首行带 `<!-- 自动生成，请勿手改：<源> -->` 注释——看到它就改代码后重跑生成；
-- 门禁在 `source/modules/core/tests/doc_catalog.rs`：**工具目录新鲜度** + **内置模块 id 不许漏**（`BUILTIN_MODULE_IDS` 每项必须出现在 `modules.md`）+ **相对链接可达**（`document/` 全树死链检查）；
+- 门禁分两处：`source/modules/core/tests/doc_catalog.rs` 管**工具目录新鲜度** + **内置模块 id 不许漏**（`BUILTIN_MODULE_IDS` 每项必须出现在 `modules.md`）+ **相对链接可达**（`document/` 全树死链检查）；`source/modules/core/src/doc_module_catalog.rs` 管**各模块文档「服务与命令」节的新鲜度**（该生成器要读 `pub(crate)` 的装配函数，只能住在 bin crate 内——同一 crate 不能既在 `tests/` 里链接 bin 又读到它的私有项）；
 - 生成只覆盖整份文件：想写人工说明就写进相邻的散文文档（如 `tools.md`），不要在生成文件里加章节。
 
 ## 自检与预览

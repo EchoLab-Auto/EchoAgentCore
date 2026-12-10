@@ -60,3 +60,19 @@ unit 名与状态文件布局写在本 crate 里，不上移到宿主。判据�
 - 它**不执行**更新：真正的构建—替换—重启在一个脱离本进程的 oneshot 单元里（否则替换自己的二进制会把执行者一起干掉）
 - 它**不判断**要不要更新：版本比较与触发器在 `update.sh` / 自更新单元里；模块只负责「人点了按钮 → 启动那个单元」和「现在到哪一步了」
 - 失败恢复与回滚见 [部署与自更新](../ops/deploy.md)
+
+<!-- 自动生成：服务与命令 开始（刷新：`UPDATE_DOCS=1 cargo test -p echo-agent-core --bin echo-agent-core`） -->
+
+## 服务与命令
+
+本节由测试从真实模块目录生成（`Module::manifest()` + `Module::handled_commands()`），手改会被覆盖。
+
+| 模块 | 提供 | 硬依赖 | 软依赖 | 认领的管理面命令 |
+| --- | --- | --- | --- | --- |
+| `echo-agent.selfupdate` | — | `echo-agent.host.selfupdate.events` | — | `RequestSelfUpdate`、`RequestSelfUpdateStatus` |
+
+> 空（`—`）= 这一栏没有内容。**服务键**是 `Ctx` 服务表的字符串键（不是模块 id）：硬依赖缺失 = 拒绝挂载，软依赖缺失 = 照常挂载但那一半能力不接线。**命令**是管理面 WebSocket 的 `BackendCommand` 变体名。
+
+`RequestModulesList` / `RestartModule` 是**宿主自管**命令（`HOST_RESERVED_COMMANDS`）：查询与重启模块的能力不能交给被管理的一方，所以它们不出现在任何模块的行里。两者由 `agent-module-loop` 的 `ModuleAdminHost`（`process_commands`）在**命令泵最前面**处理——没有 `team_id`、不读人格状态，也不经过任何 `Agent::apply_command` 分支；数据来源是 `agent-module-host` 的 `ModuleHost::modules_list()` / `restart_module()`。
+
+<!-- 自动生成：服务与命令 结束 -->

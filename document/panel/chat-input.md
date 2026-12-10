@@ -3,7 +3,7 @@ prodoc: true
 id: chat-input
 title: "输入区（ChatComposer）"
 x: 1248
-y: 7392
+y: 7224
 ---
 
 # 输入区（ChatComposer）

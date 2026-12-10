@@ -3,7 +3,7 @@ prodoc: true
 id: index
 title: "EchoAgent 文档总览"
 x: 48
-y: 4158
+y: 4116
 link: ["architecture | 架构总览", "core | Core 后端", "panel | Panel 前端", "protocol | 协议与数据流", "deploy | 部署与自更新", "guide | 开发指南"]
 ---
 

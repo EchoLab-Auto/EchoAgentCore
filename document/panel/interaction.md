@@ -3,7 +3,7 @@ prodoc: true
 id: interaction
 title: "Panel 交互定义"
 x: 648
-y: 6416
+y: 6248
 link: ["settings | 设置视图", "instance-tasks | 实例管理·任务·Shell", "system | 系统反馈", "chat | 会话视图"]
 ---
 

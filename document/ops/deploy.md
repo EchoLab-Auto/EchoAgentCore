@@ -3,7 +3,7 @@ prodoc: true
 id: deploy
 title: "部署与自更新"
 x: 348
-y: 8064
+y: 7896
 ---
 
 # 部署与自更新

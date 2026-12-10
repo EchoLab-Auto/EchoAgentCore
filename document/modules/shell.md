@@ -69,3 +69,19 @@ y: 1512
 - 它**不管**会话存活：进程组回收、孤儿清理、输出分帧都是 `agent-module-shell` 的事，模块只把工具与命令翻译成语义调用
 - 它**不做**权限判定：命令护栏由宿主装配成 `CommandGuard` 传进来；模块不知道也不关心规则内容
 - 与 [工具系统](./tools.md) 的分界：那边写「一次 `bash-exec` 在宿主里怎么走完生命周期」，这边写「这个能力作为一个可插拔单位长什么样」
+
+<!-- 自动生成：服务与命令 开始（刷新：`UPDATE_DOCS=1 cargo test -p echo-agent-core --bin echo-agent-core`） -->
+
+## 服务与命令
+
+本节由测试从真实模块目录生成（`Module::manifest()` + `Module::handled_commands()`），手改会被覆盖。
+
+| 模块 | 提供 | 硬依赖 | 软依赖 | 认领的管理面命令 |
+| --- | --- | --- | --- | --- |
+| `echo-agent.shell` | `shell` | `echo-agent.host.shell`、`tools.builtin` | — | `RequestShellSessions`、`ShellExec`、`ShellStart`、`ShellStop` |
+
+> 空（`—`）= 这一栏没有内容。**服务键**是 `Ctx` 服务表的字符串键（不是模块 id）：硬依赖缺失 = 拒绝挂载，软依赖缺失 = 照常挂载但那一半能力不接线。**命令**是管理面 WebSocket 的 `BackendCommand` 变体名。
+
+`RequestModulesList` / `RestartModule` 是**宿主自管**命令（`HOST_RESERVED_COMMANDS`）：查询与重启模块的能力不能交给被管理的一方，所以它们不出现在任何模块的行里。两者由 `agent-module-loop` 的 `ModuleAdminHost`（`process_commands`）在**命令泵最前面**处理——没有 `team_id`、不读人格状态，也不经过任何 `Agent::apply_command` 分支；数据来源是 `agent-module-host` 的 `ModuleHost::modules_list()` / `restart_module()`。
+
+<!-- 自动生成：服务与命令 结束 -->

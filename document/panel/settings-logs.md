@@ -3,7 +3,7 @@ prodoc: true
 id: settings-logs
 title: "设置 · 日志与系统"
 x: 1248
-y: 6048
+y: 5880
 ---
 
 # 设置 · 日志与系统

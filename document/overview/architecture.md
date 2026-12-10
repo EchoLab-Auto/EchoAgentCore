@@ -88,7 +88,8 @@ graph BT
 | `echo-defs` | Service Definition 层 | 全部词汇与 trait：LLM / 工具 / 技能 / 平台消息 / **模块实例** / 媒体 / 会话事件 / 联邦节点；零实现、零 harness 依赖。模块实例模块（`module_instance`）持有 `ModuleInstance` trait（`tool_specs() -> Vec<ToolSpec>`）/ `InstanceManagement` / `ToolSpec` / `InstanceRegistry` / 状态与错误类型，**平台中立**：没有平台名、没有部署形状——QQ 实现是独立进程模块（独立仓库，stdio 协议，宿主经 `RemoteInstance` 接入） |
 | `echo-context` **（框架仓）** | 机制层 | `Ctx` 服务定位、`EventBus` 类型化事件、`Disposer` 可逆注册、`ScopedRegistry`。**零全局态**：不持有进程级单例表——需要共享状态的调用方经 `Ctx` 显式注入 |
 | `echo-session` | 事件溯源会话 | `SessionEvent` 事件集（含模型不可见的推理事件）、`EventLog` append-only 持久化、`derive_messages` 投影、**按会话切片投影**（append 的重投影代价只与本次会话相关）、compaction、`SessionHeader`、v1-v4 兼容迁移。**词汇层**：只导出类型与纯函数，实例与生命周期在 `agent-module-session` |
-| `agent-module-loop` | Agent 循环驱动 | `TurnRunner` turn/step 状态机、`ToolPipeline` 工具执行管道；会话内 FIFO 串行准入（每会话一条时间线）见 [Agent 循环](../core/agent-loop.md) |
+| `agent-module-host` | **模块宿主**（2026-11 从 `agent-module-loop` 拆出） | 模块注册表 + 挂载计划（`modules.toml` 的行序 / 服务依赖拓扑排序 / kernel 不可禁用）、**人格作用域**（每 persona 一层独立 `Ctx` + 独立注册表）、模块事件回流、命令按作用域分发、子进程模块生命周期控制面、`BUILTIN_MODULE_IDS` / `HOST_RESERVED_COMMANDS` 两张宿主词汇表。**它不认识 `Agent`**：人格身份是令牌 `PersonaKey`（同令牌 = 同一实例，换令牌 = 作用域重建），适配器注册是回调 `PersonaHostProvider`（由持有 `Arc<Agent>` 的那一层注入）——两条接缝都是为了断掉"宿主 ↔ Agent 互相持有"的环 |
+| `agent-module-loop` | Agent 循环驱动 | `TurnRunner` turn/step 状态机、`ToolPipeline` 工具执行管道；会话内 FIFO 串行准入（每会话一条时间线）见 [Agent 循环](../core/agent-loop.md)。**模块宿主不在本 crate 了**（2026-11 拆出 `agent-module-host`）；`agent_module_loop::modules` 保留为 re-export，路径兼容 |
 | `agent-module-management` | 线契约 | `BackendCommand`/`BackendEvent`/bridge（事件帧带扇出序号，供消费方校验事件流连续性）。另含显示文本工具 `timeline_text`（定时信封解析 / 单行折叠 / 工具概要截断，供实时投影与派生两条路径共用）。Panel 的 Rust 中继对它**零依赖**（不解析负载、按原文转发），TS 前端以 `web/src/protocol.ts` 手写镜像 |
 | `agent-module-provider-llm` | 内置模块：LLM provider（Phase 3 ①） | provider 工厂（OpenAI 兼容 / Anthropic Messages / Ollama，含 DeepSeek `/anthropic` 自动路由、Kimi base_url 归一、OpenCode Go/Zen 会话头注入）+ 计量装饰器（`UsageRecorder` 出口）+ 脱敏装饰器；**API 设置面策略**：池规则（`admin`）、18 条命令域（`commands`）、探针配置解析 / `core.toml` agent 表补丁 / `ApiConfigUpdated` 事件装配 / 「测试 API」全流程（`api_admin`）；**供应商通道能力表**（`channels`：每条通道读哪些字段、能不能查余额——经 `ApiChannels` 事件下发，面板只渲染，见 [前后端职责边界](../dev/frontend-boundary.md)） |
 | `agent-module-skills` | 内置模块：技能目录（Phase 3 ③） | `SkillRegistry`（递归发现 + 多目录分层合并 + 热重载状态）、SKILL.md frontmatter 解析、Git 来源安装与 `.sources.json`；模块 id 归一走 `echo_defs::module_id` |
@@ -120,6 +121,7 @@ graph BT
 - **`ModuleInstance` trait 在 `echo-defs`**（`echo_defs::module_instance`；`InstanceError` / `InstanceInfo` / `InstanceConnectionState` / `InstanceManagement` 同）；**协议侧贡献类型 `ToolContribution` / `InstanceContribution` 在 `echo-module-api`**，两者由 `echo-module-adapter` 桥接
 - **`echo-config` 只做 TOML 原子读改写**，不认识任何配置段的语义（旧 `echo-adapter` crate 已删除，其注册表并入 `echo-defs::module_instance`）
 - **入站过滤与平台细节都在实例模块进程内**：宿主侧不持有过滤管道、不认识平台名
+- **`echo-module-host` 与 `agent-module-host` 不是一回事**：前者（框架仓）管子进程**怎么活**（传输 / supervisor / 崩溃重启），后者（本仓）管模块**挂到哪一层、命令归谁**
 
 **依赖白名单的单一真值是 `scripts/deps-policy.txt`**（`scripts/check-deps.sh` 与 `source/modules/core/tests/module_dependency_direction.rs` 双门禁共读，新增 crate 未登记即 fail-closed）；扩展模块只依赖定义层。旧 crate（`echo-agent` / `agent-module-management`）re-export `echo_defs` 类型，保持 `echo_agent::…` 等路径兼容。
 
@@ -193,6 +195,17 @@ agent-module-provider-llm/src/providers/
 入站图片（平台消息图、面板上传图）**落盘为媒体文件，链路上只传引用**：`~/.local/share/echo-agent-core/media/`（`$ECHO_MEDIA_DIR` 可覆盖），引用为 `/media/<id>`（Panel 后端同源提供，浏览器懒加载 + 强缓存）。发往 LLM 前在投影出口把引用还原为 data URI——模型侧与内嵌时代无差别。细节见 [多模态输入](../core/multimodal.md)。
 
 ### 命令分发
+
+**分层顺序**（命令泵里自上而下，命中即停）：
+
+| 层 | 处理者 | 判据 |
+|---|---|---|
+| 模块自我管理面 | `ModuleAdminHost`（`agent-module-loop::process_commands`） | `HOST_RESERVED_COMMANDS`：`RequestModulesList` / `RestartModule`。**排在所有 `Agent` 路由之前**——它们没有 `team_id`、不读人格状态，也不依赖人格管理器就绪（面板一连上就会问清单） |
+| 进程级命令 | `ProcessCommandHost`（同模块） | 人格增删改（`SaveTeam` / `DeleteTeam` / `ToggleTeam`）、`RenameApi`、`InvokeService`——都属于"进程"而不是"某个人格" |
+| 模块命令域 | 各模块的 `handle_command` | 模块在 `with_commands(...)` 里声明过；命中即由模块处理，未装/被禁用则继续下落 |
+| 人格命令 | `Agent::apply_command` 的内置 match | 剩下的会话 / 聊天 / 控制类命令，按 `team_id` 路由到目标人格 |
+
+后两层的关系写在 `agent-module-loop::process_commands` 的模块文档里：**模块排在人之前**，因为"某个命令域归某个模块"是注册关系，模块被禁用时命令自然回落到内置分支——这就是我们要的"命令域归模块"。
 
 `BackendCommand` 是封闭枚举；**命令扩展只有一条路径**：写一个模块、用 `Contribution::Command` 声明它认领的命令名（工具域在 `agent-module-tools`、Shell 域在 `agent-module-shell`、模块实例域在 `agent-module-tools::instance_commands`、联邦域在 `agent-module-federation`、自更新域在 `agent-module-self-update`）。此前另有一套 `CommandRegistry` + `CommandHandler`（按注册顺序问「谁认领」），在模块命令域落地后已删除。宿主保留面（自管理 / 会话写 / turn 控制）仍在主分发器的 match 里加分支；平台专属动作走 `InvokeInstanceOp{instance, method, payload}` 透传给模块，**不新增变体**。
 

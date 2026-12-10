@@ -3,7 +3,7 @@ prodoc: true
 id: instance-tasks
 title: "Panel 实例管理 · 任务 · Shell"
 x: 948
-y: 6216
+y: 6048
 ---
 
 # Panel 实例管理 · 任务 · Shell

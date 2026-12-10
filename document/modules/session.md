@@ -62,3 +62,19 @@ echo-agent（宿主） ──依赖──► agent-module-session
 - 它**不做**摘要生成本身：压缩要调 LLM，那是宿主侧的编排（`agent-module-loop` 的 `compaction` 模块提供策略），本模块只负责「压缩这件事被触发时，trunk 怎么变」
 - 它**不定义**事件词汇：`SessionEvent` 在 `echo-defs` / `echo-session`，本模块是这些词汇的**宿主实现**而不是定义者
 - 显示面（时间线怎么投影、字段怎么映射）归 [显示层模块](./transcript.md)，不在这里
+
+<!-- 自动生成：服务与命令 开始（刷新：`UPDATE_DOCS=1 cargo test -p echo-agent-core --bin echo-agent-core`） -->
+
+## 服务与命令
+
+本节由测试从真实模块目录生成（`Module::manifest()` + `Module::handled_commands()`），手改会被覆盖。
+
+| 模块 | 提供 | 硬依赖 | 软依赖 | 认领的管理面命令 |
+| --- | --- | --- | --- | --- |
+| `echo-agent.session` | `echo-agent.session.factory` | `echo-agent.host.session_commands` | — | `ArchiveHistory`、`ClearHistory`、`CompactHistory` |
+
+> 空（`—`）= 这一栏没有内容。**服务键**是 `Ctx` 服务表的字符串键（不是模块 id）：硬依赖缺失 = 拒绝挂载，软依赖缺失 = 照常挂载但那一半能力不接线。**命令**是管理面 WebSocket 的 `BackendCommand` 变体名。
+
+`RequestModulesList` / `RestartModule` 是**宿主自管**命令（`HOST_RESERVED_COMMANDS`）：查询与重启模块的能力不能交给被管理的一方，所以它们不出现在任何模块的行里。两者由 `agent-module-loop` 的 `ModuleAdminHost`（`process_commands`）在**命令泵最前面**处理——没有 `team_id`、不读人格状态，也不经过任何 `Agent::apply_command` 分支；数据来源是 `agent-module-host` 的 `ModuleHost::modules_list()` / `restart_module()`。
+
+<!-- 自动生成：服务与命令 结束 -->

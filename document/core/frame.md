@@ -45,8 +45,21 @@ link: ["agents | 多 Agent 与会话", "memory | 会话记忆", "multimodal | �
 
 ## 模块宿主
 
+**宿主住在独立 crate `agent-module-host`（2026-11 从 `agent-module-loop` 拆出）**。搬家的理由不是"文件太长"，而是 crate 名字与内容长期不符：那个 crate 叫 loop，实际装着全进程共用的模块宿主（2771 行 `modules.rs` + 241 行 `scope.rs`），真正与循环和 Agent 有关的代码只有约 1500 行。读者想知道"`RequestModulesList` 为什么在 loop 里"，唯一的答案是"因为宿主在那儿，而宿主与 Agent 互相持有"。
+
+拆开时断掉了那条反向依赖。宿主不再认识 `Agent`，两条接缝替代它：
+
+| 宿主需要什么 | 由谁给 | 长什么样 |
+|---|---|---|
+| 这一层还是当前那个人格建的吗 | 持有 `Arc<Agent>` 的那一层 | `PersonaKey` 令牌——指针相等即同一实例，换令牌即重建作用域 |
+| 这一层的人格适配器怎么注册 | 同上（`AgentBuilder` 在 `Arc::new(agent)` 之后自动注入） | `PersonaHostProvider` 回调，返回 `Disposer` 由宿主保管到本层销毁 |
+
+于是依赖方向是 `agent-module-loop → agent-module-host`，单向。
+
+其余约定不变：
+
 - 契约：`Module` trait（生命周期钩子）+ `ModuleManifest`（id / name / version / **kind** / entry）。`kind` 是**开放字符串标签**，词汇表归宿主所有——框架只透传、从不按它分支决策；宿主侧「哪些模块按实例模块处理」的唯一真值是 `modules::INSTANCE_MODULE_KIND`（`"instance"`，线上旧名 `adapter`）
-- `mount` 返回 disposer；`register_and_mount` 注册并按启用态挂载；宿主为**进程级单例**（全体人格共享）
+- `mount` 返回 disposer；`register_and_mount` 注册并按启用态挂载；宿主为**进程级单例**（全体人格共享），**人格作用域**是它在每 persona 上派生的子层（独立 `Ctx` + 独立注册表，`kind = tool/skill/provider` 的模块挂进去）
 - 门控：全局启用 ∧ persona 白名单（`Agent::apply_capabilities` 逐人格计算）
 - 热重载：数据类模块（技能/工具/清单）秒级热重载；代码类模块经原子二进制替换 + 进程重启生效
 - 两种装载方式：**内联**（编译期、性能零开销、随二进制更新）与**外部进程**（独立二进制 / 任意语言、stdio 帧协议、崩溃自动重启、`modules.toml` 装载）。`modules.toml` 同时是**内置模块**的组合表——`kind = "builtin"` 的行决定内置模块的集合、顺序与启用态（未提到的照旧挂载）——协议与 SDK 见 [模块开发指南](../modules/module-authoring.md)

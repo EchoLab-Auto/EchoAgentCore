@@ -3,7 +3,7 @@ prodoc: true
 id: modules
 title: "模块化设计"
 x: 648
-y: 2688
+y: 2604
 link: ["kernel | 运行地基", "tools | 工具集", "shell | Shell 会话", "workspace | 工作区", "prodoc | 文档群", "subagent | Subagent", "skills | 技能目录", "provider-llm | LLM Provider", "loop | 循环", "sanitize | 脱敏", "session | 会话", "transcript | 显示层", "management-panel | 管理面", "panel-service | 面板服务", "federation | 联邦", "selfupdate | 自更新", "proxy | 出口代理", "module-authoring | 模块开发"]
 ---
 
@@ -13,7 +13,7 @@ link: ["kernel | 运行地基", "tools | 工具集", "shell | Shell 会话", "wo
 
 ## 设计原则
 
-模块化是 Core 的组合方式：每个内置模块以 `ModuleManifest` 注册进 `ModuleHost`（目录在组合根 `source/modules/core/src/builtin_modules.rs`，模块 id 常量在 `source/modules/agent-module-loop/src/modules.rs`），可启用/禁用/热加载，且纳入 persona 能力白名单语义。
+模块化是 Core 的组合方式：每个内置模块以 `ModuleManifest` 注册进 `ModuleHost`（目录在组合根 `source/modules/core/src/builtin_modules.rs`，模块 id 常量在 `source/modules/agent-module-host/src/lib.rs`），可启用/禁用/热加载，且纳入 persona 能力白名单语义。
 
 1. **一切皆模块**：LLM provider、TurnRunner、工具、技能、模块实例、编排、management server 均为模块，无特权核心模块
 2. 模块 = manifest + 生命周期钩子；注册是可逆副作用（disposer）
@@ -128,6 +128,8 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
    （进程内 / 未标注 / 未观测），不要把缺字段读成具体结论。
 
 ## 内置模块清单
+
+**这张表只回答"有哪些模块、各干什么"**。某个模块**提供了哪些服务键、认领了哪些管理面命令**，写在它自己那篇文档末尾的「服务与命令」一节——那节由测试从真实模块目录生成，与二进制里的事实逐字对应（刷新：`UPDATE_DOCS=1 cargo test -p echo-agent-core --bin echo-agent-core`）。
 
 | 模块（id 即文档链接） | kind | 运行形态 | 一句话 |
 | --- | --- | --- | --- |

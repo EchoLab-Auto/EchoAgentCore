@@ -3,7 +3,7 @@ prodoc: true
 id: module-authoring
 title: "模块开发指南"
 x: 948
-y: 4200
+y: 4032
 ---
 
 # 模块开发指南（进程外 / 进程内）
@@ -314,6 +314,8 @@ pub fn module(version: &str) -> std::sync::Arc<dyn echo_module::Module> {
 
 **文本块**注意两点：`key` 要带模块前缀（去重与覆盖按它算）；`order` 只影响块在提示词里的先后，小的在前。
 
+这张表上的四样东西（命令域 / 提供与依赖的服务键）最终都会印在**你自己那篇模块文档末尾的「服务与命令」一节**——那节由测试从真实目录生成，**你声明了什么，别人就在那里查得到**。反过来说——新增命令却忘了 `with_commands`，文档里查不到、命令泵也不会分发给你（模块开发最常见的一次"我明明写了却没生效"）。
+
 ### 依赖语义：`requires` vs `optional_requires`
 
 | 声明 | 缺失后果 | 参与拓扑排序 | 参与启动就绪判定 |
@@ -362,7 +364,7 @@ fn mount(mctx: &echo_module::MountContext) -> echo_module::ModuleMountResult {
 三步，缺一不可：
 
 1. **进目录**：组合根 `source/modules/core/src/builtin_modules.rs` 里 `push_module(&mut catalog, your_crate::module(version))?`；
-2. **进 `BUILTIN_MODULE_IDS`**（`agent-module-loop/src/modules.rs`）：更新器校验、文档门禁与"内置还是外部"的判定都读它，漏登记会让三处校验静默变弱；
+2. **进 `BUILTIN_MODULE_IDS`**（`agent-module-host/src/lib.rs`）：更新器校验、文档门禁与"内置还是外部"的判定都读它，漏登记会让三处校验静默变弱；
 3. **进文档**：`document/modules/modules.md` 的内置模块表要有一行（`doc_catalog` 门禁会比对数量与 id）。
 
 挂载层级由 `module.toml` 的 `kind` 决定（见「同一个文件也管内置模块」）：`tool` / `skill` / `provider` 每人格一份，其余进程级单例。**选错这一栏的典型症状是"监听端口被开了 N 次"或"第一个人格的适配器被第二个人格顶掉"**。

@@ -18,6 +18,13 @@ mod agent_supervisor;
 mod builtin_modules;
 mod config;
 mod deployment;
+/// 模块能力目录的生成与门禁（各模块文档末尾的「服务与命令」节）。
+///
+/// 住在 crate 内而不是 `tests/`：它要读 `builtin_modules::catalog_with`，
+/// 那是组合根内部知识（`pub(crate)`），且本 crate 是 bin-only（无 `lib.rs`），
+/// 集成测试链接不到。理由详见该文件文档。
+#[cfg(test)]
+mod doc_module_catalog;
 mod federation_admin_host;
 mod federation_import;
 mod federation_rt;

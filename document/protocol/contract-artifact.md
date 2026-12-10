@@ -3,7 +3,7 @@ prodoc: true
 id: protocol-contract-artifact
 title: "管理面契约归档"
 x: 648
-y: 7896
+y: 7728
 ---
 
 # 管理面契约归档

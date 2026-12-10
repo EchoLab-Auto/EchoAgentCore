@@ -3,7 +3,7 @@ prodoc: true
 id: settings-cores
 title: "设置 · Core 与联邦"
 x: 1248
-y: 5880
+y: 5712
 ---
 
 # 设置 · Core 与联邦

@@ -70,3 +70,13 @@ agent-module-sanitize::build(&spec)          →  Arc<dyn Redactor>
 
 - 算法、卡口清单、威胁模型、运维排查：[敏感信息隔离](../core/security-redaction.md)
 - 模块体系的通用语义（来源 / 运行形态 / 门控）：[模块化设计](./modules.md)
+
+<!-- 自动生成：服务与命令 开始（刷新：`UPDATE_DOCS=1 cargo test -p echo-agent-core --bin echo-agent-core`） -->
+
+## 服务与命令
+
+`echo-agent.security.sanitize`只声明身份：不提供也不消费任何服务键，不认领任何管理面命令。
+
+`RequestModulesList` / `RestartModule` 是**宿主自管**命令（`HOST_RESERVED_COMMANDS`）：查询与重启模块的能力不能交给被管理的一方，所以它们不出现在任何模块的行里。两者由 `agent-module-loop` 的 `ModuleAdminHost`（`process_commands`）在**命令泵最前面**处理——没有 `team_id`、不读人格状态，也不经过任何 `Agent::apply_command` 分支；数据来源是 `agent-module-host` 的 `ModuleHost::modules_list()` / `restart_module()`。
+
+<!-- 自动生成：服务与命令 结束 -->

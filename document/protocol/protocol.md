@@ -3,7 +3,7 @@ prodoc: true
 id: protocol
 title: "协议与数据流"
 x: 348
-y: 7896
+y: 7728
 link: ["protocol-contract-artifact | 管理面契约归档"]
 ---
 
@@ -197,6 +197,8 @@ Core → Panel 的每条事件帧带一个**顶层** `seq` 字段（`SequencedEv
 ### 完整变体清单
 
 按功能域列出全部 `BackendCommand` 变体（载荷字段见 `source/modules/echo-protocol/src/command.rs`）：
+
+**这张表说"有哪些变体"，不说"谁处理"。** 每条命令的归属（哪个模块 `handle_command` 认领、哪几条是宿主自管不许模块碰）写在**各模块文档末尾的「服务与命令」一节**（[模块化设计](../modules/modules.md)的表可跳到对应模块）：那几节从真实模块目录生成，新增命令挂错了模块会当场显形。
 
 | 域 | 变体 |
 |---|---|

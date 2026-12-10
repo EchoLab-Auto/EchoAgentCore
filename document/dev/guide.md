@@ -3,7 +3,7 @@ prodoc: true
 id: guide
 title: "开发指南"
 x: 348
-y: 8316
+y: 8232
 link: ["frontend-boundary | 前后端职责边界", "testing | 测试策略", "documentation-guide | 文档规范"]
 ---
 
@@ -42,6 +42,7 @@ EchoAgentCore/
 │       ├── echo-session/      # kernel：事件溯源会话机制
 │       ├── agent-module-tools/         # kernel：工具注册与执行机制
 │       ├── agent-module-shell/        # kernel：持久 Shell 会话机制
+│       ├── agent-module-host/         # kernel：模块宿主（注册表 / 挂载计划 / 人格作用域 / 命令分发）
 │       ├── agent-module-loop/         # kernel：TurnRunner + ToolPipeline
 │       ├── agent-module-federation/   # kernel：Core↔Core 链路与帧协议
 │       ├── echo-module-adapter/    # 协议贡献 → 领域 trait
@@ -140,7 +141,7 @@ cargo test -p echo-agent
 - **依赖方向门禁**（单一真值 `scripts/deps-policy.txt`，双门禁共读）：`scripts/check-deps.sh`（CI `deps-lint` job）+ `source/modules/core/tests/module_dependency_direction.rs`（随 `cargo test` 跑）。每个 crate 一行**完整白名单**（不是增量），新增 crate 未登记即 fail-closed；`echo-agent` 只允许出现在 `modules/core/`（组合根）；方向只向下（定义层 → 机制层 → 模块层 → 宿主 → 组合根）
 - **平台无关门禁**（`source/modules/core/tests/platform_agnostic.rs`）：机制层 / 模块层（除 `echo-agent`、`echo-test-utils` 与 `core`）的 `.rs` 去掉注释与测试代码后不得出现平台名——「新增平台 = 写实例模块、框架侧零改动」靠它守着
 - **无全局态门禁**（`source/modules/core/tests/no_global_state.rs`）：全 source 扫 `static` + `OnceLock`/`LazyLock`，白名单只有 `echo-context/kernel.rs`（相等断言，只减不增）
-- **文档门禁**（`source/modules/core/tests/doc_catalog.rs`）：工具目录新鲜度（`UPDATE_DOCS=1` 重新生成）+ 内置模块 id 不许漏 + `document/` 全树死链检查
+- **文档门禁**：`source/modules/core/tests/doc_catalog.rs` 管工具目录新鲜度（`UPDATE_DOCS=1` 重新生成）+ 内置模块 id 不许漏 + `document/` 全树死链检查；`source/modules/core/src/doc_module_catalog.rs` 管各模块文档「服务与命令」节的新鲜度（`UPDATE_DOCS=1 cargo test -p echo-agent-core --bin echo-agent-core`）
 - **config 模板测试**（`source/modules/core/tests/config_template.rs`）：`config/echo-agent-core.toml` 必须是合法 TOML 且含运行时依赖的 section，防模板漂移；并入 `cargo test`
 - **前端职责边界门禁**（`web/src/__tests__/panel-renders-only.test.ts`，Panel 仓）：非测试源码里出现 `provider === '…'`、`.includes('…​.com')` 或 `api-providers.ts` 里的具名通道条目即失败——拦「把能力知识抄回前端」，判据见 [前后端职责边界](./frontend-boundary.md)
 - **跨仓库清单同步**（人工核对 + 测试守护）：新增/移除模块时——Core `BUILTIN_MODULE_IDS`（与 catalog 双向相等，测试守着）、更新器 `expected_ids`、Panel `PACKAGE_DISPLAY_NAMES`（**门控清单已删除**：按 `kind` 派生后由 Core 下发，见 `modules/scope.rs`）；新增**模块类型**（`ModuleKind`）时 Core `as_str` wire 名与 Panel `MODULE_KIND_LABELS` 同改；协议新增命令/事件时 agent-module-management ⇄ `web/src/protocol.ts` 同改。守护测试：`capabilities.test.ts`（Panel 清单对齐）、`instance_manifests.rs` 的单测（Core `BUILTIN_MODULE_IDS` + 实例前缀 ⇄ 更新器 `expected_ids`；曾因 `orchestration` 移除后清单残留、每次更新误报缺 manifest 而补齐）、`update.sh` 模块感知校验（安装后核对二进制）、`protocol-sync.test.ts`（Panel 协议镜像：事件 reduce⊆union、联邦命令存在性快照、unit 命令字符串形态、禁止 `as unknown as` 双重断言绕过——补齐联邦 4 命令后归零）。详见 [模块化设计](../modules/modules.md)「新增包维度门控模块时的同步清单」

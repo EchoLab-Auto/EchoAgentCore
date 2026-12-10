@@ -3,7 +3,7 @@ prodoc: true
 id: chat-messages
 title: "会话消息区"
 x: 1248
-y: 6846
+y: 6678
 link: ["chat-list | 列表与滚动", "chat-history | 历史与实时窗口", "chat-timeline | 时序与动画", "chat-work | 工作行"]
 ---
 

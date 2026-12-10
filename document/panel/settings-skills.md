@@ -3,7 +3,7 @@ prodoc: true
 id: settings-skills
 title: "设置 · 技能"
 x: 1248
-y: 5208
+y: 5040
 ---
 
 # 设置 · 技能

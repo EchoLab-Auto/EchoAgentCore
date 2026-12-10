@@ -3,7 +3,7 @@ prodoc: true
 id: chat
 title: "Panel 会话视图"
 x: 948
-y: 7287
+y: 7119
 link: ["chat-messages | 消息区", "chat-input | 输入区", "chat-entry | 入口行", "chat-rail | 双侧边栏"]
 ---
 

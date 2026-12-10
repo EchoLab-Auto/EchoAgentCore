@@ -300,3 +300,19 @@ data_dir = "/home/me/.local/share/echo-agent-core/checklists"
 
 - `run_sudo`（人机交互 sudo 授权）、`present_menu`（人机交互选单）、`framework_update`（受控自更新）三个内置工具及其全部配套（broker、协议事件、配置段 `[agent.sudo]` / `[agent.self_update]`、Panel 弹窗/选单卡片）已废弃移除
 - 现状：提权执行与面板选单不再提供；自更新改经受管更新器（`update.sh` / `echo-agent-core-update.service`）执行，见 [部署与自更新](../ops/deploy.md)
+
+<!-- 自动生成：服务与命令 开始（刷新：`UPDATE_DOCS=1 cargo test -p echo-agent-core --bin echo-agent-core`） -->
+
+## 服务与命令
+
+本节由测试从真实模块目录生成（`Module::manifest()` + `Module::handled_commands()`），手改会被覆盖。
+
+| 模块 | 提供 | 硬依赖 | 软依赖 | 认领的管理面命令 |
+| --- | --- | --- | --- | --- |
+| `echo-agent.tools.builtin` | `tools.builtin` | `echo-agent.host.tools.instance`、`echo-agent.host.tools.registry`、`loop` | — | `InvokeInstanceOp`、`RequestInstanceStatus`、`RequestToolsList`、`RestartInstance`、`StartAllInstances`、`StartInstance`、`StopAllInstances`、`StopInstance`、`ToggleTool` |
+
+> 空（`—`）= 这一栏没有内容。**服务键**是 `Ctx` 服务表的字符串键（不是模块 id）：硬依赖缺失 = 拒绝挂载，软依赖缺失 = 照常挂载但那一半能力不接线。**命令**是管理面 WebSocket 的 `BackendCommand` 变体名。
+
+`RequestModulesList` / `RestartModule` 是**宿主自管**命令（`HOST_RESERVED_COMMANDS`）：查询与重启模块的能力不能交给被管理的一方，所以它们不出现在任何模块的行里。两者由 `agent-module-loop` 的 `ModuleAdminHost`（`process_commands`）在**命令泵最前面**处理——没有 `team_id`、不读人格状态，也不经过任何 `Agent::apply_command` 分支；数据来源是 `agent-module-host` 的 `ModuleHost::modules_list()` / `restart_module()`。
+
+<!-- 自动生成：服务与命令 结束 -->
