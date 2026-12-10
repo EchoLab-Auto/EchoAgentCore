@@ -39,9 +39,11 @@ pub fn proxy_lookup_from_ctx(ctx: &Arc<echo_context::Ctx>) -> ProxyLookup {
     let ctx = Arc::clone(ctx);
     Arc::new(move || {
         use echo_context::ServiceKey;
-        ctx.service(&ServiceKey::<Arc<dyn echo_defs::proxy::ProxyUrlSource>>::new(
-            echo_defs::proxy::PROXY_URL_SERVICE_KEY,
-        ))
+        ctx.service(
+            &ServiceKey::<Arc<dyn echo_defs::proxy::ProxyUrlSource>>::new(
+                echo_defs::proxy::PROXY_URL_SERVICE_KEY,
+            ),
+        )
         .and_then(|source| source.url())
     })
 }

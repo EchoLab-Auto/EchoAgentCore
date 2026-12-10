@@ -562,9 +562,9 @@ mod tests {
             api_key: "sk".into(),
             thinking: ThinkingMode::Disabled,
             reasoning_effort: ReasoningEffort::High,
-        
-                proxy_mode: echo_defs::proxy::ProxyMode::default(),
-            });
+
+            proxy_mode: echo_defs::proxy::ProxyMode::default(),
+        });
         cfg.active_api = "p".into();
         cfg.apply_active_profile();
         assert_eq!(cfg.provider, "deepseek");

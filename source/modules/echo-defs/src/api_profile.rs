@@ -121,6 +121,13 @@ pub struct PoolSnapshot {
     pub default_provider: String,
     /// 顶层默认 model。
     pub default_model: String,
+    /// 顶层默认 base_url。
+    ///
+    /// 为什么它也进快照（2026-12）：`ApiConfigUpdated` 要还原"这台 Core 的全局
+    /// 顶层配置"，而 provider / base_url 是**成对**生效的——只还原 provider 不还原
+    /// 端点，事件里就会出现「openai-chatgpt + api.deepseek.com」这种不存在的组合
+    /// （本机真实配置里就有这条，Panel 只能照着显示）。
+    pub default_base_url: String,
     /// 顶层默认是否已配置 api_key（仅布尔，不回显明文）。
     pub default_key_set: bool,
 }
@@ -160,6 +167,7 @@ pub fn parse_pool(document: &toml::Value) -> Result<PoolSnapshot, String> {
         active_api: get_str("active_api"),
         default_provider: get_str("provider"),
         default_model: get_str("model"),
+        default_base_url: get_str("base_url"),
         default_key_set: key_set("api_key"),
     })
 }

@@ -69,6 +69,13 @@ pub struct ModelService {
     pub(crate) session_api: crate::agent::session_api_store::SessionApiStore,
     /// 余额快照查询互斥（周期任务与手动「查余额」共用，防重复采样）。
     pub(crate) balance_snapshot_lock: tokio::sync::Mutex<()>,
+    /// 会话级覆盖**构建失败**过的会话（进程内去重）。
+    ///
+    /// 用途只有一件事：`ensure_session_override` 现在**不再**在失败时删除
+    /// 持久化条目（旧行为会把一次暂时性故障变成"用户的选择永久消失"），
+    /// 于是每次用到该会话都会重试一次——没有这层去重，同一条 warn 会按 turn
+    /// 刷屏。构建成功即移除（下次失败还能再报一次）。
+    pub(crate) session_override_failures: DashMap<String, ()>,
 }
 
 impl ModelService {
@@ -84,6 +91,7 @@ impl ModelService {
             session_provider_locks: DashMap::new(),
             session_api: crate::agent::session_api_store::SessionApiStore::in_memory(),
             balance_snapshot_lock: tokio::sync::Mutex::new(()),
+            session_override_failures: DashMap::new(),
         }
     }
 

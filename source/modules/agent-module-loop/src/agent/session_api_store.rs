@@ -480,10 +480,7 @@ impl SessionApiStore {
                     let adopted: Vec<String> = previous
                         .overrides
                         .keys()
-                        .filter(|key| {
-                            !entries.contains_key(*key)
-                                && !tombstones.contains_key(*key)
-                        })
+                        .filter(|key| !entries.contains_key(*key) && !tombstones.contains_key(*key))
                         .cloned()
                         .collect();
                     if !adopted.is_empty() {
@@ -644,7 +641,6 @@ pub fn merge_overrides(
     merged.into_values().map(|(_, entry)| entry).collect()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,7 +698,10 @@ mod tests {
             2,
             "两个实例的条目都要在（盘上合并，不是整片重写）：{snapshot:?}"
         );
-        assert_eq!(reopened.profile("local:tui::u").as_deref(), Some("opencode"));
+        assert_eq!(
+            reopened.profile("local:tui::u").as_deref(),
+            Some("opencode")
+        );
         assert_eq!(
             reopened.profile("local:workspace:ws::u").as_deref(),
             Some("deepseek")
@@ -734,8 +733,11 @@ mod tests {
     fn reads_v1_file_format() {
         let path = temp_path("v1");
         let _ = std::fs::remove_file(&path);
-        std::fs::write(&path, br#"{"local:tui::u":"kimi","local:workspace:ws::u":"opencode"}"#)
-            .unwrap();
+        std::fs::write(
+            &path,
+            br#"{"local:tui::u":"kimi","local:workspace:ws::u":"opencode"}"#,
+        )
+        .unwrap();
         let store = SessionApiStore::open(&path);
         assert_eq!(store.profile("local:tui::u").as_deref(), Some("kimi"));
         assert_eq!(
@@ -748,7 +750,10 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"schema_version\""), "写回必须是 v2 格式");
         let reopened = SessionApiStore::open(&path);
-        assert_eq!(reopened.profile("local:workspace:ws::u").as_deref(), Some("opencode"));
+        assert_eq!(
+            reopened.profile("local:workspace:ws::u").as_deref(),
+            Some("opencode")
+        );
         let _ = std::fs::remove_file(&path);
     }
 

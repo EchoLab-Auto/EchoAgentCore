@@ -54,6 +54,69 @@ pub(crate) fn resolve_effective_api(
     (cfg, key)
 }
 
+/// `ApiConfigUpdated` / `ApiProfilesUpdated` 的**全局口径**：把"某个 agent 的
+/// 配置快照"还原成"这台 Core 的全局供应商配置"。
+///
+/// ## 为什么必须还原（2026-12 用户报障）
+///
+/// 这两个事件由**任意人格**发出（会话级 API 变更、persona 配置保存、切换
+/// provider 都走到 `emit_api_config`），而 `AgentConfig` 的顶层 API 字段在
+/// `apply_persona_api` / `rebuild_provider` 之后装的是**该 persona 的生效值**。
+/// 直接把这份快照塞进事件会得到"没有归属标识、数值属于某个人格"的一帧，而
+/// Panel 的 `state.api` 是**设置页的全局视图**：
+///
+/// ```text
+/// 用户设置页选中 Profile「openai」
+///   → 在 base 会话里改一次 API（base 的 persona_api = "deepseek"）
+///   → base 发出的 ApiConfigUpdated: active_api=openai, provider=deepseek
+///   → 设置页显示「当前：deepseek / deepseek-v4-flash · Profile「openai」」
+///   → 用户结论："刷新就自动切回默认 deepseek 了"（其实配置一个字节都没动）
+/// ```
+///
+/// 实测同一台 Core 上两种视角并存：`RequestState` 快照（根 agent，无 persona
+/// 引用）给的是正确的全局值，而 persona 触发的回推给的是 persona 值——同一
+/// 事件类型两种语义，面板无从分辨。
+///
+/// ## 口径
+///
+/// ```text
+/// 池        ← store 快照（core.toml，唯一真值）
+/// 全局激活项 ← store 快照
+/// 顶层默认   ← store 快照（provider / model / base_url 三个一起）
+/// 生效值    ← 上面三项经 apply_active_profile 解析（**不套 persona 引用**）
+/// ```
+///
+/// persona 的生效值**不需要**这个事件表达：Panel 已按 `会话覆盖 → teams.<id>
+/// .api_profile → 全局 active_api → 顶层默认` 自己解析（`web/src/session-api.ts`）。
+/// 两处各说一遍，正是 2026-11 那次"面板显示的 provider 与实际不一致"的病根。
+///
+/// 未接线（单测 / 启动早期，`pool` 为 `None`）时回退本 agent 快照——那是唯一
+/// 拿得到的值，且此时也没有第二个视角可以打架。
+pub(crate) fn resolve_global_api(
+    mut cfg: AgentConfig,
+    pool: Option<crate::api_pool::PoolSnapshot>,
+) -> AgentConfig {
+    if let Some(pool) = pool {
+        cfg.api_profiles = pool.profiles;
+        cfg.active_api = pool.active_api;
+        // 顶层默认三件套：persona 改写过本 agent 的这几个字段，必须用磁盘真值
+        // 还原，否则"全局激活项为空 → 回落顶层默认"这条路又把 persona 值漏出来。
+        if !pool.default_provider.is_empty() {
+            cfg.provider = pool.default_provider;
+        }
+        if !pool.default_model.is_empty() {
+            cfg.model = pool.default_model;
+        }
+        if !pool.default_base_url.is_empty() {
+            cfg.base_url = pool.default_base_url;
+        }
+    }
+    // 全局激活项命中就用它（provider / model / base_url / key 同源）；
+    // 未命中或池为空时保留顶层默认。
+    cfg.apply_active_profile();
+    cfg
+}
+
 impl Agent {
     /// Current API configuration summary (for the TUI settings form).
     pub async fn api_config(&self) -> AgentConfig {
@@ -78,27 +141,16 @@ impl Agent {
     /// 和其它快照事件**按序装进一份列表**再一次性发出——而不是在模块里
     /// 先调一个 emit 再调另一个（顺序就成了调用顺序的副作用）。
     ///
-    /// 生效 provider / model / thinking 一律经 [`resolve_effective_api`] 解析
-    /// **一次**，三者同源。此前 provider 由模块侧的 `apply_active_profile`
-    /// 算出、model 取 `active_model()`，persona 引用与全局激活不一致时事件里
-    /// 会出现"provider 属于 A、model 属于 B"——面板据此显示，与实际路由打架
-    /// （2026-11 用户报障）。
+    /// 生效值一律走 [`resolve_global_api`]：**全局口径**，与本 agent 的 persona
+    /// 引用无关（见该函数的注释——这里曾经套 persona 解析，把 persona 的生效值
+    /// 塞进没有归属标识的全局事件，面板于是显示"Profile 是 A、provider 是 B"）。
     pub async fn api_config_events(&self) -> Vec<BackendEvent> {
-        let mut cfg = self.api_config().await;
-        if let Some(snapshot) = self.api_pool_store_snapshot().await {
-            // 池与全局激活项取共享存储：发事件的可能是任意 persona，其内存
-            // 快照可能落后于管理面。
-            cfg.api_profiles = snapshot.profiles;
-            cfg.active_api = snapshot.active_api;
-        }
-        let reference = self.model.persona_api.read().await.clone();
-        let (resolved, _key) = resolve_effective_api(cfg.clone(), reference.as_deref());
-        let model = resolved.model.clone();
-        // 已解析过的值直接进快照顶层字段；`active_api` / `profiles` 保持池原样
-        // （面板要据此画"全局激活"与下拉项）。
-        let mut event_cfg = resolved;
-        event_cfg.active_api = cfg.active_api.clone();
-        event_cfg.api_profiles = cfg.api_profiles.clone();
+        let cfg = self.api_config().await;
+        // 池 / 全局激活项 / 顶层默认取共享存储：发事件的可能是任意 persona，
+        // 其内存快照可能落后于管理面，也可能已被 `apply_persona_api` 改写。
+        let pool = self.api_pool_store_snapshot().await;
+        let mut event_cfg = resolve_global_api(cfg.clone(), pool);
+        let model = event_cfg.model.clone();
         event_cfg.system_prompt = cfg.system_prompt.clone();
         // 事件形状（谁带生效值、谁带池原样）是协议知识 → 模块里装配。
         let mut events = admin_api::api_config_events(&api_snapshot_of(&event_cfg), &model);

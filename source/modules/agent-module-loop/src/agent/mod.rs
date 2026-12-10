@@ -1686,8 +1686,20 @@ impl Agent {
     /// 会把能解析的 profile 误判成"不存在"；而绝大多数会话在本次进程生命周期
     /// 里根本不会被用到。惰性恢复把成本摊到真正需要的那一次。
     ///
-    /// 失败（profile 已被删除）时**清掉持久化条目**并记 warn：留着一个永远
-    /// 解析不了的覆盖，会让这个会话每次 turn 都卡在同一条错误上。
+    /// ## 失败时**不删除**持久化条目（2026-12 修正）
+    ///
+    /// 旧实现在这里 `session_api.remove(session_id)` 并落盘。那次"删除"把两种
+    /// 情况混为一谈：
+    ///
+    /// | 情况 | 该不该清掉用户的选择 |
+    /// |---|---|
+    /// | profile 真被删了 / 改名了 | 该（但删除 profile 的路径已经在清，见 [`Self::drop_session_providers_of`]） |
+    /// | 构建暂时失败（代理未就绪、池还没加载、端点网络不通） | **不该** |
+    ///
+    /// 第二类会让"一次网络故障"变成"用户的会话级选择永久消失"，而用户在面板
+    /// 上看到的正是"刷新后自己切回默认了"（2026-12 用户报障的形态之一）。
+    /// 现在条目保留，下次真正用到该会话时重试；失败只在**首次**告警（见
+    /// `ModelService::session_override_failures`），避免每个 turn 刷屏。
     pub async fn ensure_session_override(&self, session_id: &str) {
         if self.model.session_providers.contains_key(session_id) {
             return;
@@ -1696,14 +1708,21 @@ impl Agent {
             return;
         };
         if self.set_session_provider(session_id, &profile).await {
+            self.model.session_override_failures.remove(session_id);
             return;
         }
-        tracing::warn!(
-            session = %session_id,
-            profile = %profile,
-            "持久化的会话级 API 覆盖无法解析，已丢弃（该会话回落到 persona 配置）"
-        );
-        self.model.session_api.remove(session_id);
+        if self
+            .model
+            .session_override_failures
+            .insert(session_id.to_string(), ())
+            .is_none()
+        {
+            tracing::warn!(
+                session = %session_id,
+                profile = %profile,
+                "会话级 API 覆盖暂时无法构建（保留持久化条目，下次使用时重试）"
+            );
+        }
     }
 
     /// 本 agent 的会话级覆盖（自己的内存表）。

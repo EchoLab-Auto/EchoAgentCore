@@ -1723,7 +1723,10 @@ async fn workspace_document_migrates_once_and_never_clears() {
         agent.adopt_workspace_api_profile(sid, Some("kimi")).await,
         "首次采纳应当成功"
     );
-    assert_eq!(agent.model.session_api.profile(sid).as_deref(), Some("kimi"));
+    assert_eq!(
+        agent.model.session_api.profile(sid).as_deref(),
+        Some("kimi")
+    );
     assert_eq!(
         agent
             .model
@@ -1762,7 +1765,11 @@ async fn workspace_document_migration_failing_leaves_no_entry() {
     });
     let agent = test_agent(persona_provider);
     let sid = "local:workspace:ws/main:local_user";
-    assert!(!agent.adopt_workspace_api_profile(sid, Some("does-not-exist")).await);
+    assert!(
+        !agent
+            .adopt_workspace_api_profile(sid, Some("does-not-exist"))
+            .await
+    );
     assert!(
         agent.model.session_api.override_of(sid).is_none(),
         "解析不了的 profile 不能写进持久化表（否则重启后反复报 profile not found）"
@@ -2514,11 +2521,27 @@ async fn update_api_config_new_profile_inherits_empty_fields() {
     assert_eq!(cfg.active_api, "", "改配置不改激活项");
 
     // 切换是**另一条**命令（2026-12）：显式 `SwitchApi` 才动 active_api。
-    apply_via_provider_module(&agent, BackendCommand::SwitchApi { name: "backup".into() }).await;
-    assert_eq!(agent.api_config().await.active_api, "backup", "SwitchApi 必须激活");
+    apply_via_provider_module(
+        &agent,
+        BackendCommand::SwitchApi {
+            name: "backup".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        agent.api_config().await.active_api,
+        "backup",
+        "SwitchApi 必须激活"
+    );
 
     // 切回顶层默认：空名 = 清空 active（不是"找不到"）。
-    apply_via_provider_module(&agent, BackendCommand::SwitchApi { name: String::new() }).await;
+    apply_via_provider_module(
+        &agent,
+        BackendCommand::SwitchApi {
+            name: String::new(),
+        },
+    )
+    .await;
     assert_eq!(agent.api_config().await.active_api, "");
 }
 #[tokio::test]
@@ -2562,9 +2585,9 @@ async fn test_api_config_profile_empty_fields_fall_back() {
             api_key: String::new(),
             thinking: crate::config::ThinkingMode::Enabled,
             reasoning_effort: crate::config::ReasoningEffort::Max,
-        
-                proxy_mode: echo_defs::proxy::ProxyMode::default(),
-            });
+
+            proxy_mode: echo_defs::proxy::ProxyMode::default(),
+        });
 
     apply_via_provider_module(
         &agent,
@@ -4211,9 +4234,9 @@ fn probe_config_resolves_active_profile_and_named_profiles() {
         api_key: "sk-xxx".into(),
         thinking: crate::config::ThinkingMode::Enabled,
         reasoning_effort: crate::config::ReasoningEffort::Max,
-    
-            proxy_mode: echo_defs::proxy::ProxyMode::default(),
-        });
+
+        proxy_mode: echo_defs::proxy::ProxyMode::default(),
+    });
     cfg.api_profiles.push(ApiProfile {
         name: "openai".into(),
         provider: "openai".into(),
@@ -4222,9 +4245,9 @@ fn probe_config_resolves_active_profile_and_named_profiles() {
         api_key: String::new(),
         thinking: crate::config::ThinkingMode::Disabled,
         reasoning_effort: crate::config::ReasoningEffort::Low,
-    
-            proxy_mode: echo_defs::proxy::ProxyMode::default(),
-        });
+
+        proxy_mode: echo_defs::proxy::ProxyMode::default(),
+    });
 
     // 默认配置（name=''）：合并激活 profile → provider 非空。
     let probe = super::api_admin::resolve_probe_config(&cfg, "").expect("default probe resolves");
@@ -5226,7 +5249,7 @@ async fn subagent_provider_resolves_named_profile_and_fails_closed() {
         base_url: "http://localhost:11434/v1".into(),
         api_key: String::new(),
         ..Default::default()
-        });
+    });
     let agent = Agent::new(
         mock(),
         cfg,
@@ -5247,7 +5270,7 @@ async fn subagent_provider_resolves_named_profile_and_fails_closed() {
         base_url: "http://localhost:11434/v1".into(),
         api_key: String::new(),
         ..Default::default()
-        });
+    });
     let agent = Agent::new(
         mock(),
         cfg,
@@ -6410,13 +6433,28 @@ async fn rebuild_provider_follows_global_without_persona_reference() {
     assert_eq!(agent.active_model().await, "kimi-k3");
 }
 
-/// `ApiConfigUpdated` 里的 provider 与 model 必须来自**同一次解析**。
+/// `ApiConfigUpdated` 的生效值必须是**全局口径**（2026-12 用户报障守护）。
 ///
-/// 旧实现：provider 由模块侧 `apply_active_profile` 算出（全局激活），model
-/// 取 `active_model()`（persona 的值）——persona 引用与全局激活不一致时，
-/// 同一事件里两半属于不同 profile，面板据此显示的就是一个不存在的组合。
+/// ## 缺陷形态
+///
+/// `api_config_events` 曾经对本 agent 套 `resolve_effective_api`（persona 引用
+/// 优先）——于是"引用了别的 profile"的 persona 发出的回推里，`active_api` 是
+/// 全局的、`provider` / `model` 却是 persona 的。而 Panel 的 `state.api` 是
+/// **设置页的全局视图**，照收之后显示：
+///
+/// ```text
+/// 当前：deepseek / deepseek-v4-flash · Profile「openai」
+/// ```
+///
+/// 用户读到的结论是"我选的 openai 被自动换回默认 deepseek 了"（配置一个字节
+/// 都没动，刷新只是让这条错位看起来像刷新造成的）。
+///
+/// ## 同时守住的不变式
+///
+/// provider 与 model 必须来自**同一次解析**（2026-11）：旧实现 provider 取全局、
+/// model 取 persona，事件里会出现一个根本不存在于池中的组合。
 #[tokio::test]
-async fn api_config_events_keep_provider_and_model_in_sync() {
+async fn api_config_events_use_global_pool_not_persona_effective() {
     let agent = test_agent(Arc::new(MockProvider {
         calls: Arc::new(AtomicUsize::new(0)),
         reply: "ok".into(),
@@ -6431,6 +6469,7 @@ async fn api_config_events_keep_provider_and_model_in_sync() {
         cfg.api_profiles[0].base_url = "http://kimi.test".into();
         cfg.api_profiles[1].api_key = "sk-ds".into();
         cfg.api_profiles[1].base_url = "http://ds.test".into();
+        // 现场形态：全局激活项是 ds，而这个 persona 引用了 kimi。
         cfg.active_api = "ds".into();
     }
     agent.set_persona_api(Some("kimi".into())).await;
@@ -6438,20 +6477,81 @@ async fn api_config_events_keep_provider_and_model_in_sync() {
     assert!(agent.apply_persona_api(&global).await);
 
     let events = agent.api_config_events().await;
-    let updated = events
+    let (active_api, provider, model) = events
         .iter()
         .find_map(|event| match event {
             BackendEvent::ApiConfigUpdated {
-                provider, model, ..
-            } => Some((provider.clone(), model.clone())),
+                active_api,
+                provider,
+                model,
+                ..
+            } => Some((active_api.clone(), provider.clone(), model.clone())),
             _ => None,
         })
         .expect("必须发 ApiConfigUpdated");
     assert_eq!(
-        updated,
-        ("openai".to_string(), "k3".to_string()),
-        "provider 与 model 必须同源（persona 引用的那个 profile）"
+        (provider.as_str(), model.as_str()),
+        ("deepseek", "deepseek-v4-flash"),
+        "生效值必须是**全局激活项**那套，不能是发事件 persona 的生效值"
     );
+    assert_eq!(
+        active_api, "ds",
+        "active_api 也必须保持全局激活项（设置页下拉按它渲染）"
+    );
+}
+
+/// `resolve_global_api` 用 store 快照还原全局顶层三件套（provider / model /
+/// base_url 成对）。
+///
+/// 为什么单测这一层：`api_pool_store_snapshot()` 在单测里恒为 `None`（没有
+/// `ConfigStore`），走不到"读盘 → 还原"这一路；而这条路才是生产路径。
+#[test]
+fn resolve_global_api_restores_store_defaults_when_no_active_profile() {
+    let mut cfg = crate::config::AgentConfig::default();
+    // persona 改写过的值（`apply_persona_api` 之后本 agent 的形态）。
+    cfg.provider = "deepseek".into();
+    cfg.model = "deepseek-v4-flash".into();
+    cfg.base_url = "https://api.deepseek.com/anthropic".into();
+    cfg.active_api = "kimi".into(); // persona 之外，本 agent 快照里的旧值
+    let pool = crate::api_pool::PoolSnapshot {
+        profiles: vec![crate::config::ApiProfile::new("kimi", "openai", "k3")],
+        // 全局"未指定 profile"：生效值必须回落顶层默认，而不是 persona 值。
+        active_api: String::new(),
+        default_provider: "openai".into(),
+        default_model: "gpt-6.2-sol".into(),
+        default_base_url: "https://chatgpt.example/v1".into(),
+        default_key_set: true,
+    };
+    let resolved = crate::agent::api_admin::resolve_global_api(cfg, Some(pool));
+    assert_eq!(resolved.provider, "openai");
+    assert_eq!(resolved.model, "gpt-6.2-sol");
+    assert_eq!(resolved.base_url, "https://chatgpt.example/v1");
+    assert_eq!(resolved.active_api, "", "全局激活项以 store 为准");
+}
+
+/// 全局激活项命中 profile 时，三件套一律取该 profile（不残留 persona 值）。
+#[test]
+fn resolve_global_api_prefers_global_active_profile() {
+    let mut cfg = crate::config::AgentConfig::default();
+    cfg.provider = "deepseek".into();
+    cfg.model = "deepseek-v4-flash".into();
+    cfg.base_url = "https://api.deepseek.com/anthropic".into();
+    let mut kimi = crate::config::ApiProfile::new("kimi", "openai", "k3");
+    kimi.base_url = "http://kimi.test".into();
+    let pool = crate::api_pool::PoolSnapshot {
+        profiles: vec![kimi],
+        active_api: "kimi".into(),
+        default_provider: "deepseek".into(),
+        default_model: "deepseek-v4-flash".into(),
+        default_base_url: "https://api.deepseek.com/anthropic".into(),
+        default_key_set: true,
+    };
+    let resolved = crate::agent::api_admin::resolve_global_api(cfg, Some(pool));
+    assert_eq!(
+        (resolved.provider.as_str(), resolved.model.as_str()),
+        ("openai", "k3")
+    );
+    assert_eq!(resolved.base_url, "http://kimi.test");
 }
 
 // ── 模块命令的成功载荷必须转发（2026-11：联邦全部命令静默无回执）───────
