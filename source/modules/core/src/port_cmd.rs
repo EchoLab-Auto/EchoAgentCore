@@ -38,8 +38,7 @@ pub enum PortSubCommand {
     List,
     /// 修改端口 / 监听地址（重启 Core 生效）。
     Set {
-        /// 目标键：management | federation | federation-advertise
-        /// （直接复制 `port` 列表第一列）。
+        /// 目标键：management | federation | federation-advertise（直接复制 `port` 列表第一列）。
         target: String,
         /// 新值：<端口> / <host:端口> / none（仅 federation*）。
         value: String,
@@ -338,8 +337,7 @@ fn set_key_line(text: &str, section: &str, key: &str, new_line: &str) -> Result<
 // ── 读取 ───────────────────────────────────────────────────────────────────
 
 fn read_root(config_path: &Path) -> Result<toml::Table> {
-    let text = std::fs::read_to_string(config_path)
-        .with_context(|| format!("读取配置 {} 失败", config_path.display()))?;
+    let text = crate::config::read_config_text(config_path)?;
     text.parse::<toml::Table>()
         .with_context(|| format!("解析配置 {} 失败（TOML 语法错误）", config_path.display()))
 }
@@ -418,7 +416,9 @@ fn list(config_path: &Path) -> Result<()> {
     }
 
     let width = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0);
-    println!("端口清单（{}）", config_path.display());
+    // 显示绝对路径：`port` 的输出经常被贴进 issue / 对话，"config/echo-agent-core.toml"
+    // 这种相对路径看不出指的是哪个文件（cwd 不同就是另一个文件）。
+    println!("端口清单（{}）", crate::config::display_path(config_path));
     for (key, value, source) in &rows {
         let key_pad = width.saturating_sub(key.chars().count());
         let value_pad = 26usize.saturating_sub(display_width(value));
@@ -494,8 +494,7 @@ fn resolve_listen_display(root: &toml::Table) -> ListenDisplay {
 /// 执行修改并写回。
 fn set(config_path: &Path, target: &str, value: &str) -> Result<()> {
     let target = Target::parse(target).map_err(anyhow::Error::msg)?;
-    let text = std::fs::read_to_string(config_path)
-        .with_context(|| format!("读取配置 {} 失败", config_path.display()))?;
+    let text = crate::config::read_config_text(config_path)?;
     let root = text
         .parse::<toml::Table>()
         .with_context(|| format!("解析配置 {} 失败（TOML 语法错误）", config_path.display()))?;

@@ -5,10 +5,79 @@
 //! management 监听地址）。支持旧的 `[server]`/`[bot]` 格式自动迁移。
 //! Panel 侧配置由 EchoAgentPanel 仓库自行定义。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
+
+// ── 配置文件读取（CLI 与服务共用）─────────────────────────────────────────
+
+/// 装好的实例里配置文件通常在哪。
+///
+/// 只用于**出错时指路**，不参与"自动找到配置"的行为——路径推导留在安装器与
+/// 启动器那边（它们知道作用域、XDG 覆盖、以及用户显式给的 `--prefix`）。
+pub fn installed_config_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("echo-agent-core/core.toml"))
+}
+
+/// 给用户看的路径：相对路径显示成绝对（cwd 不同就是另一个文件，相对路径看不出指哪个）。
+pub fn display_path(path: &Path) -> String {
+    if path.is_absolute() {
+        return path.display().to_string();
+    }
+    std::path::absolute(path)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| path.display().to_string())
+}
+
+/// 把 `io::Error` 翻成一句人话。
+///
+/// 只翻有明确中文说法的几种；其余保留原文——`NotFound` 之外的信息量往往在
+/// 原始 message 里（如 "Too many open files"），硬翻反而丢细节。
+fn describe_io_error(error: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::NotFound => "文件不存在".to_string(),
+        ErrorKind::PermissionDenied => "没有读权限".to_string(),
+        ErrorKind::IsADirectory => "这是目录，不是文件".to_string(),
+        _ => error.to_string(),
+    }
+}
+
+/// 读配置文件，失败时把"该去哪找"一并说出来。
+///
+/// 缺省路径 `config/echo-agent-core.toml` 是**相对当前目录**的（开发仓布局）。
+/// 装好的实例配置在 `~/.config/echo-agent-core/core.toml`，裸跑二进制时相对
+/// 路径基本找不到；只回一句 `No such file or directory`，用户无从下手。
+/// 反过来，在仓库目录里跑会静默读到模板配置，也需要一句提示指向本机真正在用的那份。
+pub fn read_config_text(config_path: &Path) -> Result<String> {
+    match std::fs::read_to_string(config_path) {
+        Ok(text) => Ok(text),
+        Err(error) => {
+            let shown = display_path(config_path);
+            let mut message = format!("读取配置 {shown} 失败：{}", describe_io_error(&error));
+            // 只有"压根没这个文件"才需要指路。权限不足、路径是目录、TOML 语法
+            // 错误都已经指向了具体文件，再补一句"别处有配置"只会让人以为要换文件。
+            if error.kind() == std::io::ErrorKind::NotFound {
+                match installed_config_path() {
+                    Some(installed) if installed.exists() => message.push_str(&format!(
+                        "\n本机已装有配置 {}；要用它：`-c {}`",
+                        installed.display(),
+                        installed.display()
+                    )),
+                    _ => message.push_str(
+                        "\n缺省路径相对当前目录；装好的实例通常在 \
+                         ~/.config/echo-agent-core/core.toml（启动器会自动注入）",
+                    ),
+                }
+            }
+            Err(anyhow::anyhow!(message))
+        }
+    }
+}
 
 // ── 共享 section ───────────────────────────────────────────────────────────
 
@@ -463,10 +532,9 @@ pub struct FederationPeerSection {
 impl CoreConfig {
     /// Load the Core config file and apply environment-variable overrides.
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        let raw = read_config_text(path)?;
         let mut config: CoreConfig = toml::from_str(&raw)
-            .with_context(|| format!("invalid config in {}", path.display()))?;
+            .with_context(|| format!("解析配置 {} 失败（TOML 语法错误）", path.display()))?;
 
         // 原始表留着做「键是否存在」判定（serde 填充后分不清缺省与显式同值，
         // 别名生效后也看不出配的是新键还是旧键）。raw 已成功解析，这里不会失败。

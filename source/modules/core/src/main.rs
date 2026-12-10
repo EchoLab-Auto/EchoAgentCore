@@ -46,7 +46,7 @@ use agent_module_management as management;
 mod security;
 
 use agent_module_loop::{Agent, AgentProfile};
-use config::CoreConfig;
+use config::{read_config_text, CoreConfig};
 use echo_defs::module_instance::ModuleInstance;
 #[allow(unused_imports)]
 use federation_rt::*;
@@ -56,15 +56,10 @@ use logging::init_tracing;
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
-    /// Path to the TOML configuration file.
-    /// Default: config/echo-agent-core.toml
+    /// 配置文件路径（Core 与各子命令共用；写在子命令前后都可以）。
     ///
-    /// `global`：子命令（token / port / dump-config）也能用，且**前置后置
-    /// 皆可**——`-c x dump-config` 与 `dump-config -c x` 等价。不设时
-    /// clap 要求选项必须写在子命令之前（`dump-config -c x` 会报
-    /// "unexpected argument"），对 `dump-config` 这类"只想指一个配置
-    /// 看一眼"的命令尤其别扭。
-    #[arg(short, long, global = true)]
+    /// 缺省 `config/echo-agent-core.toml`（相对当前目录）。装好的实例配置通常在 `~/.config/echo-agent-core/core.toml`——安装器生成的启动器会自动注入这个路径，直接调用二进制时才需要手动指定。
+    #[arg(short, long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
     /// 管理子命令（缺省 = 启动服务）。
     #[command(subcommand)]
@@ -80,8 +75,7 @@ enum SubCommand {
         #[arg(long)]
         rotate: bool,
     },
-    /// 查看 / 修改各监听端口（写回配置文件，重启生效）。
-    /// 不带子命令 = 列出全部端口。
+    /// 查看 / 修改各监听端口（不带子命令 = 列出全部端口；修改后重启生效）。
     Port {
         #[command(subcommand)]
         action: Option<port_cmd::PortSubCommand>,
@@ -89,43 +83,32 @@ enum SubCommand {
     /// 导出管理面协议的 TypeScript 绑定（Panel 仓的 `protocol.generated.ts`）。
     ///
     /// 只在 `--features ts-bindings` 构建里存在：默认构建不含 ts-rs。
-    /// 输出是**单文件、纯类型声明**，没有运行时值——Panel 直接 `export *`。
-    ///
-    /// 为什么由 Core 提供而不是 Panel 自己写脚本解析 Rust：线格式的真值是
-    /// `echo-protocol/src/` 里的 serde 类型，只有 Rust
-    /// 编译器知道它们最终是什么形状（tag/content/rename/untagged/default）。
+    /// 输出是单文件、纯类型声明，没有运行时值——Panel 直接 `export *`。
     #[cfg(feature = "ts-bindings")]
     DumpProtocolTs {
-        /// 输出路径（缺省 stdout）。写文件时用「临时文件 + 原子 rename」，
-        /// 避免 Panel 的 `tsc` 读到半截内容。
+        /// 输出路径（缺省 stdout）。写文件时用「临时文件 + 原子 rename」，避免 Panel 的 `tsc` 读到半截内容。
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// 打印 modules.toml 的**分层合成结果**（profile → bundles → patches →
-    /// 行内条目；每行上方注释标出来自哪一层）。
+    /// 打印 modules.toml 的分层合成结果（每行上方注释标出来自哪一层）。
     ///
-    /// 只合成不启动：不拉起模块、不监听端口。用途是排查"这行配置到底
-    /// 被哪一层覆盖成了现在这样"，以及提交前确认合成树符合预期。
-    /// modules.toml 不存在时说明特性休眠（退出码 0，不算错误）。
+    /// 合成的是 modules.toml，不是 core.toml。只合成不启动：不拉起模块、不监听端口——用来排查"这行配置被哪一层覆盖成了现在这样"。modules.toml 不存在时说明特性休眠（退出码 0，不算错误）。
     DumpConfig,
     /// 登录 ChatGPT 订阅（Plus / Pro），把 OAuth 令牌写进 Core 数据根。
     ///
     /// 登录后即可在 API 配置里用 `provider = "openai-chatgpt"` 的 profile
     /// 走订阅额度（不需要 API key）。详见 `agent-module-provider-llm::chatgpt`。
     ///
-    /// **非官方用法**：复刻的是官方 Codex CLI 的 OAuth 流程（端点与 client_id
-    /// 均取自官方二进制），OpenAI 未承诺支持第三方程序，随时可能失效。
+    /// 非官方用法：复刻的是官方 Codex CLI 的 OAuth 流程（端点与 client_id 均取自官方二进制），OpenAI 未承诺支持第三方程序，随时可能失效。
     #[command(name = "login-chatgpt")]
     LoginChatgpt {
         /// 只打印授权 URL 就退出，不等待回调。
         ///
-        /// 用于「Core 在远端机器上」的场景：本地浏览器打开打印出来的 URL，
-        /// 回调仍会打到 Core 那台的 1455 端口（需要该端口可达）。
+        /// 用于「Core 在远端机器上」的场景：本地浏览器打开打印出来的 URL，回调仍会打到 Core 那台的 1455 端口（需要该端口可达）。
         #[arg(long)]
         print_url: bool,
     },
-    /// 热替换一个已装载的外部进程模块，不重启 Core。
-    /// 新实例握手失败时旧实例继续服务。
+    /// 热替换一个已装载的外部进程模块，不重启 Core；新实例握手失败时旧实例继续服务。
     #[command(name = "module-upgrade")]
     ModuleUpgrade {
         /// modules.toml 中的外部模块 id；也可改用 --binary 按装载路径解析。
@@ -151,8 +134,7 @@ impl Args {
 /// `echo-agent-core token [--rotate]`：读/生成 management_access_token。
 /// 直接操作 TOML 文本（保留注释与其他段）——不加载完整配置。
 fn token_command(config_path: &std::path::Path, rotate: bool) -> Result<()> {
-    let text = std::fs::read_to_string(config_path)
-        .with_context(|| format!("read config {}", config_path.display()))?;
+    let text = read_config_text(config_path)?;
     let current = text
         .lines()
         .find_map(|line| {
@@ -165,7 +147,13 @@ fn token_command(config_path: &std::path::Path, rotate: bool) -> Result<()> {
         .unwrap_or_default();
     if !rotate {
         if current.is_empty() {
-            println!("# management_access_token 为空（无认证——仅本机回环监听场景安全）");
+            // 提示走 stderr，stdout 保持**空**：`TOKEN=$(echo-agent-core token)`
+            // 是这条命令最常见的用法，把中文注释写进 stdout 会让调用方把提示
+            // 当成令牌本身（2026-12 实测）。“没设令牌”不是错误，退出码仍是 0。
+            eprintln!(
+                "# {} 的 management_access_token 为空（无认证——仅本机回环监听场景安全）",
+                config::display_path(config_path)
+            );
         } else {
             println!("{current}");
         }
@@ -174,7 +162,7 @@ fn token_command(config_path: &std::path::Path, rotate: bool) -> Result<()> {
     // --rotate：生成 32 字节随机 hex 并写回（原地替换该行；行不存在则
     // 追加到 [core] 段尾）。
     let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).context("generate random token")?;
+    getrandom::getrandom(&mut bytes).context("生成随机令牌失败")?;
     let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let new_line = format!("management_access_token = \"{token}\"");
     let mut out = String::with_capacity(text.len() + 96);
@@ -208,12 +196,12 @@ fn token_command(config_path: &std::path::Path, rotate: bool) -> Result<()> {
     }
     // tmp+rename 原子写（与配置写回其他路径同约定）。
     let tmp = config_path.with_extension("toml.token-tmp");
-    std::fs::write(&tmp, &out)?;
-    std::fs::rename(&tmp, config_path)?;
-    println!("{token}");
+    std::fs::write(&tmp, &out).with_context(|| format!("写入 {} 失败", tmp.display()))?;
+    std::fs::rename(&tmp, config_path)
+        .with_context(|| format!("替换 {} 失败", config_path.display()))?;
     eprintln!(
         "# 已写回 {}——下次重启 echo-agent-core 生效",
-        config_path.display()
+        config::display_path(config_path)
     );
     Ok(())
 }
@@ -363,14 +351,14 @@ fn dump_config_command(config_path: &std::path::Path) -> Result<()> {
         Ok(None) => {
             println!(
                 "# {} 不存在——外部模块特性休眠（启动等同未启用）",
-                modules_path.display()
+                config::display_path(&modules_path)
             );
             Ok(())
         }
         Err(error) => Err(anyhow::anyhow!(error)).with_context(|| {
             format!(
                 "合成 {} 失败（修好它，启动路径会报同一个错）",
-                modules_path.display()
+                config::display_path(&modules_path)
             )
         }),
     }
@@ -1288,7 +1276,10 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         // 实例匹配放宽（泛化 S6 / 01b §D.4）：命中实例表 → 用其归属人格；
         // 未命中（其他平台的实例模块 / 未登记实例）→ 默认人格，仍注册
         // 入站 worker 与消息工具，不再跳过。
-        let persona = match platform_instances.iter().find(|instance| instance.id == name) {
+        let persona = match platform_instances
+            .iter()
+            .find(|instance| instance.id == name)
+        {
             Some(instance) => instance.persona.clone(),
             None => {
                 tracing::info!(
@@ -1309,7 +1300,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // 进程级默认句柄：第一个平台实例（自动启动/停机与登录兜底用）；
     // 无实例时 `None`（不再有内置空壳）。
     let platform_instance: Option<Arc<dyn echo_defs::module_instance::ModuleInstance>> =
-        platform_handles.first().map(|(_, _, instance)| instance.clone());
+        platform_handles
+            .first()
+            .map(|(_, _, instance)| instance.clone());
     // persona → 该人格的模块实例集合（工具注册按人格隔离；实例统一表）。
     let instances_by_persona: std::collections::HashMap<
         String,
@@ -1407,9 +1400,11 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 .root_scope()
                 .and_then(|scope| {
                     use echo_context::ServiceKey;
-                    scope.ctx().service(&ServiceKey::<std::sync::Arc<
-                        dyn echo_defs::proxy::ProxyUrlSource,
-                    >>::new(echo_defs::proxy::PROXY_URL_SERVICE_KEY))
+                    scope.ctx().service(&ServiceKey::<
+                        std::sync::Arc<dyn echo_defs::proxy::ProxyUrlSource>,
+                    >::new(
+                        echo_defs::proxy::PROXY_URL_SERVICE_KEY
+                    ))
                 })
                 .and_then(|source| source.url());
             let event_sink = factory_event_sink.clone();
@@ -1537,9 +1532,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 // 系统提示（那会被每一步重发），提示里只留索引 + 开头预览，
                 // 完整正文由 `read_skill` 在此按需取。
                 t.register(std::sync::Arc::new(
-                    agent_module_skills::read_skill::ReadSkillTool::new(
-                        factory_skill_dirs.clone(),
-                    ),
+                    agent_module_skills::read_skill::ReadSkillTool::new(factory_skill_dirs.clone()),
                 ));
                 t.set_package(
                     agent_module_skills::read_skill::TOOL_NAME,
@@ -2990,6 +2983,67 @@ mod tests {
         assert_eq!(
             args.config_path(),
             PathBuf::from("config/echo-agent-core.toml")
+        );
+    }
+
+    /// help 文本是给终端看的，不是 Markdown 文档。
+    ///
+    /// 2026-12 之前这里混进过两类东西：`**加粗**`（终端原样打印星号）和一段
+    /// 解释"为什么给 --config 加 global"的开发者推理（clap 的内部约束、哪个
+    /// 子命令会报 unexpected argument）——那段在**六处** help 里各重复一遍。
+    /// 用户在终端里要的是"这个参数干什么、缺省是什么"，不是实现笔记。
+    #[test]
+    fn help_text_is_written_for_terminal_not_markdown() {
+        use clap::CommandFactory;
+        let mut command = Args::command();
+        let mut renders: Vec<(String, String)> = vec![
+            ("top -h".to_string(), command.render_help().to_string()),
+            (
+                "top --help".to_string(),
+                command.render_long_help().to_string(),
+            ),
+        ];
+        for name in command
+            .get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect::<Vec<_>>()
+        {
+            if let Some(sub) = command.find_subcommand_mut(&name) {
+                renders.push((format!("{name} -h"), sub.render_help().to_string()));
+                renders.push((format!("{name} --help"), sub.render_long_help().to_string()));
+            }
+        }
+        for (where_, text) in renders {
+            assert!(
+                !text.contains("**"),
+                "{where_} 里有未渲染的 Markdown 加粗（终端只会打印星号）：\n{text}"
+            );
+            for dev_note in ["clap", "unexpected argument", "`global`"] {
+                assert!(
+                    !text.contains(dev_note),
+                    "{where_} 里混进了开发者推理（{dev_note}）：\n{text}"
+                );
+            }
+        }
+    }
+
+    /// 配置读不到时，错误里要有出路，不能只回一句 "No such file or directory"。
+    ///
+    /// 缺省路径是**相对当前目录**的 `config/echo-agent-core.toml`：裸跑二进制
+    /// （没经过启动器）几乎一定读不到，而用户手里真正在用的那份在
+    /// `~/.config/echo-agent-core/core.toml`。错误里不指路，人就卡在第一步。
+    #[test]
+    fn missing_config_error_points_somewhere() {
+        let error = read_config_text(std::path::Path::new("/nonexistent/echo-agent-core.toml"))
+            .expect_err("不存在的路径必须报错");
+        let text = error.to_string();
+        assert!(
+            text.contains("文件不存在"),
+            "io 错误应翻成中文（原文是英文的 No such file or directory）：{text}"
+        );
+        assert!(
+            text.contains("core.toml"),
+            "报错应指向装好的配置位置，否则用户不知道下一步做什么：{text}"
         );
     }
 

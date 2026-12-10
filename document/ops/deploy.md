@@ -422,7 +422,7 @@ echo-agent-core port set federation none      # 仅连出（listen = ""）
 echo-agent-core port set federation-advertise 10.0.0.5:4001   # 邀请串对外宣告
 
 # management_access_token：查看 / 轮换
-echo-agent-core token                         # 打印当前 token（空 = 无认证）
+echo-agent-core token                         # 打印当前 token（空 = 无认证；提示走 stderr，stdout 只放值）
 echo-agent-core token --rotate                # 重新生成并写回（32 字节 hex）
 
 # 外部模块组合：查看分层合成结果（profile → bundles → patches → 行内条目）
