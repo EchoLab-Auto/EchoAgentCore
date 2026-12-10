@@ -49,6 +49,32 @@ set -Eeuo pipefail
 # BASH_SOURCE 兜底：sh/dash 管道执行时不可用——退回 $0；两者都没有
 # （纯 stdin）时 PROJECT_ROOT 定位失败会走 bootstrap 分支（按设计）。
 _SCRIPT_PATH="${BASH_SOURCE[0]:-${0:-}}"
+
+# ── 提前退出时把 stdin 读干净 ─────────────────────────────────────────
+#
+# `curl … | bash -s -- --dry-run` 时脚本正文就是 bash 的 stdin。dry-run 打印完
+# 计划就 exit，后面的两千行不会被读完，而 curl 还在往里写 → 管道已关闭 → 上游报
+#
+#     curl: (23) Failure writing output to destination
+#
+# 计划本身是对的，但这行错误紧跟在摘要后面，看起来像安装失败（2026-12 实测：
+# 用户第一反应就是来问"是不是出错了"）。参数写错时的 `exit 1` 同样会留下这行。
+#
+# 判据只用 `BASH_SOURCE[0]` 是否为空，且**必须在这里（顶层）取**：函数里的
+# `BASH_SOURCE[0]` 返回"定义该函数的来源"，stdin 脚本在那儿是字符串 `main`，
+# 在函数里判 `-z` 会永远为假——判据静默失效，drain 一次都不会执行（踩过）。
+# 也不用 `[ -t 0 ]`：非交互 shell 里 `./install.sh < /dev/null` 同样不是 tty，
+# 按 tty 判会把文件运行也拖进 drain，白白阻塞在终端输入上。
+if [[ -z "${BASH_SOURCE[0]:-}" ]]; then SCRIPT_FROM_STDIN=1; else SCRIPT_FROM_STDIN=0; fi
+drain_script_from_stdin() {
+    if ((SCRIPT_FROM_STDIN)); then
+        cat >/dev/null 2>&1 || true
+    fi
+}
+# 挂在 EXIT 上而不是逐个 exit 点调用：提前退出的地方有一串（dry-run 两种模式、
+# 参数校验、依赖缺失、平台不支持），漏一处就漏一处噪音。
+trap drain_script_from_stdin EXIT
+
 PROJECT_ROOT=$(CDPATH= cd -- "$(dirname -- "$_SCRIPT_PATH")/.." 2>/dev/null && pwd -P || true)
 PROJECT_ROOT=${PROJECT_ROOT:-/nonexistent}
 
@@ -800,6 +826,7 @@ mirror_url() {
 }
 
 # ── 计划输出（--dry-run 走这条，**不联网、不落盘**）──────────────────
+# 提前退出时把 stdin 读干净由文件头的 EXIT trap 负责（见 `drain_script_from_stdin`）。
 if ((DRY_RUN)); then
     if [[ "$INSTALL_MODE" == binary ]]; then
         if [[ -n "$artifact_file" ]]; then

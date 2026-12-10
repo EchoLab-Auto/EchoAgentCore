@@ -553,6 +553,57 @@ fn uninstaller_and_updater_agree_with_the_installer_layout() {
     );
 }
 
+/// `curl … | bash -s -- --dry-run` 不能以一行 `curl: (23)` 结尾。
+///
+/// 脚本正文就是 bash 的 stdin，dry-run 打印完计划就 exit，后面上千行不会被读走，
+/// 而 curl 还在往里写 → 管道关闭 → 上游写失败。计划是对的，但那行错误紧跟在摘要
+/// 后面，看起来像安装失败（2026-12 实测：用户拿它来问"是不是出错了"）。
+///
+/// 修法是提前退出前把剩余 stdin 读干净，判据挂在文件头的 EXIT trap 上——逐个
+/// exit 点调用会漏（dry-run 两种模式、参数校验、依赖缺失、平台不支持）。
+#[test]
+fn early_exits_drain_stdin_so_curl_does_not_report_error_23() {
+    let script = read_script("install.sh");
+
+    assert_eq!(
+        definitions(&script, "drain_script_from_stdin() {"),
+        1,
+        "drain 只能有一份实现"
+    );
+
+    // 判据必须在**函数外**取：函数里的 `BASH_SOURCE[0]` 返回"定义该函数的来源"，
+    // stdin 脚本在那儿是字符串 `main`，在函数里判 `-z` 永远为假——判据静默失效。
+    let assign = script
+        .find(r#"if [[ -z "${BASH_SOURCE[0]:-}" ]]; then SCRIPT_FROM_STDIN=1"#)
+        .expect("应在顶层计算 SCRIPT_FROM_STDIN（不能放进函数里）");
+    let function_def = script
+        .find("drain_script_from_stdin() {")
+        .expect("install.sh 应定义 drain_script_from_stdin");
+    assert!(
+        assign < function_def,
+        "SCRIPT_FROM_STDIN 必须在 drain 函数**之外**（顶层）计算：函数里的 \
+         BASH_SOURCE[0] 对 stdin 脚本是 \"main\"，判据会永远不成立"
+    );
+
+    let body = function_body(&script, "drain_script_from_stdin() {");
+    assert!(
+        body.contains("((SCRIPT_FROM_STDIN))"),
+        "drain 只在正文来自 stdin 时执行：从文件运行时 fd 0 是终端或用户的输入\
+         重定向，读它会阻塞等键盘或吃掉别人的输入文件"
+    );
+    assert!(
+        body.contains("cat >/dev/null"),
+        "drain 必须真的把剩余字节读掉"
+    );
+
+    // 挂 EXIT 而不是逐个 exit 点调用：漏一处就漏一处噪音。
+    assert!(
+        script.contains("trap drain_script_from_stdin EXIT"),
+        "drain 应挂在 EXIT trap 上：提前退出的地方有一串（dry-run 两种模式、\
+         参数校验、依赖缺失、平台不支持），逐个调用必漏"
+    );
+}
+
 
 /// release 产物的目录结构是安装器的输入契约——两边必须逐项对上。
 #[test]
