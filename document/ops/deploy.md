@@ -20,10 +20,14 @@ EchoAgent 以 systemd **用户服务**运行（Core + Panel 各自独立）。�
 
 ## 服务与文件布局
 
+下表按**默认（user 作用域）**写。`--scope system` 安装时，`<prefix>` 从 `~/.local`
+换成 `/usr/local`（可执行文件：launcher、`libexec/`、`modules/`、内嵌前端），而
+配置 / 数据 / 状态仍在 `~/.config` / `~/.local` 下——见下文「system 作用域的落点」。
+
 | 组件 | 服务单元 | 二进制/静态目录 | 管理仓库 |
 | --- | --- | --- | --- |
-| Core | `echo-agent-core.service` | `~/.local/libexec/echo-agent-core/echo-agent-core-bin` | 源码安装：`~/.local/share/echo-agent-core/source`；二进制安装：无 |
-| Panel | `echo-agent-panel.service`（独立形态）/ 无单元（内嵌形态） | `~/.local/libexec/echo-agent-panel/{echo-agent-panel-bin,web}` / 内嵌前端 `~/.local/libexec/echo-agent-core/web` | 同上 |
+| Core | `echo-agent-core.service` | `<prefix>/libexec/echo-agent-core/echo-agent-core-bin` | 源码安装：`~/.local/share/echo-agent-core/source`；二进制安装：无 |
+| Panel | `echo-agent-panel.service`（独立形态）/ 无单元（内嵌形态） | `~/.local/libexec/echo-agent-panel/{echo-agent-panel-bin,web}` / 内嵌前端 `<prefix>/libexec/echo-agent-core/web` | 同上 |
 | 更新 | `echo-agent-core-update.service` / `echo-agent-panel-update.service` | — | 仅源码安装 |
 
 - Core 工作目录：源码安装是 `~/.local/share/echo-agent-core/source`，二进制安装是 `~/.local/share/echo-agent-core`；配置：`~/.config/echo-agent-core/core.toml`
@@ -32,15 +36,41 @@ EchoAgent 以 systemd **用户服务**运行（Core + Panel 各自独立）。�
 
 ## 安装（install.sh）
 
-`scripts/install.sh` 是唯一安装入口（Linux + systemd user，无需 root、不动系统目录；`--dry-run` 可预演全部路径）。`--mode binary|source` 选形态，`--binary` / `--source` 是别名，**缺省 `binary`**；模式专属参数用错只告警不拒绝（外部编排脚本常把一整组开关一起传进来，硬拒绝会让无害组合直接失败）：
+`scripts/install.sh` 是唯一安装入口（默认 Linux + systemd user，无需 root、不动系统目录；`--scope system` 时写 `/etc/systemd/system` 与 `/usr/local`，需要 root）。`--dry-run` 可预演全部路径。`--mode binary|source` 选形态，`--binary` / `--source` 是别名，**缺省 `binary`**；模式专属参数用错只告警不拒绝（外部编排脚本常把一整组开关一起传进来，硬拒绝会让无害组合直接失败）：
 
 - 尊重 `ECHO_PREFIX` / `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_STATE_HOME`
 - 已存在的配置文件保留；重复执行 = 刷新二进制、updater 与服务单元；`--overwrite-config` 以最新模板重写 core.toml（旧文件备份为 `core.toml.bak-<epoch>`；`management_access_token` 沿用旧值，Panel/对端无需换令牌）
 - 安装是事务性的：release 构建完成后快照现有文件，健康检查失败自动恢复并重启旧 Core
 - 服务默认挂在 `default.target`；开机免登录自启需 `sudo loginctl enable-linger "$USER"`
-- **CLI 入口（launcher）**：`~/.local/bin/echo-agent-core`（包装脚本自动注入 `--config`，即上方「管理子命令」的入口）——该目录必须在 PATH 中。安装脚本结束时会检测、缺失即打印修复命令；首装后**同一会话**里若提示 `command not found`：`export PATH="$HOME/.local/bin:$PATH"` 或重开终端/重新登录即可（登录 shell 经 `~/.profile` 自动加入；注意 `~/.profile` 的 PATH 片段只在登录时加载，且要求目录当时已存在）。若重新登录后仍找不到，把该 export 一行加进 `~/.profile`；也始终可用绝对路径 `~/.local/bin/echo-agent-core`
+- **CLI 入口（launcher）**：user 作用域 `~/.local/bin/echo-agent-core`，system 作用域 `/usr/local/bin/echo-agent-core`（包装脚本自动注入 `--config`，即上方「管理子命令」的入口）。user 作用域的该目录必须在 PATH 中——安装脚本结束时会检测、缺失即打印修复命令；首装后**同一会话**里若提示 `command not found`：`export PATH="$HOME/.local/bin:$PATH"` 或重开终端/重新登录即可（登录 shell 经 `~/.profile` 自动加入；注意 `~/.profile` 的 PATH 片段只在登录时加载，且要求目录当时已存在）。若重新登录后仍找不到，把该 export 一行加进 `~/.profile`；也始终可用绝对路径
 - 卸载：`./scripts/uninstall.sh`（保留配置与用户数据——媒体库 `media/`、用户技能层 `skills/`）/ `--purge`（连配置目录与数据一起删）
 - 重装 = 先卸再装：`./scripts/uninstall.sh && ./scripts/install.sh [--mode source]`。`uninstall` 默认保留 `core.toml`、会话历史、媒体库与用户技能层，所以装回来配置还在；二进制与服务单元全部换新。没有单独的 `reinstall.sh`——它原来的三步（卸载→重装→刷新）就是这两条命令，写出来比藏一层转发更清楚（此前它还会在源码安装里先删掉自己的检出目录，见下）
+
+### system 作用域的落点
+
+`--scope system` 把 `<prefix>` 定成 `/usr/local`（可用 `--prefix` / `ECHO_PREFIX` 覆盖），
+而不是 `$HOME/.local`。理由不是审美：system 作用域下敲命令的人是 root 的登录 shell
+或 `sudo`，而 **sudo 按 sudoers 的 `secure_path` 重置 PATH**
+（Debian/Ubuntu 默认 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`），
+root 登录 shell 的默认 PATH 同样不含 `/root` 下任何目录。装到 `/root/.local/bin` 的
+结果是：服务跑得好好的，`sudo echo-agent-core token` 却连命令都找不到（安装器结尾那句
+PATH 提示只对当前 shell 有效，对 sudo 无效）。
+
+配置 / 数据 / 状态仍按**运行用户的家目录**推导，所以换落点只影响可执行文件：
+
+| 内容 | user 作用域 | system 作用域 |
+| --- | --- | --- |
+| launcher | `~/.local/bin/echo-agent-core` | `/usr/local/bin/echo-agent-core` |
+| 运行二进制 | `~/.local/libexec/echo-agent-core/` | `/usr/local/libexec/echo-agent-core/` |
+| 模块 | `~/.local/libexec/echo-agent-core/modules/` | `/usr/local/libexec/echo-agent-core/modules/` |
+| 配置 | `~/.config/echo-agent-core/core.toml` | 同左 |
+| 数据 / 状态 | `~/.local/share/echo-agent-core/`、`~/.local/state/echo-agent-core/` | 同左 |
+
+**存量迁移**：本版本之前的 system 安装也落在 `$HOME/.local`。安装器按单元里的
+`ExecStart=` 认出它（只认那一行指向旧路径的单元，其他情况一概不碰），把新落点装好
+之后删掉旧的 launcher 与 `libexec/`；`--dry-run` 的 `migrate:` 行会先列出将删除的
+落点。`uninstall.sh` 与 `update.sh` 用同一套规则，否则会出现"装到 `/usr/local`、
+卸载却去删 `$HOME/.local`"的假成功。
 
 ### curl | bash 一键安装/卸载（免 clone）
 
@@ -110,7 +140,8 @@ curl -fsSL .../install.sh | bash -s -- --version v0.2.0
 ```
 
 预构建产物由 `.github/workflows/release.yml` 在 tag `v*` 上生成，每个架构一个
-tarball（`echo-agent-core-<ver>-linux-<arch>.tar.gz`）加 `.sha256` 侧车。产物内容：
+tarball（`echo-agent-core-<ver>-linux-<arch>.tar.gz`）加 `.sha256` 侧车。产物内容
+（去向按默认 user 作用域写；`--scope system` 把 `~/.local` 换成 `/usr/local`）：
 
 | 路径 | 去向 |
 | --- | --- |

@@ -430,6 +430,130 @@ fn panel_web_dir_matches_the_documented_autodiscovery_layout() {
     );
 }
 
+/// system 作用域的命令行工具必须落在系统 PATH 里，而不是 `$HOME/.local/bin`。
+///
+/// 2026-12 实测（一台 `sudo install.sh --scope system` 装好的机器）：
+/// `sudo echo-agent-core token` 直接 command not found。launcher 落在
+/// `/root/.local/bin`，而 **sudo 按 sudoers 的 `secure_path` 重置 PATH**
+/// （Debian/Ubuntu 默认 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`），
+/// root 登录 shell 的默认 PATH 也不含 `/root` 下任何目录。安装器结尾那句
+/// "note: … is not in PATH" 只对当前 shell 有效，对 sudo 完全无效——这不是
+/// 提示不够，是落点选错：受管可执行文件属于系统，就该在 `/usr/local`。
+///
+/// 存量安装（本版本之前 system 作用域也装 `$HOME/.local`）必须原地迁移：
+/// 直接换默认值会在同一台机器上装出第二套，而旧的那套还在开机自启。
+#[test]
+fn system_scope_install_lands_where_sudo_finds_it() {
+    let script = read_script("install.sh");
+
+    assert_eq!(
+        definitions(&script, "resolve_system_prefix() {"),
+        1,
+        "system 作用域的落点只能有一处推导"
+    );
+
+    let body = function_body(&script, "resolve_system_prefix() {");
+    assert!(
+        body.contains("ECHO_PREFIX=/usr/local"),
+        "system 作用域默认 prefix 必须是 /usr/local：`/root/.local/bin` 既不在 \
+         root 的默认 PATH 里，也不在 sudo 的 secure_path 里，`sudo echo-agent-core` \
+         连命令都找不到"
+    );
+    assert!(
+        body.contains(r#"if [[ -n "${ECHO_PREFIX:-}" ]]"#),
+        "显式 --prefix / ECHO_PREFIX 必须优先于默认落点"
+    );
+    // 存量迁移的判据必须锁在 ExecStart 那一行：整文件 grep 会被注释里的
+    // 路径说明命中（模板里就有），把从没装过旧版的机器判成存量。
+    assert!(
+        body.contains(r#"grep -qF "ExecStart=\"$legacy_binary\"""#),
+        "存量判定只能认 unit 的 ExecStart 行指向旧路径——那是本安装器的产物；\
+         整文件匹配会把注释里的路径也当真"
+    );
+
+    // 调用点：system 分支里、derive_paths **之前**（先定落点再推路径表）。
+    let call = script
+        .find(r#"resolve_system_prefix "$SERVICE_HOME""#)
+        .expect("system 分支应调用 resolve_system_prefix");
+    let derive = script
+        .find(r#"derive_paths "$SERVICE_HOME" 1"#)
+        .expect("system 分支应重新推导路径");
+    assert!(
+        call < derive,
+        "必须先 resolve_system_prefix 再 derive_paths：顺序反了则整张路径表按默认 \
+         prefix 算出来，落点与配置分叉"
+    );
+    // 迁移清理只在成功后发生（失败要回滚到"动手前"，旧布局必须还在）。
+    // 用清理段自己的特征串定位：`LEGACY_SYSTEM_PREFIX` 在 dry-run 的输出里
+    // 也出现一次，拿变量名找会匹配到那里。
+    let cleanup = script
+        .find(r#"legacy_launcher="$LEGACY_SYSTEM_PREFIX/bin/echo-agent-core""#)
+        .expect("install.sh 应在成功后清理旧布局");
+    let transaction_cleared = script
+        .find("\nINSTALL_TRANSACTION=0")
+        .expect("install.sh 应解除回滚事务");
+    assert!(
+        transaction_cleared < cleanup,
+        "旧布局清理必须在回滚事务解除之后：安装失败时旧布局还得能被回滚"
+    );
+
+    // 迁移是破坏性的，dry-run 必须让它可见。
+    assert!(
+        script.contains(r#"echo "  migrate:    $LEGACY_SYSTEM_PREFIX"#),
+        "dry-run 应打印将被迁移删除的旧落点——否则预演看着只是换目录，\
+         实际会少掉一整个目录树"
+    );
+}
+
+/// 三个脚本对"装在哪"必须同口径：安装、卸载、自更新各猜一套就会互相删不到／
+/// 更新不到。
+#[test]
+fn uninstaller_and_updater_agree_with_the_installer_layout() {
+    let uninstall = read_script("uninstall.sh");
+    let update = read_script("update.sh");
+
+    // 卸载：同样的探测函数 + 在 system 分支里、derive_paths 之前调用。
+    assert_eq!(
+        definitions(&uninstall, "resolve_system_prefix() {"),
+        1,
+        "uninstall.sh 必须有同一个 resolve_system_prefix（否则装到 /usr/local 的实例\
+         卸载时去删 $HOME/.local，删不到任何东西却报成功）"
+    );
+    let uninstall_body = function_body(&uninstall, "resolve_system_prefix() {");
+    assert!(
+        uninstall_body.contains("SYSTEM_PREFIX_RESOLVED=1"),
+        "uninstall.sh 要标记'prefix 是推导出来的'，才知道该不该顺手清另一套落点"
+    );
+    let u_call = uninstall
+        .find(r#"resolve_system_prefix "${SERVICE_HOME:-/root}""#)
+        .expect("uninstall.sh 的 system 分支应调用 resolve_system_prefix");
+    let u_derive = uninstall
+        .find(r#"derive_paths "${SERVICE_HOME:-/root}" 0"#)
+        .expect("uninstall.sh 的 system 分支应推导路径");
+    assert!(
+        u_call < u_derive,
+        "uninstall.sh 同样是先定落点再推路径表"
+    );
+    // 迁移中间态（两套都在）必须都清，只清一套会留下指向旧二进制却能删掉启动器的残局。
+    assert!(
+        uninstall.contains(r#"for other_prefix in /usr/local "${SERVICE_HOME:-/root}/.local""#),
+        "uninstall.sh 应同时清理新旧两个落点，避免迁移中断后留下孤儿二进制"
+    );
+
+    // 自更新：模块落点从 --binary 反推，不按 $HOME 猜。
+    assert!(
+        update.contains(r#"MODULES_DIR="$(dirname -- "$BINARY")/modules""#),
+        "update.sh 的模块落点必须从 --binary 反推：按 $HOME 猜会在 system 作用域\
+         （/usr/local）、--prefix 安装、以及迁移来的存量实例上全部指错，\
+         表现是'更新完模块还是旧的'"
+    );
+    assert!(
+        update.contains(r#"PREFIX=/usr/local"#),
+        "update.sh 的 system 作用域默认落点也要是 /usr/local（与 install.sh 同规则）"
+    );
+}
+
+
 /// release 产物的目录结构是安装器的输入契约——两边必须逐项对上。
 #[test]
 fn release_artifact_layout_matches_the_installer() {

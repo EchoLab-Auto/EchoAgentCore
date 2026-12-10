@@ -107,13 +107,20 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/EchoLab-Auto/E
 
 | 路径 | 用途 |
 |---|---|
-| `~/.local/bin/echo-agent-core` | Core 启动器 |
+| `~/.local/bin/echo-agent-core` | Core 启动器（`--scope system` 时在 `/usr/local/bin`） |
 | `~/.local/libexec/echo-agent-core/` | 运行二进制；**二进制安装**额外含 `web/`（内嵌面板前端） |
 | `~/.config/echo-agent-core/core.toml` | 持久化配置 |
 | `~/.local/share/echo-agent-core/source` | 受管 Git 检出（自更新源，**仅源码安装**） |
 | `~/.local/state/echo-agent-core/` | 更新锁、版本与状态 |
 | `echo-agent-core.service` | 常驻 Core 服务 |
 | `echo-agent-core-update.service` | 一次性更新器（**仅源码安装**） |
+
+配置、数据、状态无论哪种作用域都在 `~/.config` / `~/.local` 下；只有**可执行文件**
+随作用域走。默认（user）落在 `~/.local`，`--scope system` 落在 `/usr/local`——因为
+system 作用域下敲命令的人是 root 的登录 shell 或 `sudo`，而 `sudo` 会把 PATH 重置成
+sudoers 里的 `secure_path`（不含用户家目录），装到 `~/.local/bin` 就等于装了个敲不出
+来的命令。存量安装（旧版本 system 作用域也装 `~/.local`）重跑安装器会自动迁到
+`/usr/local` 并清掉旧的那份，`--dry-run` 会先告诉你。
 
 首装自动生成 `management_access_token`（32 字节随机 hex）——把 management WS 暴露到
 局域网开箱即有认证。服务单元设 `NoNewPrivileges=true`，agent 无提权能力。

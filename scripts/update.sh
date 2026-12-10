@@ -18,7 +18,10 @@ DEFAULT_BINARY="$PREFIX/libexec/echo-agent-core/echo-agent-core-bin"
 # 只列**本仓** `source/modules/*` 里的可安装模块 crate。外部仓模块
 # （`agent-module-checklist`）刻意不在这里 —— 源码安装只带 Core 本体，
 # 理由见 install.sh 顶部 MODULE_BINARIES 的注释。
-MODULES_DIR="$PREFIX/libexec/echo-agent-core/modules"
+#
+# 模块安装根 `MODULES_DIR` 不在这里定：它由 `--binary` 反推（见下方），
+# 因为决定落点的是单元里那个绝对路径，不是 `$HOME`。
+MODULE_BINARIES=()
 MODULE_BINARIES=()
 DEFAULT_STATUS_FILE="$STATE_HOME/echo-agent-core/update-status"
 DEFAULT_SOURCE_DIR="$DATA_HOME/echo-agent-core/source"
@@ -51,6 +54,15 @@ if [[ "$SERVICE_SCOPE" == system ]]; then
     SYSTEMCTL=(systemctl)
 else
     SYSTEMCTL=(systemctl --user)
+fi
+
+# 默认落点随作用域（与 install.sh 的 resolve_system_prefix 同规则）：system
+# 作用域的可执行文件在 `/usr/local`，user 作用域在 `$HOME/.local`。显式
+# ECHO_PREFIX 永远优先——`--prefix` 装出来的实例把绝对路径写进了单元，所以
+# 下面用 `--binary` 反推才是真正的权威。
+if [[ -z "${ECHO_PREFIX:-}" && "$SERVICE_SCOPE" == system ]]; then
+    PREFIX=/usr/local
+    DEFAULT_BINARY="$PREFIX/libexec/echo-agent-core/echo-agent-core-bin"
 fi
 
 SOURCE_DIR=""
@@ -160,6 +172,12 @@ if [[ -z "$SOURCE_DIR" ]]; then
 fi
 [[ -n "$BINARY" ]] || BINARY="$DEFAULT_BINARY"
 [[ -n "$STATUS_FILE" ]] || STATUS_FILE="$DEFAULT_STATUS_FILE"
+
+# 模块安装根从二进制反推（`<libexec>/modules`）。二进制是单元里写死的绝对
+# 路径，这是唯一不会算错的口径：按 `$HOME` 猜会在 system 作用域（/usr/local）、
+# `--prefix` 安装、以及从旧布局迁移来的存量实例上全部指错方向，而指错的表现
+# 是"更新完模块还是旧的"——静默失败。
+MODULES_DIR="$(dirname -- "$BINARY")/modules"
 
 STATE_DIR=$(dirname -- "$STATUS_FILE")
 REVISION_FILE="$STATE_DIR/installed-revision"

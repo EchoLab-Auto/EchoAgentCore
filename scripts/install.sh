@@ -273,6 +273,46 @@ derive_paths() {
 }
 derive_paths "$HOME" 1
 
+# ── system 作用域的命令行落点 ─────────────────────────────────────────
+#
+# 两种作用域不能用同一个 `bin/`：
+#
+#   * user 作用域由那个用户的 shell 拉起服务，`~/.local/bin` 正是他 PATH 里
+#     该有的位置（安装器只在这个目录缺席的会话里补一句 export 提示）；
+#   * system 作用域的服务以 root 常驻，但**敲命令的人是 root 的登录 shell 或
+#     sudo**。sudo 按 sudoers 的 `secure_path` 重置 PATH
+#     （Debian/Ubuntu 默认 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`），
+#     root 登录 shell 的默认 PATH 也不含 `/root/.local/bin`。于是 launcher
+#     装得进去、`sudo echo-agent-core token` 却连命令都找不到。
+#
+# 不是路径写错，是落点选错：受管可执行文件属于系统，系统作用域就该在
+# `/usr/local`。`/usr/local/bin` 同时在默认 PATH 与 secure_path 里，敲什么都
+# 不用先 export。
+#
+# 存量的 system 安装（本版本之前落在 `$SERVICE_HOME/.local`）要**原地迁移**，
+# 不能装出第二套。判据是 system 单元的 ExecStart 确实指向旧路径——那才是
+# 本安装器的产物；用户在别处自己放的同名文件一律不碰。
+resolve_system_prefix() {
+    local home=$1
+    # 显式 --prefix / ECHO_PREFIX 永远优先，且不做迁移（用户自己指的地方）。
+    if [[ -n "${ECHO_PREFIX:-}" ]]; then
+        return 0
+    fi
+    ECHO_PREFIX=/usr/local
+    local legacy_prefix="$home/.local"
+    local legacy_binary="$legacy_prefix/libexec/echo-agent-core/echo-agent-core-bin"
+    local unit=/etc/systemd/system/echo-agent-core.service
+    # 只认 **ExecStart 那一行** 指向旧路径的单元。整文件 grep 会被注释里的
+    # 说明文字命中（本文件的模板就有），于是一台从没装过旧版的机器也会被判成
+    # 存量、进而删掉一个不属于我们的目录。
+    if [[ -f "$unit" ]] && grep -qF "ExecStart=\"$legacy_binary\"" "$unit" 2>/dev/null; then
+        LEGACY_SYSTEM_PREFIX=$legacy_prefix
+    fi
+    return 0
+}
+
+
+
 # 随**源码安装**一起落地的进程外模块二进制（`modules/<包名>/<包名>`）：
 #
 #   MODULE_BINARIES   本仓 `source/modules/*` 里带 `[[bin]] path = "src/main.rs"`
@@ -627,6 +667,8 @@ if [[ "$SERVICE_SCOPE" == system ]]; then
     fi
     SERVICE_HOME=$(getent passwd root 2>/dev/null | cut -d: -f6)
     SERVICE_HOME=${SERVICE_HOME:-/root}
+    # 落点先定（/usr/local + 存量迁移判定），再按它推导整张路径表。
+    resolve_system_prefix "$SERVICE_HOME"
     derive_paths "$SERVICE_HOME" 1
     SYSTEMD_DIR=/etc/systemd/system
     SYSTEMCTL=(systemctl)
@@ -776,6 +818,12 @@ if ((DRY_RUN)); then
         echo "  binary:     $LIBEXEC_DIR/echo-agent-core-bin"
         echo "  launcher:   $BIN_DIR/echo-agent-core"
         echo "  panel web:  $PANEL_WEB_DIR$( ((INSTALL_PANEL)) || echo '  (panel disabled)' )"
+        # 迁移是破坏性动作（删旧落点的 launcher 与 libexec），预演必须让它
+        # 可见——否则 dry-run 看着"只是换个目录"，实际会少掉一整个目录树。
+        if [[ -n "${LEGACY_SYSTEM_PREFIX:-}" ]]; then
+            echo "  migrate:    $LEGACY_SYSTEM_PREFIX (removed after a successful install;"
+            echo "              it is the previous location of this same installation)"
+        fi
         echo "  config:     $CONFIG_DIR"
         echo "  data:       $DATA_DIR"
         echo "  state:      $STATE_DIR"
@@ -1888,6 +1936,23 @@ done
 rm -rf -- "$ROLLBACK_DIR/web" "$ROLLBACK_DIR/modules"
 rmdir "$ROLLBACK_DIR" 2>/dev/null || true
 
+# ── 存量 system 布局的清理 ────────────────────────────────────────────
+# 只有当本次确实装到了新落点、且旧单元确认被覆盖之后才删（resolve_system_prefix
+# 已经用 ExecStart 验过它是本安装器的产物）。放在事务解除之后：安装失败要回滚
+# 到"动手前"，那时候旧布局必须还在。
+if [[ -n "${LEGACY_SYSTEM_PREFIX:-}" ]]; then
+    legacy_launcher="$LEGACY_SYSTEM_PREFIX/bin/echo-agent-core"
+    legacy_libexec="$LEGACY_SYSTEM_PREFIX/libexec/echo-agent-core"
+    # 两个落点重合（--prefix 指回旧目录）时什么都不做：那是同一个东西。
+    if [[ "$legacy_launcher" != "$BIN_DIR/echo-agent-core" && -f "$legacy_launcher" ]]; then
+        rm -f -- "$legacy_launcher"
+        echo "==> Removed launcher of the previous system layout: $legacy_launcher"
+    fi
+    if [[ "$legacy_libexec" != "$LIBEXEC_DIR" && -d "$legacy_libexec" ]]; then
+        rm -rf -- "$legacy_libexec"
+        echo "==> Removed runtime of the previous system layout: $legacy_libexec"
+    fi
+fi
 # ── 收尾 ──────────────────────────────────────────────────────────────
 if [[ "$SERVICE_SCOPE" == system ]]; then
     scope_hint="systemctl status echo-agent-core.service"

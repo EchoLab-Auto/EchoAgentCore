@@ -26,6 +26,30 @@ derive_paths() {
     SYSTEMD_DIR="$CONFIG_HOME/systemd/user"
 }
 derive_paths "$HOME" 1
+
+# system 作用域的命令行落点（与 install.sh 的 resolve_system_prefix 同规则）。
+#
+# 卸载的方向必须与安装一致，否则会出现"装到了 /usr/local、卸载却在删
+# /root/.local"这种删不到任何东西的假成功。这里按**实际存在**选：新落点优先，
+# 其次存量布局，都不存在时用新默认（打印出来的路径表明"没装在预期位置"）。
+resolve_system_prefix() {
+    local home=$1
+    SYSTEM_PREFIX_RESOLVED=0
+    if [[ -n "${ECHO_PREFIX:-}" ]]; then
+        return 0
+    fi
+    SYSTEM_PREFIX_RESOLVED=1
+    if [[ -d "/usr/local/libexec/echo-agent-core" ]]; then
+        ECHO_PREFIX=/usr/local
+    elif [[ -d "$home/.local/libexec/echo-agent-core" ]]; then
+        # 存量 system 安装（本版本之前装到 $HOME/.local）。
+        ECHO_PREFIX="$home/.local"
+    else
+        ECHO_PREFIX=/usr/local
+    fi
+    return 0
+}
+
 # system 作用域（`install.sh --scope system` 的装法，以及存量手工装法）。两种
 # 都要处理：只删自己那种、把另一种静默留下，会得到"卸载了却还在开机重启"。
 SYSTEM_UNIT_DIR=/etc/systemd/system
@@ -134,8 +158,8 @@ case "$SERVICE_SCOPE" in
 esac
 
 if [[ "$SERVICE_SCOPE" == system ]]; then
-    # 安装属于 root，路径也要从 root 的家目录算（见 derive_paths 注释）。
     SERVICE_HOME=$(getent passwd root 2>/dev/null | cut -d: -f6)
+    resolve_system_prefix "${SERVICE_HOME:-/root}"
     derive_paths "${SERVICE_HOME:-/root}" 0
     # system 作用域的单元在 /etc/systemd/system，只有 root 能停/禁/删。
     # --dry-run 例外：只打印计划，不动系统。
@@ -280,6 +304,17 @@ remove_file() {
         rm -f -- "$file"
     fi
 }
+
+# 迁移中间态：新旧落点同时存在时两套都清。只清一套会得到最难查的组合——
+# 启动器删了，`/root/.local` 或 `/usr/local` 里那个二进制还在，而单元文件
+# 已经指向它。
+if [[ "$SERVICE_SCOPE" == system && "${SYSTEM_PREFIX_RESOLVED:-0}" == 1 ]]; then
+    for other_prefix in /usr/local "${SERVICE_HOME:-/root}/.local"; do
+        [[ "$other_prefix" == "$PREFIX" ]] && continue
+        remove_file "$other_prefix/bin/echo-agent-core" "launcher (another layout)"
+        remove_dir "$other_prefix/libexec/echo-agent-core" "runtime (another layout)"
+    done
+fi
 
 remove_file "$BIN_DIR/echo-agent-core" "launcher"
 remove_dir "$LIBEXEC_DIR" "runtime libexec"
