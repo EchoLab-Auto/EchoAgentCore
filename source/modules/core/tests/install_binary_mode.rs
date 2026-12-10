@@ -404,10 +404,6 @@ fn source_mode_never_touches_modules_config() {
 #[test]
 fn panel_web_dir_matches_the_documented_autodiscovery_layout() {
     let script = read_script("install.sh");
-    assert!(
-        script.contains(r#"PANEL_WEB_DIR="$LIBEXEC_DIR/web""#),
-        "Panel 前端应装到 Core 二进制同级 web/（内嵌模块候选列表的第一命中项）"
-    );
     // 内嵌形态必须显式启用：模块默认不挂载、不监听。
     assert!(
         script.contains(r#"id = "echo-agent.panel.web""#),
@@ -418,7 +414,15 @@ fn panel_web_dir_matches_the_documented_autodiscovery_layout() {
         script.contains(r#"bind = "127.0.0.1:8081""#),
         "modules.toml 模板应提示用 [module.config] bind 改端口"
     );
-    // Panel 只属于二进制模式：源码模式没有前端产物，也不该写 modules.toml。
+    // 模板注释里给用户的路径必须与实际落盘位置一致。
+    //
+    // 这里曾写成 `<prefix>/libexec/echo-agent-panel/web`（panel 仓的独立布局），
+    // 与同一脚本里的 `PANEL_WEB_DIR` 互相矛盾——照着注释找不到前端的人只会去
+    // 手写 `static_dir`，而真正的原因是一个并不存在的目录。
+    assert!(
+        script.contains(r#"libexec/echo-agent-core/web（Core 二进制同级）"#),
+        "modules.toml 模板注释里的前端路径应与 PANEL_WEB_DIR 同源"
+    );
     assert_eq!(
         enclosing_mode_guard(&script, r#"cp -a "$UNPACK_DIR/web/." "$web_staging/""#).as_deref(),
         Some("binary"),

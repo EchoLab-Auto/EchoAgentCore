@@ -1587,8 +1587,8 @@ write_modules_config() {
                 '' \
                 '# 内嵌 Web Panel：模块代码编译在 Core 二进制里（id 见 panel 仓' \
                 '# source/agent-module-panel/module.toml），这里只负责启用。' \
-                '# 前端产物在 <prefix>/libexec/echo-agent-panel/web，由内嵌模块' \
-                '# 自动发现，不需要写 [module.config] static_dir。' \
+                '# 前端产物在 <prefix>/libexec/echo-agent-core/web（Core 二进制同级），' \
+                '# 由内嵌模块自动发现，不需要写 [module.config] static_dir。' \
                 '# 改监听地址/端口：' \
                 '#   [module.config]' \
                 '#   bind = "127.0.0.1:8081"' \
