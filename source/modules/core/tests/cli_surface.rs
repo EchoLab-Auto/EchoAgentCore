@@ -197,3 +197,123 @@ fn port_list_shows_absolute_path() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 建一份临时配置，返回 (目录, 路径)。用完由调用方删目录。
+fn temp_config(tag: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("echo-core-cli-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("core.toml");
+    std::fs::write(&path, body).expect("write config");
+    (dir, path)
+}
+
+/// `connect` 一条命令给全三样：URL、令牌、可粘贴的配置片段。
+///
+/// 这是用户视角的入口——"我怎么拿到连 Core 的令牌"。`token` 只给裸值，
+/// 拿到值之后还得自己猜地址与键名。
+#[test]
+fn connect_prints_url_token_and_panel_snippet() {
+    let token = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+    let (dir, path) = temp_config(
+        "connect",
+        &format!("[core]\nmanagement_address = \"0.0.0.0:3132\"\nmanagement_access_token = \"{token}\"\n"),
+    );
+
+    let output = run(&["-c", path.to_str().expect("utf-8"), "connect"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+
+    assert!(
+        text.contains("ws://127.0.0.1:3132"),
+        "通配监听要给一个能直接拨的 URL：{text}"
+    );
+    assert!(text.contains(token), "令牌要给全值（用户要复制它）：{text}");
+    assert!(
+        text.contains("connect_url = \"ws://127.0.0.1:3132\""),
+        "片段要用 Panel 侧的键名：{text}"
+    );
+    assert!(
+        text.contains(&format!("access_token = \"{token}\"")),
+        "片段里要有完整令牌：{text}"
+    );
+    assert!(
+        text.contains("其他机器把 host 换成"),
+        "通配监听要说明远端怎么用：{text}"
+    );
+    // 令牌是给人复制的，不能只打前几位。
+    assert!(!text.contains("…"), "不要截断令牌：{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--json` 的字段是脚本契约：改字段名等于改接口。
+#[test]
+fn connect_json_is_machine_readable() {
+    let (dir, path) = temp_config(
+        "connect-json",
+        "[core]\nmanagement_address = \"127.0.0.1:3132\"\nmanagement_access_token = \"abc123\"\n",
+    );
+
+    let output = run(&["-c", path.to_str().expect("utf-8"), "connect", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    let value: serde_json::Value = serde_json::from_str(text.trim()).expect("应是合法 JSON");
+
+    assert_eq!(value["url"], "ws://127.0.0.1:3132");
+    assert_eq!(value["token"], "abc123");
+    assert_eq!(value["listen"], "127.0.0.1:3132");
+    assert_eq!(value["config"], path.to_str().expect("utf-8"));
+    assert!(
+        value["remote_hint"].is_null(),
+        "回环监听的 remote_hint 应为 null（没有要提醒的）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 令牌为空时不能只丢一个空 `access_token = ""` 让人以为配好了。
+#[test]
+fn connect_explains_an_empty_token() {
+    let (dir, path) = temp_config(
+        "connect-empty",
+        "[core]\nmanagement_address = \"127.0.0.1:3132\"\nmanagement_access_token = \"\"\n",
+    );
+
+    let output = run(&["-c", path.to_str().expect("utf-8"), "connect"]);
+    assert!(output.status.success(), "没设令牌不是错误");
+    let text = stdout(&output);
+    assert!(text.contains("# 未设置令牌"), "片段里要有一行说明：{text}");
+    assert!(
+        text.contains("token --rotate"),
+        "要给出生成令牌的命令：{text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `connect --rotate` 现场生成一个并写回——省掉"先 token --rotate 再 connect"两步。
+#[test]
+fn connect_can_rotate_the_token_inline() {
+    let (dir, path) = temp_config(
+        "connect-rotate",
+        "[core]\nmanagement_address = \"127.0.0.1:3132\"\nmanagement_access_token = \"\"\n",
+    );
+
+    let output = run(&["-c", path.to_str().expect("utf-8"), "connect", "--rotate"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    let written = std::fs::read_to_string(&path).expect("read back");
+    assert!(
+        written.contains("management_access_token = \""),
+        "应写回配置：{written}"
+    );
+    let token = written
+        .split("management_access_token = \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("token line");
+    assert_eq!(token.len(), 64, "32 字节 hex");
+    assert!(text.contains(token), "打印结果应与写回的值一致：{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -17,6 +17,7 @@ use tracing_subscriber::EnvFilter;
 mod agent_supervisor;
 mod builtin_modules;
 mod config;
+mod connect_cmd;
 mod deployment;
 /// 模块能力目录的生成与门禁（各模块文档末尾的「服务与命令」节）。
 ///
@@ -40,13 +41,14 @@ mod node;
 mod panel_services;
 mod panel_ui;
 mod port_cmd;
+mod token_cmd;
 
 /// 管理面模块（Phase 3 ⑧：已外迁为独立 crate，组合根只负责启动它）。
 use agent_module_management as management;
 mod security;
 
 use agent_module_loop::{Agent, AgentProfile};
-use config::{read_config_text, CoreConfig};
+use config::CoreConfig;
 use echo_defs::module_instance::ModuleInstance;
 #[allow(unused_imports)]
 use federation_rt::*;
@@ -72,6 +74,17 @@ enum SubCommand {
     /// token；--rotate 重新生成并写回，下次重启生效）。
     Token {
         /// 重新生成随机 token（32 字节 hex）并写回配置文件。
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// 打印连接本机 Core 所需的全部信息：URL、令牌、可直接粘进 Panel 的配置片段。
+    ///
+    /// 只读配置文件，不连 Core。令牌未设置时给出生成命令。
+    Connect {
+        /// 输出单行 JSON（字段：config / listen / url / token / remote_hint），便于脚本消费。
+        #[arg(long)]
+        json: bool,
+        /// 先把令牌重新生成并写回，再打印（写完需重启 echo-agent-core 生效）。
         #[arg(long)]
         rotate: bool,
     },
@@ -131,87 +144,15 @@ impl Args {
     }
 }
 
-/// `echo-agent-core token [--rotate]`：读/生成 management_access_token。
-/// 直接操作 TOML 文本（保留注释与其他段）——不加载完整配置。
-fn token_command(config_path: &std::path::Path, rotate: bool) -> Result<()> {
-    let text = read_config_text(config_path)?;
-    let current = text
-        .lines()
-        .find_map(|line| {
-            line.trim_start()
-                .strip_prefix("management_access_token")
-                .and_then(|rest| rest.trim_start_matches(['=', ' ']).trim().strip_prefix('"'))
-                .and_then(|v| v.strip_suffix('"'))
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    if !rotate {
-        if current.is_empty() {
-            // 提示走 stderr，stdout 保持**空**：`TOKEN=$(echo-agent-core token)`
-            // 是这条命令最常见的用法，把中文注释写进 stdout 会让调用方把提示
-            // 当成令牌本身（2026-12 实测）。“没设令牌”不是错误，退出码仍是 0。
-            eprintln!(
-                "# {} 的 management_access_token 为空（无认证——仅本机回环监听场景安全）",
-                config::display_path(config_path)
-            );
-        } else {
-            println!("{current}");
-        }
-        return Ok(());
-    }
-    // --rotate：生成 32 字节随机 hex 并写回（原地替换该行；行不存在则
-    // 追加到 [core] 段尾）。
-    let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).context("生成随机令牌失败")?;
-    let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let new_line = format!("management_access_token = \"{token}\"");
-    let mut out = String::with_capacity(text.len() + 96);
-    let mut replaced = false;
-    let mut in_core = false;
-    let mut appended = false;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[') {
-            if in_core && !replaced && !appended {
-                out.push_str(&new_line);
-                out.push('\n');
-                appended = true;
-            }
-            in_core = trimmed == "[core]";
-        }
-        if in_core && trimmed.starts_with("management_access_token") {
-            out.push_str(&new_line);
-            replaced = true;
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    if !replaced && !appended {
-        if !in_core {
-            out.push_str("\n[core]\n");
-        }
-        out.push_str(&new_line);
-        out.push('\n');
-    }
-    // tmp+rename 原子写（与配置写回其他路径同约定）。
-    let tmp = config_path.with_extension("toml.token-tmp");
-    std::fs::write(&tmp, &out).with_context(|| format!("写入 {} 失败", tmp.display()))?;
-    std::fs::rename(&tmp, config_path)
-        .with_context(|| format!("替换 {} 失败", config_path.display()))?;
-    eprintln!(
-        "# 已写回 {}——下次重启 echo-agent-core 生效",
-        config::display_path(config_path)
-    );
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = Args::parse();
     if let Some(command) = args.command.take() {
         match command {
-            SubCommand::Token { rotate } => return token_command(&args.config_path(), rotate),
+            SubCommand::Token { rotate } => return token_cmd::run(&args.config_path(), rotate),
+            SubCommand::Connect { json, rotate } => {
+                return connect_cmd::run(&args.config_path(), json, rotate)
+            }
             SubCommand::Port { action } => return port_cmd::run(&args.config_path(), action),
             SubCommand::DumpConfig => return dump_config_command(&args.config_path()),
             #[cfg(feature = "ts-bindings")]
@@ -3025,26 +2966,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// 配置读不到时，错误里要有出路，不能只回一句 "No such file or directory"。
-    ///
-    /// 缺省路径是**相对当前目录**的 `config/echo-agent-core.toml`：裸跑二进制
-    /// （没经过启动器）几乎一定读不到，而用户手里真正在用的那份在
-    /// `~/.config/echo-agent-core/core.toml`。错误里不指路，人就卡在第一步。
-    #[test]
-    fn missing_config_error_points_somewhere() {
-        let error = read_config_text(std::path::Path::new("/nonexistent/echo-agent-core.toml"))
-            .expect_err("不存在的路径必须报错");
-        let text = error.to_string();
-        assert!(
-            text.contains("文件不存在"),
-            "io 错误应翻成中文（原文是英文的 No such file or directory）：{text}"
-        );
-        assert!(
-            text.contains("core.toml"),
-            "报错应指向装好的配置位置，否则用户不知道下一步做什么：{text}"
-        );
     }
 
     /// 工作区**默认启用**：它是纯客户端能力，不该要求部署方先写一行配置。

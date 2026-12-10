@@ -59,10 +59,16 @@ pub fn read_config_text(config_path: &Path) -> Result<String> {
         Err(error) => {
             let shown = display_path(config_path);
             let mut message = format!("读取配置 {shown} 失败：{}", describe_io_error(&error));
-            // 只有"压根没这个文件"才需要指路。权限不足、路径是目录、TOML 语法
-            // 错误都已经指向了具体文件，再补一句"别处有配置"只会让人以为要换文件。
-            if error.kind() == std::io::ErrorKind::NotFound {
-                match installed_config_path() {
+            match error.kind() {
+                // 装好的实例配置归 root（`install -m 600`）。普通用户裸跑二进制
+                // 时看到"没有读权限"的第一反应是 chmod，而正确做法是用 sudo
+                // 或指向自己的配置——这句提示省掉一次权限被改坏的机会。
+                std::io::ErrorKind::PermissionDenied => message.push_str(
+                    "\n该文件通常属于 root（600）：用 sudo 重跑，或用 `-c` 指向你有权读的配置",
+                ),
+                // 只有"压根没这个文件"才需要指路。路径是目录、TOML 语法错误
+                // 都已指向具体文件，再补一句"别处有配置"只会让人以为要换文件。
+                std::io::ErrorKind::NotFound => match installed_config_path() {
                     Some(installed) if installed.exists() => message.push_str(&format!(
                         "\n本机已装有配置 {}；要用它：`-c {}`",
                         installed.display(),
@@ -72,7 +78,8 @@ pub fn read_config_text(config_path: &Path) -> Result<String> {
                         "\n缺省路径相对当前目录；装好的实例通常在 \
                          ~/.config/echo-agent-core/core.toml（启动器会自动注入）",
                     ),
-                }
+                },
+                _ => {}
             }
             Err(anyhow::anyhow!(message))
         }

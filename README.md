@@ -125,11 +125,20 @@ sudoers 里的 `secure_path`（不含用户家目录），装到 `~/.local/bin` 
 首装自动生成 `management_access_token`（32 字节随机 hex）——把 management WS 暴露到
 局域网开箱即有认证。服务单元设 `NoNewPrivileges=true`，agent 无提权能力。
 
+**要连 Core（喂给 Panel）**，一条命令给全 URL、令牌和可粘贴的配置片段：
+
+```bash
+echo-agent-core connect          # system 作用域加 sudo（配置归 root）
+```
+
+日常命令：
+
 ```bash
 systemctl --user status echo-agent-core     # 看状态（system 作用域去掉 --user）
 journalctl --user -u echo-agent-core -f     # 看日志
 echo-agent-core port                        # 查看/修改监听端口
-echo-agent-core token [--rotate]            # 查看/轮换管理令牌
+echo-agent-core token [--rotate]            # 只要裸令牌 / 轮换
+echo-agent-core connect --json              # 机器读（脚本消费）
 echo-agent-core --version                   # 版本（与 release tag 一致）
 ```
 

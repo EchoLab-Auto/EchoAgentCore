@@ -421,7 +421,12 @@ echo-agent-core port set federation 4001      # 联邦监听端口
 echo-agent-core port set federation none      # 仅连出（listen = ""）
 echo-agent-core port set federation-advertise 10.0.0.5:4001   # 邀请串对外宣告
 
-# management_access_token：查看 / 轮换
+# 连 Core 要的东西：URL + 令牌 + 可粘贴的 Panel 配置片段（一条命令给全）
+echo-agent-core connect                       # 人读：URL / 令牌 / 监听 / [core] 片段
+echo-agent-core connect --json                # 机器读：单行 JSON（脚本消费）
+echo-agent-core connect --rotate              # 先生成令牌再打印（写完重启生效）
+
+# management_access_token：只要裸值
 echo-agent-core token                         # 打印当前 token（空 = 无认证；提示走 stderr，stdout 只放值）
 echo-agent-core token --rotate                # 重新生成并写回（32 字节 hex）
 
@@ -436,6 +441,8 @@ echo-agent-core dump-config                   # 每行带「来自哪一层」�
 
 要点：
 
+- **`connect` 是"我要连上去"的唯一入口**：它把三件事一次给全——拨号用的 `ws://` 地址、令牌、可直接粘进 Panel `[core]` 段的片段。监听在通配地址（`0.0.0.0` / `[::]`）时 URL 用回环并另给一句"远端把 host 换成什么"，因为 `ws://0.0.0.0:3132` 多数客户端不接受；`--json` 给脚本（字段 `config` / `listen` / `url` / `token` / `remote_hint`）；`--rotate` 省掉"先 token --rotate 再 connect"两步。令牌为空时片段里带一行说明与生成命令，不会留下一个看起来能用的空值
+- `token` 只给裸值（`TOKEN=$(echo-agent-core token)` 可直取），提示走 stderr
 - `port` 目标键与配置键一一对应，**只有三个**：`management`→`[core].management_address`、`federation`→`[federation].listen`、`federation-advertise`→`[federation].advertise`
 - **QQ / NapCat 端口不在 CLI 管理范围内**（已移交模块）：`qq` 与 `qq-instance:<id>:<字段>` 两个目标已删除。实例的三端口（反向 WS / OneBot HTTP / WebUI）由模块分配并持久化到实例 state 文件 `[deploy.ports]`；改端口请改配置里的显式值（`[instances.qq.server].bind_address` 或 `[...instances.<id>]` 的对应键），模块会沿用配置值而非重新探测
 - 缺省值与显式值语义区分（如 `listen` 缺省 = 跟随管理地址合并、显式空串 = 仅连出）
