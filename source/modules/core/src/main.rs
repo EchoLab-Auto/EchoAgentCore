@@ -55,8 +55,17 @@ use federation_rt::*;
 use logging::init_tracing;
 
 /// EchoAgentCore — agent core service (agent + instances + management WS).
+//
+// `name` 必须显式给：clap 缺省从 argv[0] 推导，而安装器生成的启动器是
+// `exec …/echo-agent-core-bin "$@"`——于是 `echo-agent-core --help` 打印的是
+// `Usage: echo-agent-core-bin`，用户会以为装错了程序（2026-12 实测被问到）。
+// 靠 shell 的 `exec -a` 改 argv[0] 不行：启动器用 `#!/usr/bin/env sh`，
+// POSIX sh 的 exec 没有 `-a`。
+//
+// 注意这段用 `//` 而不是 `///`：`about` 取的是 doc comment 全文，写进 `///`
+// 会让帮助摘要变成这段实现说明（改错过一次）。
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(name = "echo-agent-core", bin_name = "echo-agent-core", version, about)]
 struct Args {
     /// 配置文件路径（Core 与各子命令共用；写在子命令前后都可以）。
     ///

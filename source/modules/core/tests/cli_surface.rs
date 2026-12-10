@@ -317,3 +317,55 @@ fn connect_can_rotate_the_token_inline() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 帮助里的程序名必须是 `echo-agent-core`，不是 `echo-agent-core-bin`。
+///
+/// 安装器生成的启动器是 `exec …/echo-agent-core-bin "$@"`，于是 argv[0] 变成了
+/// 真正的二进制名。clap 缺省从 argv[0] 推导 usage 里的名字，结果是：
+///
+///     $ echo-agent-core --help
+///     Usage: echo-agent-core-bin [OPTIONS] [COMMAND]
+///
+/// 用户第一反应是"我装错程序了"（2026-12 实测被问到）。修法是在 `#[command]`
+/// 上固定 `bin_name`——clap 只在 `bin_name` 为空时才用 argv[0] 覆盖。
+///
+/// 这条测试用**改名的副本**跑：只有在这种情况下 argv[0] 才和期望名不同，
+/// 直接跑 `CARGO_BIN_EXE_echo-agent-core` 会让 bug 藏起来（名字恰好一致）。
+#[test]
+fn help_shows_the_launcher_name_not_the_binary_name() {
+    // 落点必须**可执行**：不少机器把 /tmp 挂成 noexec（这个仓库的安装器
+    // 就踩过同一件事），复制过去的二进制会 EACCES 而不是跑起来。
+    // 用被测二进制自己的目录——它就在那儿跑，必然可执行。
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_echo-agent-core"));
+    let dir = bin
+        .parent()
+        .expect("binary has a parent")
+        .join(format!("cli-binname-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create sibling dir");
+    // 复制成 `echo-agent-core-bin`（启动器 exec 的正是这个名字）。
+    let renamed = dir.join("echo-agent-core-bin");
+    std::fs::copy(bin, &renamed).expect("copy binary");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&renamed, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    for args in [vec!["--help"], vec!["port", "set", "--help"], vec![]] {
+        let output = Command::new(&renamed)
+            .args(&args)
+            .output()
+            .expect("run renamed binary");
+        let text = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(
+            !text.contains("echo-agent-core-bin"),
+            "名为 echo-agent-core-bin 时，输出里不该出现这个名字（argv[0] 不是用户敲的命令）：\n{text}"
+        );
+        assert!(
+            text.contains("echo-agent-core"),
+            "输出里应有真正的命令名：\n{text}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
