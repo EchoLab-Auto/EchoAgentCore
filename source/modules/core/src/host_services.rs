@@ -743,7 +743,7 @@ pub(crate) fn workspace_from_module_event(
 /// 都不是错误：那种部署本来就没有工作区能力）。
 pub(crate) fn restore_workspace_sessions(
     manager: &Arc<AgentManager>,
-    module_host: &Arc<agent_module_loop::modules::ModuleHost>,
+    module_host: &Arc<agent_module_host::ModuleHost>,
 ) -> bool {
     // 只问"允许工作区"的人格：名单外的人格就算有历史文档也不该被恢复出通道
     // （门控是权限，恢复不能绕开它——这与 `workspace.changed` 的落点同一判据，
@@ -754,7 +754,7 @@ pub(crate) fn restore_workspace_sessions(
         .filter(|running| {
             running
                 .agent
-                .persona_allows_module(agent_module_loop::modules::WORKSPACE_MODULE_ID)
+                .persona_allows_module(agent_module_host::WORKSPACE_MODULE_ID)
         })
         .map(|running| running.id)
         .collect();
@@ -1053,7 +1053,7 @@ mod tests {
     #[tokio::test]
     async fn restore_workspace_sessions_skips_gated_personas() {
         let (manager, _mirror) = manager_with_mirror();
-        let host = Arc::new(agent_module_loop::modules::ModuleHost::new_without_skill_prompt());
+        let host = Arc::new(agent_module_host::ModuleHost::new_without_skill_prompt());
         assert!(
             restore_workspace_sessions(&manager, &host),
             "无名单（= 允许）→ 发起拉取"
@@ -1110,7 +1110,7 @@ mod tests {
         let (manager, mirror) = manager_with_mirror();
         assert!(mirror.is_empty() && !mirror.is_seeded(), "重启：镜像空着");
 
-        let host = Arc::new(agent_module_loop::modules::ModuleHost::new_without_skill_prompt());
+        let host = Arc::new(agent_module_host::ModuleHost::new_without_skill_prompt());
         // 配置与事件出口**必须**在 mount 之前（mount 取的是当时的值）。
         host.set_configs([(
             agent_module_workspace::MODULE_ID,

@@ -1079,8 +1079,8 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         .iter()
         .filter(|(_, m)| {
             m.enabled
-                && agent_module_loop::modules::profile_allows_module(
-                    m,
+                && agent_module_host::profile_allows_module(
+                    &m.enabled_modules,
                     &crate::instance_manifests::module_id_for(&platform),
                 )
         })
@@ -1230,8 +1230,8 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
 
     // 进程级模块宿主（去主 P1）：所有人格共享同一实例，模块注册/挂载/卸载
     // 与「谁挂到 Panel」同样不再寄居在某个"默认人格"上。
-    let module_host: std::sync::Arc<agent_module_loop::modules::ModuleHost> =
-        std::sync::Arc::new(agent_module_loop::modules::ModuleHost::new());
+    let module_host: std::sync::Arc<agent_module_host::ModuleHost> =
+        std::sync::Arc::new(agent_module_host::ModuleHost::new());
     // 全局禁用策略（工具/技能启停）：全局开关不属于任何人格。构造**一份**，
     // 注入每个 persona（不再走进程级锚点——2026-10 技术债清理）。
     let global_policy = std::sync::Arc::new(agent_module_loop::agent::GlobalPolicy::new(
@@ -1512,7 +1512,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                         shared_module_host.clone(),
                     ),
                 ));
-                t.set_package("workspace", agent_module_loop::modules::WORKSPACE_MODULE_ID);
+                t.set_package("workspace", agent_module_host::WORKSPACE_MODULE_ID);
                 // ProDoc 文档群检查（prodoc 模块）：同一种代理形态——工具在宿主
                 // 注册表里，检查逻辑在模块（`ProDocCheck` 命令）。不注册的话
                 // 「模型能不能查文档图」就取决于有没有人记得加这一段，
@@ -1881,7 +1881,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         // persona 管理器：门控（挂载/卸载事件的反应）与宿主能力注册都要它。
         let gating_manager = supervisor.manager();
         // 挂载上下文只带服务定位器（框架层零领域依赖；`tools`/`skills` 两个
-        // sink 是死代码，2026-10 M2 删除——见 agent_module_loop::modules 模块文档）。
+        // sink 是死代码，2026-10 M2 删除——见 agent_module_host 的 crate 文档）。
         module_host.set_mount_ctx(MountContext::new().with_ctx(ctx.clone()));
         // 模块事件出口（echo-fabric-arch v0.7）：模块 `emit` 的东西（含注册表
         // 自己发的 `module.mounted` / `module.unmounted`）转成
@@ -2115,8 +2115,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             let baseline: Vec<(String, String)> = catalog
                 .iter()
                 .filter(|module| {
-                    agent_module_loop::modules::BUILTIN_MODULE_IDS
-                        .contains(&module.manifest().id.as_str())
+                    agent_module_host::BUILTIN_MODULE_IDS.contains(&module.manifest().id.as_str())
                 })
                 .map(|module| (module.manifest().id.clone(), module.manifest().name.clone()))
                 .collect();
@@ -2157,8 +2156,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         // 为什么必须失败而不是静默跳过：静默跳过等于给了运维一个**假动作**
         // （"我关掉了它，系统还在跑"），而实际后果要么是启动到一半才发现
         // 缺东西，要么是运行期某个能力静默失效。假动作比不给开关更糟。
-        if let Some(off) = agent_module_loop::modules::disabled_kernel_modules(&catalog_ids, &plan)
-        {
+        if let Some(off) = agent_module_host::disabled_kernel_modules(&catalog_ids, &plan) {
             return Err(anyhow::anyhow!(
                 "modules.toml 试图禁用 kernel 模块 {off:?}——它们是其它模块的运行地基\
                  （kind = \"kernel\"），禁用后系统无法启动。\n\
@@ -2191,11 +2189,10 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         let plan = optional_ids
             .iter()
             .filter(|id| !configured.contains(*id) && !plan.iter().any(|step| step.id == **id))
-            .map(|id| agent_module_loop::modules::MountStep::new(id.clone(), false))
+            .map(|id| agent_module_host::MountStep::new(id.clone(), false))
             .chain(plan.iter().cloned())
             .collect::<Vec<_>>();
-        let (order, diagnostics) =
-            agent_module_loop::modules::resolve_mount_order(&catalog_ids, &plan);
+        let (order, diagnostics) = agent_module_host::resolve_mount_order(&catalog_ids, &plan);
         for diagnostic in &diagnostics {
             warn!(%diagnostic, "builtin mount plan");
         }
@@ -2228,11 +2225,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 .unwrap_or_default()
         };
         let (order, dependency_diagnostics) =
-            agent_module_loop::modules::order_by_service_dependencies(
-                order,
-                provides_of,
-                requires_of,
-            );
+            agent_module_host::order_by_service_dependencies(order, provides_of, requires_of);
         for diagnostic in &dependency_diagnostics {
             warn!(%diagnostic, "module service dependency");
         }
@@ -2652,6 +2645,14 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // `PanelServiceTable::new()` 那段注释）。`Some(...)` 表示本部署装了
     // 注册表——嵌入式用法没有组合根，那边是 `None`。
     let pump_panel_services = Some(panel_services.invoker());
+    // 模块自我管理面（`RequestModulesList` / `RestartModule`）：只问宿主
+    // "现在挂了什么 / 帮我重启这个"，**不需要人格管理器**。所以它比下面的
+    // `pump_slot` 早一步判定——面板一连上管理面就会问清单，那一刻 manager
+    // 可能还没就绪。
+    let pump_module_admin = agent_module_loop::process_commands::ModuleAdminHost {
+        emitter: pump_core.clone(),
+        modules: Some(module_host.clone()),
+    };
     let pump = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         loop {
@@ -2671,7 +2672,14 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                         continue;
                     }
                 };
-                // 进程级命令先处理：命中即 `continue`，不落到任何 agent 上。
+                // 模块自我管理面最优先：不依赖 manager，也不归属任何人格。
+                // 模块**不得认领**这两条（`HOST_RESERVED_COMMANDS`，装配期
+                // 会拒绝）：把查询与重启模块的能力交给被管理的一方，模块一出
+                // 问题就没人能查、没人能重启它。
+                if pump_module_admin.try_handle(&cmd).await {
+                    continue;
+                }
+                // 进程级命令：命中即 `continue`，不落到任何 agent 上。
                 // `admin` / `registry` 是同一个 manager 的两个面向。
                 if let Some(manager) = pump_slot.read().ok().and_then(|w| w.upgrade()) {
                     let host = agent_module_loop::process_commands::ProcessCommandHost {
@@ -2894,10 +2902,10 @@ pub(crate) const DEFAULT_ENABLED_EXTERNAL_IDS: [&str; 1] = [agent_module_workspa
 
 /// 该模块是否**必须**由部署方在 `modules.toml` 里显式启用才挂载。
 ///
-/// 判据只有两条：不在 [`agent_module_loop::modules::BUILTIN_MODULE_IDS`]
+/// 判据只有两条：不在 [`agent_module_host::BUILTIN_MODULE_IDS`]
 /// （本仓声明的内置模块）里，且不在 [`DEFAULT_ENABLED_EXTERNAL_IDS`] 里。
 fn needs_explicit_enable(module_id: &str) -> bool {
-    !agent_module_loop::modules::BUILTIN_MODULE_IDS.contains(&module_id)
+    !agent_module_host::BUILTIN_MODULE_IDS.contains(&module_id)
         && !DEFAULT_ENABLED_EXTERNAL_IDS.contains(&module_id)
 }
 
@@ -2997,7 +3005,7 @@ mod tests {
     /// 本仓声明的内置模块永远不需要"显式启用"（它们本来就默认挂载）。
     #[test]
     fn builtin_modules_never_need_explicit_enable() {
-        for id in agent_module_loop::modules::BUILTIN_MODULE_IDS {
+        for id in agent_module_host::BUILTIN_MODULE_IDS {
             assert!(!needs_explicit_enable(id), "{id}");
         }
     }

@@ -29,6 +29,7 @@ use std::sync::Arc;
 use dashmap::DashMap;
 
 use crate::agent::tool_dispatch::ToolStateEventBuilder;
+use crate::modules::PersonaHostProvider;
 
 /// 「我是谁」：归属人格 / 节点身份 / 能力快照。
 ///
@@ -182,6 +183,22 @@ pub(crate) struct ModuleSubsystem {
     /// 不属于任何人格，组合根注入同一份。None = 未接线（调用方回退本 agent
     /// 的配置快照，单元测试走这条）。
     pub(crate) global_policy: std::sync::RwLock<Option<Arc<crate::agent::GlobalPolicy>>>,
+    /// 本 agent 在模块宿主里的**身份令牌**（[`PersonaKey`]）。
+    ///
+    /// 宿主用指针相等判断"这一层还是当前这个人格建的吗"。agent 重建 = 新
+    /// 令牌 = 宿主那边的作用域作废重建——否则命令会作用在已经没人用的那套
+    /// 适配器上，全程不报错。
+    ///
+    /// [`PersonaKey`]: crate::modules::PersonaKey
+    pub(crate) persona_key: crate::modules::PersonaKey,
+    /// 人格宿主适配器的**注册者**（组合根注入）。
+    ///
+    /// 为什么由组合根在 `Arc::new(agent)` **之后**注入：provider 要捕获
+    /// `Arc<Agent>`（四个 `Agent*CommandHost` 都持有它），而 `Agent::new`
+    /// 返回的是裸 `Self`。见 [`Agent::set_persona_hosts`]。
+    ///
+    /// None = 未接线（单测 / 裸装配）：此时不建人格作用域，命令照旧走进程级。
+    pub(crate) persona_hosts: std::sync::RwLock<Option<Arc<PersonaHostProvider>>>,
     /// 重载闸：`self_update` 触发的模块重载只允许起一次（并发点两次 = 装两遍）。
     pub(crate) reload_started: std::sync::atomic::AtomicBool,
 }
@@ -191,6 +208,8 @@ impl ModuleSubsystem {
         Self {
             host: std::sync::RwLock::new(host),
             global_policy: std::sync::RwLock::new(None),
+            persona_key: crate::modules::PersonaKey::new(),
+            persona_hosts: std::sync::RwLock::new(None),
             reload_started: std::sync::atomic::AtomicBool::new(false),
         }
     }

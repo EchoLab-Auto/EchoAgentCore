@@ -214,7 +214,7 @@ async fn tool_catalog_is_fresh() {
 fn documented_builtin_module_ids_cover_the_constant() {
     let doc = reading(&repo_root().join("document/modules/modules.md"));
     let mut missing = Vec::new();
-    for id in agent_module_loop::modules::BUILTIN_MODULE_IDS {
+    for id in agent_module_host::BUILTIN_MODULE_IDS {
         if !doc.contains(id) {
             missing.push(id);
         }
@@ -240,7 +240,7 @@ fn every_module_has_a_reachable_document_link() {
     // 实例模块（`echo-agent.instance.<platform>`）不在这条约束内：它们的机制文档
     // 随模块仓走（如 QQ 的在 agent-module-adapter-qq/document/qq-gating.md），
     // Core 侧只剩一行「外部仓」说明，没有本仓链接可查。
-    let ids: Vec<&str> = agent_module_loop::modules::BUILTIN_MODULE_IDS.to_vec();
+    let ids: Vec<&str> = agent_module_host::BUILTIN_MODULE_IDS.to_vec();
 
     let mut missing = Vec::new();
     let mut dangling = Vec::new();
@@ -280,7 +280,7 @@ fn every_module_has_a_reachable_document_link() {
 #[test]
 fn modules_doc_counts_match_the_code() {
     let doc = reading(&repo_root().join("document/modules/modules.md"));
-    let expected = agent_module_loop::modules::BUILTIN_MODULE_IDS.len();
+    let expected = agent_module_host::BUILTIN_MODULE_IDS.len();
 
     let claimed = doc
         .split("框架内置 ")

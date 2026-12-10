@@ -72,16 +72,45 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent-module-loop"
+name = "agent-module-host"
 version = "0.3.7"
 dependencies = [
  "agent-module-federation",
  "agent-module-management",
  "agent-module-prodoc",
- "agent-module-provider-llm",
  "agent-module-proxy",
  "agent-module-sanitize",
  "agent-module-self-update",
+ "agent-module-session",
+ "agent-module-shell",
+ "agent-module-skills",
+ "agent-module-subagent",
+ "agent-module-tools",
+ "agent-module-transcript",
+ "agent-module-workspace",
+ "async-trait",
+ "echo-config",
+ "echo-context",
+ "echo-defs",
+ "echo-module",
+ "echo-module-host",
+ "echo-session",
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "agent-module-loop"
+version = "0.3.7"
+dependencies = [
+ "agent-module-federation",
+ "agent-module-host",
+ "agent-module-management",
+ "agent-module-prodoc",
+ "agent-module-provider-llm",
+ "agent-module-sanitize",
  "agent-module-session",
  "agent-module-shell",
  "agent-module-skills",
@@ -1133,6 +1162,7 @@ name = "echo-agent-core"
 version = "0.3.7"
 dependencies = [
  "agent-module-federation",
+ "agent-module-host",
  "agent-module-loop",
  "agent-module-management",
  "agent-module-panel",

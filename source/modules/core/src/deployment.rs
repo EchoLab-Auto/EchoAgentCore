@@ -410,7 +410,7 @@ enum CancelFailure {
 /// 关键点：**只认 `descriptors()`（live 注册表）+ `registry.is_mounted()`**。
 /// `set_definitions()` 里的定义、`modules.toml` 的配置行都不会单独出现在
 /// 这里。`descriptors().enabled` 只是启用开关，不能当挂载证明。
-fn snapshot_module_host(host: &agent_module_loop::modules::ModuleHost) -> ModuleSnapshot {
+fn snapshot_module_host(host: &agent_module_host::ModuleHost) -> ModuleSnapshot {
     let modules: Vec<ModuleState> = host
         .descriptors()
         .into_iter()
@@ -1751,7 +1751,7 @@ async fn read_line_limited<R: AsyncBufRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_module_loop::modules::ModuleHost;
+    use agent_module_host::ModuleHost;
     use std::os::unix::fs::DirBuilderExt;
 
     fn parse(raw: &str) -> Result<ControlRequest, serde_json::Error> {

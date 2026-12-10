@@ -1,10 +1,26 @@
-//! Agent module host — bridges `echo_module` registry to the agent's concrete
-//! registries (tools, skills, services) so built-in modules mount as modules.
+//! **模块宿主**：把框架的 `echo_module` 注册表接成"这个进程里有哪些模块、它们
+//! 怎么挂、挂到哪一层、命令归谁"。
 //!
-//! The Agent owns a [`ModuleRegistry`]; the composition root registers
-//! built-in modules (tools/skills/instances/loop/…) and supplies the effects
-//! they need at mount time. Modules never import echo-agent; the host is the
-//! only instance.
+//! ## 与 `echo-module-host` 的分工（两个名字很像的 crate）
+//!
+//! | crate | 回答什么 |
+//! |---|---|
+//! | `echo-module-host`（框架仓） | 子进程模块**怎么活**：传输、supervisor、崩溃重启、启动规格 |
+//! | 本 crate | 模块**怎么挂到这个宿主上**：注册表、挂载计划、作用域、事件回流、命令分发 |
+//!
+//! ## 它不认识 `Agent`
+//!
+//! 2026-11 之前这一切住在 `agent-module-loop/src/modules.rs`——那个 crate 名字
+//! 叫 loop，实际装着宿主。搬出来时顺手断掉了一条反向依赖：宿主曾持
+//! `Weak<Agent>` 判断"人格重启了没"，于是宿主与 Agent 互相引用、只能同居。
+//!
+//! 现在两处接缝都是**外部注入**的：
+//!
+//! - 人格身份用 [`PersonaKey`] 令牌：同一个令牌 = 同一个人格实例；
+//! - "这一层要注册哪些人格宿主服务"用 [`PersonaHostProvider`] 回调：由持有
+//!   `Arc<Agent>` 的那一层提供，宿主只负责调用与保管。
+//!
+//! 于是依赖方向是 `agent-module-loop → agent-module-host`，单向。
 //!
 //! 历史（2026-10 M2）：本文件曾提供 `ToolSink` / `SkillSink` 两个"窄接缝"
 //! 给模块注册工具与技能。审计发现它们是死代码（`register_tool` 零调用、
@@ -44,11 +60,15 @@ pub const MANAGEMENT_PANEL_MODULE_ID: &str = "echo-agent.management.panel";
 /// `document/modules/workspace.md` 早已声称这里是别名（文档与代码不一致）。
 pub use agent_module_workspace::MODULE_ID as WORKSPACE_MODULE_ID;
 
-/// 循环模块（声明已外迁到 [`agent_module_loop`]，解耦计划 Phase 3 ⑦）。
+/// 循环模块 id。只有一个模式：同一会话内 turn 串行排队
+/// （`loop.parallel` 已于 2026-11 删除）。
 ///
-/// 这里留**兼容别名**，配置与门控读的是同一批字面量，不另存一份。
-/// 只有一个模式：同一会话内 turn 串行排队（`loop.parallel` 已于 2026-11 删除）。
-pub use crate::SINGLE_MODULE_ID as SINGLE_LOOP_MODULE_ID;
+/// **定义在本 crate 而不是 `agent-module-loop`**：它是
+/// [`BUILTIN_MODULE_IDS`] 的一项，而那张表是"这个二进制装了哪些模块"的目录
+/// ——宿主的事。反过来（宿主去 `pub use` loop 的常量）会形成
+/// `loop → host → loop` 的环。`agent_module_loop::SINGLE_MODULE_ID` 现在指向
+/// 这里，字面量仍然只有一份。
+pub const SINGLE_LOOP_MODULE_ID: &str = "echo-agent.loop.single";
 /// Shell 会话模块 id（`bash-start` / `bash-exec` / `bash-stop` + `*Shell*` 命令域）。
 ///
 /// 2026-11 从 `echo-agent.tools.builtin` 拆出：shell 会话有自己的一套机制
@@ -158,10 +178,11 @@ pub const BUILTIN_MODULE_IDS: [&str; 18] = [
 ///    ——两者在 `BackendCommand` 里**根本不存在**，于是名单看起来在守两件
 ///    事，实际一件也没守（测试 `reserved_commands_exist_in_the_protocol`）。
 /// 2. **被保留的命令必须有人处理**。名单本身不会让命令生效，它只是"别交给
-///    模块"；真正的处理者要在宿主 `apply_command` 里。曾经的
-///    `RequestSelfUpdate` 就是反例：既被保留（模块收不到），实现又只在模块
-///    那一侧——两条命令必失败（2026-11 修掉，改由 `echo-agent.selfupdate`
-///    模块认领）。
+///    模块"；真正的处理者在命令泵里（`agent-module-loop` 的
+///    `process_commands::ModuleAdminHost`，它排在所有 `Agent` 路由之前）。
+///    曾经的 `RequestSelfUpdate` 就是反例：既被保留（模块收不到），实现又只
+///    在模块那一侧——两条命令必失败（2026-11 修掉，改由
+///    `echo-agent.selfupdate` 模块认领）。
 ///
 /// `SendMessage` / `Cancel` 不在此列：聊天入口归宿主核心是当前的架构事实，但
 /// 那是"还没搬"，不是"不能搬"；真有需要时把这条删掉即可，不需要动机制。
@@ -178,13 +199,12 @@ pub fn command_is_host_reserved(name: &str) -> bool {
 /// 启动期逐人格门控（core main.rs）与运行期 `Agent::apply_capabilities` /
 /// `Agent::reapply_module_gating` 共用本判定，避免两套规则漂移。
 /// （persona 白名单单轨：不在名单里的模块对该人格不生效。）
-pub fn profile_allows_module(profile: &crate::config::TeamMember, module_id: &str) -> bool {
-    if profile.enabled_modules.is_empty() {
+pub fn profile_allows_module(enabled_modules: &[String], module_id: &str) -> bool {
+    if enabled_modules.is_empty() {
         return true;
     }
     let wanted = canonical_module_id(module_id);
-    profile
-        .enabled_modules
+    enabled_modules
         .iter()
         .any(|listed| canonical_module_id(listed) == wanted)
 }
@@ -563,12 +583,56 @@ fn apply_claim_services(
 /// 目录工厂：每次调用产出一批**全新**模块实例。
 pub type PersonaCatalogFn = Arc<dyn Fn() -> Vec<Arc<dyn echo_module::Module>> + Send + Sync>;
 
+/// 一个人格实例在该层的**身份令牌**。
+///
+/// 用途只有一个：判断"这个作用域还是当前那个人格建的那一层吗"。人格重启 /
+/// 运行期重建会产生**新的**令牌，旧作用域随之作废并重建——否则命令会作用在
+/// 已经没人用的那套适配器上（全程不报错，只是作用到了别人身上）。
+///
+/// 为什么是令牌而不是 `Weak<Agent>`：宿主不该知道 `Agent` 这个类型存在
+/// （见 crate 文档）。令牌由持有 Agent 的那一层自己保存，宿主只比对指针。
+#[derive(Clone)]
+pub struct PersonaKey(Arc<()>);
+
+impl PersonaKey {
+    pub fn new() -> Self {
+        Self(Arc::new(()))
+    }
+    /// 是否同一个令牌（克隆共享同一份，不同实例永不相等）。
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Default for PersonaKey {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for PersonaKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PersonaKey({:p})", Arc::as_ptr(&self.0))
+    }
+}
+
+/// 「这一层的人格宿主服务谁来注册」——宿主不实现它，只调用它。
+///
+/// 实现方是持有 `Arc<Agent>` 的那一层（`agent-module-loop` 的
+/// `persona_hosts::provide`）：它把工具表 / 技能表 / provider 适配器登记进
+/// 本层的 `Ctx`。宿主只负责把返回的 disposer 保管到作用域销毁。
+///
+/// 用回调而不是 trait 对象：实现方需要 `Arc<Agent>` 的所有权，回调在调用点
+/// 捕获最自然；trait 会逼实现方先给自己造一个 `Weak<Self>`。
+pub type PersonaHostProvider =
+    dyn Fn(&Arc<echo_context::Ctx>) -> Vec<echo_context::Disposer> + Send + Sync;
+
 /// 一个人格的模块作用域：独立 `Ctx`（父链继承）+ 独立注册表 + 已挂模块。
 pub struct PersonaScope {
     /// 本层作用域（`ModuleScope::root(child_ctx)`）。
     pub scope: Arc<echo_module::ModuleScope>,
-    /// 建这一层时的 agent（弱引用：见 `ModuleHost::persona_scopes` 的环说明）。
-    agent: std::sync::Weak<crate::agent::Agent>,
+    /// 建这一层时那个人格的令牌（见 [`PersonaKey`]）。
+    key: PersonaKey,
     /// 本层挂上的模块 id（诊断 / 面板）。
     pub mounted: Vec<String>,
     /// persona 宿主适配器的服务登记（`provide` 的返回值）：活到本层销毁。
@@ -576,12 +640,9 @@ pub struct PersonaScope {
 }
 
 impl PersonaScope {
-    /// 这一层是否仍对应**当前**的 agent（persona 重启后为 false）。
-    pub fn matches(&self, agent: &Arc<crate::agent::Agent>) -> bool {
-        self.agent
-            .upgrade()
-            .map(|current| Arc::ptr_eq(&current, agent))
-            .unwrap_or(false)
+    /// 这一层是否仍对应**当前**那个人格（persona 重启后为 false）。
+    pub fn matches(&self, key: &PersonaKey) -> bool {
+        self.key.same(key)
     }
 
     /// 本层的服务表（persona `Ctx`）。
@@ -594,7 +655,7 @@ impl std::fmt::Debug for PersonaScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PersonaScope")
             .field("mounted", &self.mounted)
-            .field("alive", &self.agent.strong_count())
+            .field("key", &self.key)
             .finish()
     }
 }
@@ -685,42 +746,49 @@ impl ModuleHost {
     ///
     /// 返回 `None` 的情形都是"照旧走进程级"：无根作用域 / 无目录工厂 /
     /// 这个 agent 没有 team_id（进程级核心服务代理不属于任何人格）。
-    pub fn persona_scope(&self, agent: &Arc<crate::agent::Agent>) -> Option<Arc<PersonaScope>> {
-        let team_id = agent.team_id()?;
+    pub fn persona_scope(
+        &self,
+        team_id: &str,
+        key: &PersonaKey,
+        provide_hosts: &PersonaHostProvider,
+    ) -> Option<Arc<PersonaScope>> {
         {
             let existing = self.persona_scopes.read();
-            if let Some(scope) = existing.get(&team_id) {
-                if scope.matches(agent) {
+            if let Some(scope) = existing.get(team_id) {
+                if scope.matches(key) {
                     return Some(Arc::clone(scope));
                 }
             }
         }
         let mut scopes = self.persona_scopes.write();
         // 双检：并发建两次没有意义，但也不能让后者覆盖前者的已挂模块。
-        if let Some(scope) = scopes.get(&team_id) {
-            if scope.matches(agent) {
+        if let Some(scope) = scopes.get(team_id) {
+            if scope.matches(key) {
                 return Some(Arc::clone(scope));
             }
             tracing::info!(
                 team_id = %team_id,
-                "persona 换了 agent（重启/重建）——重建模块作用域，适配器改绑新实例"
+                "persona 换了实例（重启/重建）——重建模块作用域，适配器改绑新实例"
             );
         }
-        let built = self.build_persona_scope(&team_id, agent)?;
-        scopes.insert(team_id, Arc::clone(&built));
+        let built = self.build_persona_scope(team_id, key, provide_hosts)?;
+        scopes.insert(team_id.to_string(), Arc::clone(&built));
         Some(built)
     }
 
     fn build_persona_scope(
         &self,
         team_id: &str,
-        agent: &Arc<crate::agent::Agent>,
+        key: &PersonaKey,
+        provide_hosts: &PersonaHostProvider,
     ) -> Option<Arc<PersonaScope>> {
         let root = self.root_scope()?;
         let factory = self.persona_catalog.read().clone()?;
         // 子作用域：父链继承宿主服务（实例 / 联邦端口 / 管理面…）。
         let child = root.ctx().child();
-        let hosts = crate::agent::persona_hosts::provide(&child, agent);
+        // 人格宿主适配器由**调用方**注册（见 [`PersonaHostProvider`]）：宿主
+        // 不知道这些适配器背后是谁，只保管它们的 disposer 到本层销毁。
+        let hosts = provide_hosts(&child);
         let scope = echo_module::ModuleScope::root(child);
         // Ctx 父链只继承服务，不继承独立注册表的事件出口。
         // 必须在 mount 前接线：workspace 等模块在挂载时保存 ctx.events，
@@ -768,7 +836,7 @@ impl ModuleHost {
         );
         Some(Arc::new(PersonaScope {
             scope,
-            agent: Arc::downgrade(agent),
+            key: key.clone(),
             mounted,
             _hosts: hosts,
         }))
@@ -776,17 +844,20 @@ impl ModuleHost {
 
     /// **按作用域分发命令**：先问该人格的作用域，落空再问进程级。
     ///
+    /// `persona` = 这条命令所属人格的作用域（调用方用 [`Self::persona_scope`]
+    /// 取；`None` = 这条命令不归属任何人格，例如进程级核心服务代理）。
+    ///
     /// 为什么"先人格后进程"：persona 作用域是根作用域的子集（只挂
     /// `tool/skill/provider`），两层的命令域**不重叠**；所以顺序不影响结果，
     /// 只影响一次查找的代价。先问人格是为了让"这条命令归谁"在日志/诊断里
     /// 与实际的执行者一致。
-    pub async fn dispatch_command_for(
+    pub async fn dispatch_command_in_scope(
         &self,
-        agent: &Arc<crate::agent::Agent>,
+        persona: Option<&PersonaScope>,
         command: &agent_module_management::protocol::BackendCommand,
     ) -> Option<Result<serde_json::Value, String>> {
         let name = command.kind_name();
-        if let Some(scope) = self.persona_scope(agent) {
+        if let Some(scope) = persona {
             if scope.scope.registry().command_owner(name).is_some() {
                 return scope
                     .scope
@@ -1517,12 +1588,94 @@ impl ModuleHost {
         ds
     }
 
+    /// 模块清单的**线协议投影**（`ModulesList` 事件的载荷）。
+    ///
+    /// ## 为什么投影归宿主而不是归命令处理者
+    ///
+    /// 这张表的每一列都来自 [`Self::descriptors`]——模块自己声明的身份、
+    /// 组合根写入的配置来源、supervisor 上报的运行态。它是**宿主事实的一次
+    /// 翻译**，不是"谁在处理命令"的知识。放在这里，任何入口（进程级命令泵、
+    /// 面板诊断、将来可能的 HTTP 接口）拿到的都是同一份投影；放在某个
+    /// 命令处理者身上，"换个入口就要抄一遍"是必然的。
+    ///
+    /// 只含 **enabled** 的模块：清单的语义是「当前挂载的模块」，不是「曾经
+    /// 发现的模块」。禁用即卸载，已卸载的不出现在这里——所以面板上没有
+    /// "已禁用"这一档，也没有开关可点（见 `document/modules/modules.md`
+    /// 「生命周期可观测性」）。
+    pub fn modules_list(&self) -> Vec<agent_module_management::protocol::ModuleInfo> {
+        self.descriptors()
+            .into_iter()
+            .filter(|d| d.enabled)
+            .map(|d| {
+                // 作用域由 kind 派生（宿主算一次，Panel 只显示）。
+                let gating = scope::scope_of_kind(&d.kind).as_str().to_string();
+                agent_module_management::protocol::ModuleInfo {
+                    id: d.id,
+                    name: d.name,
+                    version: d.version,
+                    kind: d.kind,
+                    description: d.description,
+                    tag: d.tag,
+                    author: d.author,
+                    builtin: d.builtin,
+                    runtime: d.runtime,
+                    package: d.package,
+                    gating,
+                    error: d.error,
+                    config_origin: d.config_origin,
+                    state: d.state,
+                    restarts: d.restarts,
+                    generation: d.generation,
+                    source_path: d.source_path,
+                    command: d.command,
+                    args: d.args,
+                    env_keys: d.env_keys,
+                    required_services: d.required_services,
+                    // 真实来源：模块清单的 `provides`（模块自己声明）。
+                    // 此前这里读一张硬编码表（4 个模块），与真实 `provide`
+                    // 调用是两处独立源——新增模块没人会记得补。
+                    provides_services: d.provided_services,
+                    optional_services: d.optional_services,
+                    pending_services: d.pending_services,
+                    subscribed_events: d.subscribed_events,
+                }
+            })
+            .collect()
+    }
+
     /// 重载一个模块（卸下 → 重新挂载）。
     ///
-    /// 面板的「重启」按钮走这条：让模块按新配置 / 新外部依赖重新初始化
+    /// 面板的「重启」按钮走这条：让模块按最新配置 / 新外部依赖重新初始化
     /// （子进程重连、实例进程重启），不触碰任何持久化状态。
+    ///
+    /// **不做防自锁判定**——那条判据属于「谁有权发起重启」，是命令层的策略，
+    /// 见 [`Self::restart_module`]。
     pub fn restart(&self, id: &str) -> Result<(), String> {
         self.registry.restart(id, &self.ctx())
+    }
+
+    /// 面板「重启」按钮的完整语义：防自锁判定 + 按运行形态选路径。
+    ///
+    /// 三条边界（全部来自这里的实现，不是调用方的猜测）：
+    ///
+    /// 1. **管理面模块重启 = 自锁**：先卸下就是先断 management WS，Panel 立即
+    ///    失联且无法经界面恢复。直接拒绝，让调用方回一条可读的原因。
+    /// 2. **外部条目走热替换**：`upgrade` 握手成功后原子切换流量并排空旧进程，
+    ///    握手失败时旧实例继续服务——与「停下再起」不是一回事。
+    /// 3. **进程内模块走重挂载**：`registry.restart`。
+    pub async fn restart_module(&self, id: &str) -> Result<(), String> {
+        if id == MANAGEMENT_PANEL_MODULE_ID {
+            return Err(
+                "管理面模块承载 management 通道，重启会断开 Panel；如需重载请重启 Core 服务"
+                    .to_string(),
+            );
+        }
+        if self.is_external_entry(id) {
+            self.upgrade_subprocess(id, std::time::Duration::from_secs(30))
+                .await
+        } else {
+            self.restart(id)
+        }
     }
 
     /// 记录「定义从哪来 / 怎么启动」（组合根装配期，面板技术信息用）。
@@ -1580,13 +1733,44 @@ impl ModuleHost {
 mod tests {
     use super::*;
 
-    // ── persona 作用域（S10：对齐 `ctx.fork()`）────────────────────────
+    /// 测试专用服务键：验证"子作用域沿父链看见根层注册的服务"。
+    ///
+    /// 用自定义键而不是某个真实模块的 `host_keys`：这条测试问的是**作用域
+    /// 继承机制**，与"哪个模块要什么"无关。搬出 loop 之前它借的是
+    /// `TOOLS_HOST`，那让宿主 crate 的测试反过来依赖了工具模块的 trait。
+    static PROBE_KEY: echo_context::ServiceKey<String> =
+        echo_context::ServiceKey::new("test.host.probe");
 
-    /// 测试用模块：`kind` 可控、记下自己 mount 时看到的 `ctx` 键，带一条命令。
+    /// 测试用模块：`kind` 可控、带一条命令、在 `mount` 时留下可观察的痕迹。
     struct ScopeProbeModule {
         manifest: echo_module::ModuleManifest,
-        /// mount 时本层 `Ctx` 里 TOOLS_HOST 指向的注册表（识别"绑到谁"）。
-        seen_tools: Arc<parking_lot::Mutex<Option<Arc<agent_module_tools::ToolRegistry>>>>,
+        /// mount 次数（验证"人格作用域里是新实例而非克隆"）。
+        mounts: Arc<std::sync::atomic::AtomicUsize>,
+        /// mount 时本层 `Ctx` 沿父链看到的探针值（`None` = 不关心）。
+        seen_probe: Option<Arc<parking_lot::Mutex<Option<String>>>>,
+        /// mount 时是否向本层事件出口发一条事件（验证出口在挂载前就绪）。
+        emit_on_mount: bool,
+    }
+
+    impl ScopeProbeModule {
+        fn new(id: &str, kind: &str) -> Self {
+            Self {
+                manifest: echo_module::ModuleManifest::builtin(id, id, "0.0.0", kind, "test probe"),
+                mounts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                seen_probe: None,
+                emit_on_mount: false,
+            }
+        }
+
+        fn watching_probe(mut self, seen: Arc<parking_lot::Mutex<Option<String>>>) -> Self {
+            self.seen_probe = Some(seen);
+            self
+        }
+
+        fn emitting(mut self) -> Self {
+            self.emit_on_mount = true;
+            self
+        }
     }
 
     impl echo_module::Module for ScopeProbeModule {
@@ -1594,11 +1778,17 @@ mod tests {
             &self.manifest
         }
         fn mount(&self, ctx: &echo_module::MountContext) -> echo_module::ModuleMountResult {
+            self.mounts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(mctx) = ctx.ctx.as_ref() {
-                let host = mctx
-                    .service(&agent_module_tools::host_keys::TOOLS_HOST)
-                    .expect("persona 作用域必须先提供 TOOLS_HOST");
-                *self.seen_tools.lock() = Some(host.registry());
+                if let Some(seen) = &self.seen_probe {
+                    *seen.lock() = mctx.service(&PROBE_KEY);
+                }
+                if self.emit_on_mount {
+                    // 事件出口必须在 mount **之前**接线：模块在这里保存
+                    // `ctx.events` 之后只会用它，事后补接线等于没接。
+                    ctx.emit("probe.mounted", serde_json::json!(null));
+                }
             }
             Ok(Vec::new())
         }
@@ -1612,6 +1802,23 @@ mod tests {
         ) -> Option<Result<serde_json::Value, String>> {
             (name == "ToggleTool").then(|| Ok(serde_json::json!({"by": self.manifest.id.clone()})))
         }
+    }
+
+    /// 一个"人格"的替身：身份令牌 + 它自己的那层东西。
+    ///
+    /// 搬出 loop 之前这里是真的 `Arc<Agent>`。宿主不该认识 Agent（见 crate
+    /// 文档），所以测试也跟着换成令牌 + 回调——这正好也是**新接缝的形状**。
+    fn persona() -> PersonaKey {
+        PersonaKey::new()
+    }
+
+    /// 不注册任何人格宿主服务的提供者（作用域机制本身不需要它们）。
+    fn no_hosts(_ctx: &Arc<echo_context::Ctx>) -> Vec<echo_context::Disposer> {
+        Vec::new()
+    }
+
+    fn probe(id: &str, kind: &str) -> Arc<dyn echo_module::Module> {
+        Arc::new(ScopeProbeModule::new(id, kind))
     }
 
     /// 只记录 `mount` 时看到的 `MountContext::config` 的探针。
@@ -1643,205 +1850,167 @@ mod tests {
             seen,
         })
     }
-
-    /// 探针模块 + 它在 mount 时看到的工具表（测试随后读那个 `Option`）。
-    type Probe = (
-        Arc<dyn echo_module::Module>,
-        Arc<parking_lot::Mutex<Option<Arc<agent_module_tools::ToolRegistry>>>>,
-    );
-
-    fn probe(id: &str, kind: &str) -> Probe {
-        let seen = Arc::new(parking_lot::Mutex::new(None));
-        let module = Arc::new(ScopeProbeModule {
-            manifest: echo_module::ModuleManifest::builtin(id, id, "0.0.0", kind, "test probe"),
-            seen_tools: Arc::clone(&seen),
-        });
-        (module as Arc<dyn echo_module::Module>, seen)
-    }
-
     /// 最小 provider：作用域测试不跑模型，只要一个合法的 `LlmProvider`。
-    struct NullProvider;
 
-    #[async_trait::async_trait]
-    impl crate::llm::LlmProvider for NullProvider {
-        fn name(&self) -> &str {
-            "null"
-        }
-        fn default_model(&self) -> &str {
-            "null"
-        }
-        async fn chat(
-            &self,
-            _request: &crate::llm::ChatRequest,
-        ) -> Result<crate::llm::ChatResponse, crate::llm::LlmError> {
-            Err(crate::llm::LlmError::Config(
-                "not used in scope tests".into(),
-            ))
-        }
-        async fn chat_stream(
-            &self,
-            request: &crate::llm::ChatRequest,
-            _tx: tokio::sync::mpsc::UnboundedSender<crate::llm::ChatChunk>,
-        ) -> Result<crate::llm::ChatResponse, crate::llm::LlmError> {
-            self.chat(request).await
-        }
-    }
+    // ── persona 作用域的机制（S10：对齐 `ctx.fork()`）──────────────────
 
-    fn scope_agent(team: &str) -> Arc<crate::agent::Agent> {
-        let agent = Arc::new(crate::agent::Agent::new(
-            Arc::new(NullProvider),
-            crate::config::AgentConfig::default(),
-            crate::skill::SkillRegistry::new(),
-            agent_module_tools::ToolRegistry::new(),
-            Arc::new(echo_defs::module_instance::InstanceRegistry::new()),
-        ));
-        agent.set_team_id(Some(team.to_string()));
-        agent
-    }
-
-    /// 人格作用域必须继承模块事件出口，且在挂载前接线。
-    /// workspace 的命令通过事件返回列表；丢失出口时命令仍成功，但 UI 超时。
-    #[tokio::test]
-    async fn persona_workspace_response_reaches_host_event_sink() {
-        let host = ModuleHost::new();
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let captured = seen.clone();
-        host.set_event_sink(Arc::new(move |event| captured.lock().unwrap().push(event)));
-        host.attach_root_ctx(Arc::new(echo_context::Ctx::default()));
-        host.set_persona_catalog(Arc::new(|| vec![agent_module_workspace::module("test")]));
-        let agent = scope_agent("workspace-event-test");
-        let scope = host.persona_scope(&agent).expect("persona scope");
-        let result = scope
-            .scope
-            .registry()
-            .dispatch_command_async(
-                "RequestWorkspaceSessions",
-                serde_json::json!({"team_id": "workspace-event-test"}),
-            )
-            .await;
-        assert!(matches!(result, Some(Ok(_))), "{result:?}");
-        let events = seen.lock().unwrap();
-        assert!(
-            events.iter().any(|event| {
-                event.name == agent_module_workspace::events::BACKEND_EVENT
-                    && event.payload["WorkspaceSessions"]["team_id"] == "workspace-event-test"
-            }),
-            "workspace response must reach the host event bridge: {events:?}"
-        );
-    }
-
-    /// **每个 persona 拿到自己的宿主适配器**——这是 `ctx.fork()` 的全部意义。
+    /// 换了令牌（= 人格重启 / 运行期重建）→ 作用域重建，适配器改绑新实例。
     ///
-    /// 反例（S10 之前）：四个 `Agent*CommandHost` 一律绑进程级核心服务代理，
-    /// 命令"作用于谁"只能靠调用方恰好持有哪个 `Arc`，或靠一段逐人格 fan-out
-    /// 补回来。
+    /// 这是 [`PersonaKey`] 存在的**唯一理由**。反例：不重建就会出现"命令作用
+    /// 在已经没人用的那套适配器上"——全程不报错，只是作用到了别人身上。
     #[tokio::test]
-    async fn persona_scopes_bind_their_own_host_adapters() {
+    async fn persona_scope_is_rebuilt_when_the_key_changes() {
         let host = ModuleHost::new();
-        let root_ctx = Arc::new(echo_context::Ctx::default());
-        host.attach_root_ctx(root_ctx);
+        host.attach_root_ctx(Arc::new(echo_context::Ctx::default()));
         host.set_persona_catalog(Arc::new(Vec::new));
 
-        let a = scope_agent("a");
-        let b = scope_agent("b");
-        let scope_a = host.persona_scope(&a).expect("persona a 作用域");
-        let scope_b = host.persona_scope(&b).expect("persona b 作用域");
+        let first = persona();
+        let scope_first = host.persona_scope("a", &first, &no_hosts).expect("scope 1");
+        // 同 id、不同令牌 = 人格重建。
+        let second = persona();
+        let scope_second = host
+            .persona_scope("a", &second, &no_hosts)
+            .expect("scope 2");
+        assert!(
+            !Arc::ptr_eq(&scope_first.scope, &scope_second.scope),
+            "换了令牌必须重建作用域"
+        );
+        // 同一个令牌再来一次 = 复用，不重建。
+        let again = host
+            .persona_scope("a", &second, &no_hosts)
+            .expect("scope 3");
+        assert!(Arc::ptr_eq(&scope_second.scope, &again.scope));
+    }
 
-        let tools_a = scope_a
-            .ctx()
-            .service(&agent_module_tools::host_keys::TOOLS_HOST)
-            .expect("TOOLS_HOST")
-            .registry();
-        let tools_b = scope_b
-            .ctx()
-            .service(&agent_module_tools::host_keys::TOOLS_HOST)
-            .expect("TOOLS_HOST")
-            .registry();
+    /// 每个人格一层独立注册表；层内命令不会落到别人那层。
+    #[tokio::test]
+    async fn persona_scopes_have_independent_registries() {
+        let host = ModuleHost::new();
+        host.attach_root_ctx(Arc::new(echo_context::Ctx::default()));
+        host.set_persona_catalog(Arc::new(|| vec![probe("test.tool", "tool")]));
+
+        let (ka, kb) = (persona(), persona());
+        let scope_a = host.persona_scope("a", &ka, &no_hosts).expect("scope a");
+        let scope_b = host.persona_scope("b", &kb, &no_hosts).expect("scope b");
+
+        let module_a = scope_a.scope.registry().module("test.tool").expect("a");
+        let module_b = scope_b.scope.registry().module("test.tool").expect("b");
         assert!(
-            Arc::ptr_eq(&tools_a, &a.tools),
-            "a 的适配器必须指向 a 的工具表"
+            !Arc::ptr_eq(&module_a, &module_b),
+            "两层必须是不同实例（同一实例会让模块内部的 ServiceSlot 互相覆盖）"
         );
         assert!(
-            Arc::ptr_eq(&tools_b, &b.tools),
-            "b 的适配器必须指向 b 的工具表"
-        );
-        assert!(
-            !Arc::ptr_eq(&tools_a, &tools_b),
-            "两个人格不能共用同一份适配器（那正是 S10 之前的形状）"
-        );
-        // 父链继承：shell / 实例等进程级服务对子作用域仍可见。
-        assert!(
-            scope_a
-                .ctx()
-                .service(&agent_module_shell::host_keys::SHELL_HOST)
-                .is_some(),
-            "子作用域必须继承根层的进程级能力"
+            !std::ptr::eq(scope_a.scope.registry(), scope_b.scope.registry()),
+            "两层必须是不同注册表"
         );
     }
 
-    /// persona 作用域里的模块是**新实例**，不是根层那份的克隆。
-    ///
-    /// 这条防的是最阴的一类 bug：模块实例内部持有 `ServiceSlot`，同一实例
-    /// 挂进两层会让两层的槽互相覆盖——第一个人格的适配器被第二个人格顶掉，
-    /// 全程没有任何报错（只是"命令作用到了别人身上"）。
+    /// 只有 `kind = tool/skill/provider` 进人格作用域，其余留在进程级。
     #[tokio::test]
-    async fn persona_scoped_modules_are_fresh_instances() {
+    async fn only_persona_scoped_kinds_are_mounted_per_persona() {
         let host = ModuleHost::new();
         host.attach_root_ctx(Arc::new(echo_context::Ctx::default()));
         host.set_persona_catalog(Arc::new(|| {
-            vec![probe("test.tool", "tool").0, probe("test.loop", "loop").0]
+            vec![
+                probe("test.tool", "tool"),
+                probe("test.skill", "skill"),
+                probe("test.provider", "provider"),
+                probe("test.loop", "loop"),
+                probe("test.federation", "federation"),
+            ]
+        }));
+        let key = persona();
+        let scope = host.persona_scope("a", &key, &no_hosts).expect("scope");
+        let mut mounted = scope.mounted.clone();
+        mounted.sort();
+        assert_eq!(mounted, vec!["test.provider", "test.skill", "test.tool"]);
+    }
+
+    /// 子作用域沿父链看见根层注册的服务（`ctx.fork` 的继承语义）。
+    #[tokio::test]
+    async fn persona_scope_inherits_parent_services() {
+        let root_ctx = Arc::new(echo_context::Ctx::default());
+        let _keep = root_ctx
+            .provide(&PROBE_KEY, "from-root".to_string())
+            .expect("root provide");
+        let host = ModuleHost::new();
+        host.attach_root_ctx(root_ctx);
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        let captured = Arc::clone(&seen);
+        host.set_persona_catalog(Arc::new(move || {
+            vec![Arc::new(
+                ScopeProbeModule::new("test.tool", "tool").watching_probe(Arc::clone(&captured)),
+            ) as Arc<dyn echo_module::Module>]
         }));
 
-        let scope_a = host.persona_scope(&scope_agent("a")).expect("scope a");
-        let scope_b = host.persona_scope(&scope_agent("b")).expect("scope b");
-
-        // 只有 kind = tool/skill/provider 进人格作用域。
-        assert_eq!(scope_a.mounted, vec!["test.tool".to_string()]);
-        assert_eq!(scope_b.mounted, vec!["test.tool".to_string()]);
-
-        let pa = scope_a
-            .scope
-            .registry()
-            .module("test.tool")
-            .expect("module a");
-        let pb = scope_b
-            .scope
-            .registry()
-            .module("test.tool")
-            .expect("module b");
-        assert!(
-            !Arc::ptr_eq(&pa, &pb),
-            "两层必须是不同实例（同一实例会让 ServiceSlot 互相覆盖）"
+        let key = persona();
+        host.persona_scope("a", &key, &no_hosts).expect("scope");
+        assert_eq!(
+            seen.lock().clone().as_deref(),
+            Some("from-root"),
+            "人格作用域的模块必须看得见根层服务"
         );
     }
 
-    /// persona 换了 agent（重启 / 运行时重建）→ 作用域重建，适配器改绑新实例。
+    /// 人格宿主服务由**调用方**注册（[`PersonaHostProvider`]），且活到本层销毁。
+    ///
+    /// 宿主不认识这些适配器背后是谁；它只负责调用一次、保管 disposer。
     #[tokio::test]
-    async fn persona_scope_is_rebuilt_when_the_agent_changes() {
+    async fn persona_hosts_are_provided_by_the_caller() {
         let host = ModuleHost::new();
         host.attach_root_ctx(Arc::new(echo_context::Ctx::default()));
         host.set_persona_catalog(Arc::new(Vec::new));
 
-        let first = scope_agent("a");
-        let scope_first = host.persona_scope(&first).expect("scope 1");
-        let second = scope_agent("a"); // 同 id、不同实例 = persona 重建
-        let scope_second = host.persona_scope(&second).expect("scope 2");
-        assert!(
-            !Arc::ptr_eq(&scope_first.scope, &scope_second.scope),
-            "换了 agent 必须重建作用域（否则命令作用在已经没人用的旧实例上）"
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let provide_hosts = move |ctx: &Arc<echo_context::Ctx>| -> Vec<echo_context::Disposer> {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            vec![ctx
+                .provide(&PROBE_KEY, "persona-host".to_string())
+                .expect("provide persona host")]
+        };
+
+        let key = persona();
+        let scope = host
+            .persona_scope("a", &key, &provide_hosts)
+            .expect("scope");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            scope.ctx().service(&PROBE_KEY).as_deref(),
+            Some("persona-host"),
+            "提供者注册的服务必须落在本层 Ctx 上"
         );
-        let tools = scope_second
-            .ctx()
-            .service(&agent_module_tools::host_keys::TOOLS_HOST)
-            .expect("TOOLS_HOST")
-            .registry();
+        // 复用同一层不重复注册（否则第二次 provide 会因键已存在而失败）。
+        host.persona_scope("a", &key, &provide_hosts)
+            .expect("reuse");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// 人格作用域必须继承模块事件出口，且**在挂载前**接线。
+    ///
+    /// workspace 之类的模块在 `mount` 里保存 `ctx.events`，事后补接线等于没接：
+    /// 命令照常成功，响应事件静默丢失，Panel 一路等到超时。
+    #[tokio::test]
+    async fn persona_scope_wires_event_sink_before_mount() {
+        let host = ModuleHost::new();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        host.set_event_sink(Arc::new(move |event| captured.lock().unwrap().push(event)));
+        host.attach_root_ctx(Arc::new(echo_context::Ctx::default()));
+        host.set_persona_catalog(Arc::new(|| {
+            vec![
+                Arc::new(ScopeProbeModule::new("test.tool", "tool").emitting())
+                    as Arc<dyn echo_module::Module>,
+            ]
+        }));
+
+        let key = persona();
+        host.persona_scope("a", &key, &no_hosts).expect("scope");
+        let events = seen.lock().unwrap();
         assert!(
-            Arc::ptr_eq(&tools, &second.tools),
-            "重建后的适配器必须指向新 agent"
+            events.iter().any(|event| event.name == "probe.mounted"),
+            "mount 期间发的事件没到达宿主出口（说明接线晚于挂载）: {events:?}"
         );
-        // 同一个 agent 再来一次 = 复用，不重建。
-        let again = host.persona_scope(&second).expect("scope 3");
-        assert!(Arc::ptr_eq(&scope_second.scope, &again.scope));
     }
 
     /// 人格作用域的模块**必须**看到 `[module.config]`（2026-11 修）。
@@ -1855,15 +2024,14 @@ mod tests {
         let host = ModuleHost::new();
         host.attach_root_ctx(Arc::new(echo_context::Ctx::default()));
         let seen = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
-        let captured = seen.clone();
+        let captured = Arc::clone(&seen);
         host.set_persona_catalog(Arc::new(move || {
-            let captured = captured.clone();
-            vec![config_probe("test.tool.cfg", captured)]
+            vec![config_probe("test.tool.cfg", Arc::clone(&captured))]
         }));
         host.set_configs([("test.tool.cfg", serde_json::json!({"roots": ["/srv/docs"]}))]);
 
-        let agent = scope_agent("a");
-        host.persona_scope(&agent).expect("persona scope");
+        let key = persona();
+        host.persona_scope("a", &key, &no_hosts).expect("scope");
 
         let configs = seen.lock().clone();
         assert_eq!(configs.len(), 1, "应恰好挂载一次: {configs:?}");
@@ -1873,41 +2041,46 @@ mod tests {
         );
     }
 
-    /// 命令按作用域分发：人格作用域认领的命令在那一层执行。
+    /// 命令按作用域分发：人格层认领的走人格层，否则回落进程级。
     #[tokio::test]
-    async fn dispatch_command_for_uses_the_persona_scope() {
+    async fn dispatch_command_in_scope_prefers_persona_then_root() {
         let host = ModuleHost::new();
         host.attach_root_ctx(Arc::new(echo_context::Ctx::default()));
-        // 根层挂一个同名命令域的模块（模拟进程级 + 人格级并存的现状）。
-        host.set_persona_catalog(Arc::new(|| vec![probe("test.tool.persona", "tool").0]));
+        // 根层放一个认领同名命令的模块（模拟进程级 + 人格级并存的现状）。
+        host.register_and_mount(probe("test.tool.root", "tool"))
+            .expect("mount root probe");
+        host.set_persona_catalog(Arc::new(|| vec![probe("test.tool.persona", "tool")]));
 
-        let agent = scope_agent("a");
         let command = agent_module_management::protocol::BackendCommand::ToggleTool {
             name: "x".into(),
             enabled: true,
         };
+
+        let key = persona();
+        let scope = host.persona_scope("a", &key, &no_hosts).expect("scope");
         let outcome = host
-            .dispatch_command_for(&agent, &command)
+            .dispatch_command_in_scope(Some(&scope), &command)
             .await
-            .expect("persona 作用域认得这条命令");
+            .expect("人格作用域认得这条命令");
         assert_eq!(
             outcome.expect("ok")["by"],
             "test.tool.persona",
             "必须由人格作用域里那份模块处理"
         );
 
-        // 没有人格（核心服务代理）→ 回落根层，根层没人认领 → None。
-        let core = Arc::new(crate::agent::Agent::new(
-            Arc::new(NullProvider),
-            crate::config::AgentConfig::default(),
-            crate::skill::SkillRegistry::new(),
-            agent_module_tools::ToolRegistry::new(),
-            Arc::new(echo_defs::module_instance::InstanceRegistry::new()),
-        ));
-        assert!(
-            host.dispatch_command_for(&core, &command).await.is_none(),
-            "没有 team_id 的 agent 不该拿到人格作用域"
-        );
+        // 没有人格（进程级核心服务代理）→ 回落根层。
+        let root = host
+            .dispatch_command_in_scope(None, &command)
+            .await
+            .expect("根层认得这条命令");
+        assert_eq!(root.expect("ok")["by"], "test.tool.root");
+
+        // 谁都不认领 → None（不是错误，是"不归我"）。
+        let nobody = agent_module_management::protocol::BackendCommand::RequestTeamsList;
+        assert!(host
+            .dispatch_command_in_scope(None, &nobody)
+            .await
+            .is_none());
     }
 
     // ── 宿主保留名单的纪律 ──────────────────────────────────────────────
@@ -2198,8 +2371,7 @@ mod tests {
     ///    是监督器的——自述说"我想依赖 loop"不等于"此刻缺 loop"）。
     #[test]
     fn claim_services_fill_declarations_only() {
-        let manifest =
-            echo_module::ModuleManifest::builtin("ext.mod", "外部模块", "0", "tool", "");
+        let manifest = echo_module::ModuleManifest::builtin("ext.mod", "外部模块", "0", "tool", "");
         let mut d = ModuleDescriptor::from(&manifest);
         d.pending_services = vec!["loop".to_string()];
         d.state = "ready".into();
@@ -2279,17 +2451,12 @@ mod tests {
 
     #[test]
     fn profile_allows_module_is_whitelist_only() {
-        use crate::config::TeamMember;
         // 空白名单 = 全部允许
-        let member = TeamMember::default();
-        assert!(profile_allows_module(&member, TOOLS_BUILTIN_MODULE_ID));
+        assert!(profile_allows_module(&[], TOOLS_BUILTIN_MODULE_ID));
         // 白名单非空 = 仅列出项
-        let member = TeamMember {
-            enabled_modules: vec![SKILLS_DIR_MODULE_ID.to_string()],
-            ..Default::default()
-        };
-        assert!(profile_allows_module(&member, SKILLS_DIR_MODULE_ID));
-        assert!(!profile_allows_module(&member, TOOLS_BUILTIN_MODULE_ID));
+        let allow = vec![SKILLS_DIR_MODULE_ID.to_string()];
+        assert!(profile_allows_module(&allow, SKILLS_DIR_MODULE_ID));
+        assert!(!profile_allows_module(&allow, TOOLS_BUILTIN_MODULE_ID));
     }
 
     // ── 声明式注入：就绪等待 + 依赖变更追平（echo-fabric-arch v0.6）──────

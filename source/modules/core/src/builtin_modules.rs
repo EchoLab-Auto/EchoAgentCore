@@ -370,7 +370,7 @@ fn reject_reserved_commands(catalog: &[Arc<dyn Module>]) -> anyhow::Result<()> {
     for module in catalog {
         let id = module.manifest().id.clone();
         for command in module.handled_commands() {
-            if agent_module_loop::modules::command_is_host_reserved(&command) {
+            if agent_module_host::command_is_host_reserved(&command) {
                 return Err(anyhow::anyhow!(
                     "{id} declares host-reserved command {command}: the dispatcher will never \
                      route it to the module (remove the declaration or the reservation)"
@@ -426,13 +426,13 @@ mod catalog_shape_tests {
         let mut unclassified = Vec::new();
         for module in &catalog {
             let manifest = module.manifest();
-            if !agent_module_loop::modules::kind_is_classified(&manifest.kind) {
+            if !agent_module_host::kind_is_classified(&manifest.kind) {
                 unclassified.push(format!("{} (kind={})", manifest.id, manifest.kind));
             }
         }
         assert!(
             unclassified.is_empty(),
-            "以下模块的 kind 未在 `agent_module_loop::modules::KIND_SCOPE` 登记，\
+            "以下模块的 kind 未在 `agent_module_host::KIND_SCOPE` 登记，\
              新增 kind 必须显式声明作用域（Persona = 可被 persona 白名单关掉；\
              Process = 进程级）：\n{}",
             unclassified.join("\n")
@@ -453,7 +453,7 @@ mod catalog_shape_tests {
                 (manifest.id.clone(), manifest.kind.clone())
             })
             .collect();
-        let gated = agent_module_loop::modules::persona_scoped_ids(&registered);
+        let gated = agent_module_host::persona_scoped_ids(&registered);
 
         // 改造前 `GATED_MODULE_IDS: [&str; 5]` 的全部成员。
         for id in [
@@ -503,7 +503,7 @@ mod catalog_shape_tests {
     /// 运维写 `enabled = false` 就会被静默忽略，而系统半死不活地起来。
     #[test]
     fn kernel_modules_cannot_be_disabled_but_capabilities_can() {
-        use agent_module_loop::modules::{disabled_kernel_modules, MountStep};
+        use agent_module_host::{disabled_kernel_modules, MountStep};
 
         let catalog = catalog("0.0.0-test").expect("目录构造");
         let ids: Vec<String> = catalog
@@ -522,15 +522,12 @@ mod catalog_shape_tests {
         }
 
         // ① 能力模块可关：不报违规。
-        let plan = vec![MountStep::new(
-            agent_module_loop::modules::SHELL_MODULE_ID,
-            false,
-        )];
+        let plan = vec![MountStep::new(agent_module_host::SHELL_MODULE_ID, false)];
         assert_eq!(disabled_kernel_modules(&ids, &plan), None);
 
         // ② kernel 模块不可关：必须被抓到并点名。
         let plan = vec![
-            MountStep::new(agent_module_loop::modules::SHELL_MODULE_ID, false),
+            MountStep::new(agent_module_host::SHELL_MODULE_ID, false),
             MountStep::new(echo_session::module::MODULE_ID, false),
         ];
         assert_eq!(
@@ -554,17 +551,16 @@ mod catalog_shape_tests {
             .filter(|module| module.manifest().id != agent_module_workspace::MODULE_ID)
             .map(|module| module.manifest().id.clone())
             .collect();
-        let declared: std::collections::BTreeSet<String> =
-            agent_module_loop::modules::BUILTIN_MODULE_IDS
-                .iter()
-                .map(|id| (*id).to_string())
-                .collect();
+        let declared: std::collections::BTreeSet<String> = agent_module_host::BUILTIN_MODULE_IDS
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
 
         let missing_from_list: Vec<&String> = from_catalog.difference(&declared).collect();
         let missing_from_catalog: Vec<&String> = declared.difference(&from_catalog).collect();
         assert!(
             missing_from_list.is_empty() && missing_from_catalog.is_empty(),
-            "`agent_module_loop::modules::BUILTIN_MODULE_IDS` 与 catalog 漂移：\n\
+            "`agent_module_host::BUILTIN_MODULE_IDS` 与 catalog 漂移：\n\
              catalog 有、清单缺：{missing_from_list:?}\n\
              清单有、catalog 缺：{missing_from_catalog:?}\n\
              → 补 `source/modules/echo-agent/src/modules.rs` 的常量，并同步 \
@@ -717,7 +713,7 @@ mod tests {
     fn module_skills_are_parseable_and_attributed() {
         let cases: [(&str, &str, &str); 2] = [
             (
-                agent_module_loop::modules::SUBAGENT_MODULE_ID,
+                agent_module_host::SUBAGENT_MODULE_ID,
                 agent_module_subagent::SKILL_MARKDOWN,
                 "subagent-delegation",
             ),

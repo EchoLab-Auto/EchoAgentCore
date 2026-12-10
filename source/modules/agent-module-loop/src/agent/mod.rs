@@ -1030,6 +1030,47 @@ impl Agent {
         }
     }
 
+    /// 注入**人格宿主适配器的注册者**（组合根在 `Arc::new(agent)` 之后调用）。
+    ///
+    /// 为什么不是 `Agent::new` 的入参：provider 要捕获 `Arc<Agent>`（四个
+    /// `Agent*CommandHost` 都持有它），而 `new` 时还没有 `Arc`。
+    ///
+    /// 注入后该 agent 才会有**自己那层**模块作用域；未注入时条条命令走进程级
+    /// （单测 / 裸装配的既有行为，不变）。
+    pub fn set_persona_hosts(&self, provider: std::sync::Arc<crate::modules::PersonaHostProvider>) {
+        if let Ok(mut slot) = self.modules.persona_hosts.write() {
+            *slot = Some(provider);
+        } else {
+            tracing::warn!("persona_hosts slot busy, ignoring set_persona_hosts");
+        }
+    }
+
+    /// 造一份"把本 agent 的四个宿主适配器注册进人格作用域"的提供者。
+    ///
+    /// `AgentBuilder` 在 `Arc::new(agent)` 之后自动调用
+    /// [`Self::set_persona_hosts`] 注入它——组合根不需要记得做这件事，
+    /// 也就不会出现"某条构造路径忘了注入 → 那个人的命令作用到了别人身上"。
+    pub fn persona_host_provider(
+        agent: &std::sync::Arc<Agent>,
+    ) -> std::sync::Arc<crate::modules::PersonaHostProvider> {
+        let agent = std::sync::Arc::clone(agent);
+        std::sync::Arc::new(move |ctx: &std::sync::Arc<echo_context::Ctx>| {
+            crate::agent::persona_hosts::provide(ctx, &agent)
+        })
+    }
+
+    /// 取（必要时建立）本 agent 的模块作用域。
+    ///
+    /// 宿主需要的是「令牌 + 这一层怎么注册适配器」，而不是 `Agent` 本身——
+    /// 见 `agent-module-host` 的 crate 文档。未注入 provider / 没有 team_id
+    /// （进程级核心服务代理不属于任何人格）时返回 `None`，调用方回落进程级。
+    pub fn ensure_persona_scope(&self) -> Option<std::sync::Arc<crate::modules::PersonaScope>> {
+        let team_id = self.team_id()?;
+        let provider = self.modules.persona_hosts.read().ok()?.clone()?;
+        self.module_host()
+            .persona_scope(&team_id, &self.modules.persona_key, provider.as_ref())
+    }
+
     /// 注入全局禁用策略（组合根对每个 persona 调用一次）。
     pub fn set_global_policy(&self, policy: std::sync::Arc<GlobalPolicy>) {
         if let Ok(mut slot) = self.modules.global_policy.write() {
@@ -1872,7 +1913,9 @@ impl Agent {
                     "skill_inline_max_chars": self.model.config.read().await.skill_inline_max_chars,
                 }),
                 |module_id| match &capabilities {
-                    Some(cap) => crate::modules::profile_allows_module(cap, module_id),
+                    Some(cap) => {
+                        crate::modules::profile_allows_module(&cap.enabled_modules, module_id)
+                    }
                     // 没注入能力表 = 不启用任何人格级限制（单测/裸装配）。
                     None => true,
                 },

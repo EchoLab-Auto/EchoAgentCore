@@ -11,6 +11,7 @@ members = [
     "source/modules/agent-module-provider-llm",
     "source/modules/agent-module-skills",
     "source/modules/agent-module-federation",
+    "source/modules/agent-module-host",
     "source/modules/agent-module-loop",
     "source/modules/agent-module-self-update",
     "source/modules/agent-module-proxy",

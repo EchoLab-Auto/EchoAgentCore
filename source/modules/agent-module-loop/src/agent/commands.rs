@@ -320,7 +320,11 @@ impl Agent {
             // 而不是进程级核心服务代理的。无作用域（核心服务代理 / 未接线 /
             // 该命令域是进程级的）自动回落到进程级分发。
             let host = self.module_host();
-            if let Some(outcome) = host.dispatch_command_for(self, &probe).await {
+            let persona = self.ensure_persona_scope();
+            if let Some(outcome) = host
+                .dispatch_command_in_scope(persona.as_deref(), &probe)
+                .await
+            {
                 match outcome {
                     // 成功载荷**要转发**：联邦把事件放在这里返回（原因见
                     // `emit_module_command_result` 的文档）——此前丢弃它，
@@ -435,47 +439,15 @@ impl Agent {
                     ),
                 });
             }
-            BackendCommand::RestartModule { id } => {
-                // 防自锁：重启管理面模块 = 先卸下 management WS，Panel 立即
-                // 断连且无法经界面恢复（与禁用同一条约束）。
-                if id == crate::modules::MANAGEMENT_PANEL_MODULE_ID {
-                    self.emit(BackendEvent::ModuleOpResult {
-                        id: id.clone(),
-                        op: "restart".into(),
-                        ok: false,
-                        message: "管理面模块承载 management 通道，重启会断开 Panel；如需重载请重启 Core 服务".into(),
-                    });
-                    return;
-                }
-                // 外部条目使用 supervisor 的热替换：replacement 握手成功后
-                // 原子切换流量并排空旧进程；握手失败时旧实例继续服务。
-                let result = if self.module_host().is_external_entry(&id) {
-                    self.module_host()
-                        .upgrade_subprocess(&id, std::time::Duration::from_secs(30))
-                        .await
-                } else {
-                    self.module_host().restart(&id)
-                };
-                match result {
-                    Ok(()) => {
-                        self.emit(BackendEvent::ModuleOpResult {
-                            id: id.clone(),
-                            op: "restart".into(),
-                            ok: true,
-                            message: format!("{id} 已重启"),
-                        });
-                    }
-                    Err(error) => {
-                        self.emit(BackendEvent::ModuleOpResult {
-                            id: id.clone(),
-                            op: "restart".into(),
-                            ok: false,
-                            message: format!("restart {id} failed: {error}"),
-                        });
-                    }
-                }
-                // 两种结果都刷新列表：失败时状态同样可能已变（停下来了但没起来）。
-                self.emit_modules_list().await;
+            BackendCommand::RestartModule { .. } => {
+                // 模块自我管理面 = **进程级**命令（没有 team_id、不读人格状态、
+                // 只问宿主"帮我重启这个"），由 [`crate::process_commands`] 在
+                // 命令泵里处理。这里 fail-closed——理由与 `RenameApi` 同：落到
+                // 人格上等于让一个人格回答"全进程的模块怎么了"。
+                self.emit(BackendEvent::Error {
+                    session_id: None,
+                    message: "重启模块应由进程级处理器处理（命令泵接线异常）".into(),
+                });
             }
             // 工具管理面命令域已迁进 `agent-module-tools`（全模块化 S3：
             // 清单与启停本来就是这个模块拥有的东西）。这里只剩兜底。
@@ -486,7 +458,11 @@ impl Agent {
                 });
             }
             BackendCommand::RequestModulesList => {
-                self.emit_modules_list().await;
+                // 同 `RestartModule`：清单是宿主事实，不归人格。
+                self.emit(BackendEvent::Error {
+                    session_id: None,
+                    message: "模块清单应由进程级处理器处理（命令泵接线异常）".into(),
+                });
             }
             BackendCommand::RenameApi { .. } => {
                 // RenameApi 是**进程级**命令（改的是全局供应商池，不是某个人格），
@@ -822,62 +798,6 @@ impl Agent {
     pub async fn emit_teams_list(&self) {
         let teams = self.registry().map(|m| m.infos()).unwrap_or_default();
         self.emit(BackendEvent::TeamsList { teams });
-    }
-
-    /// 模块**提供**的服务键（依赖树的"我贡献什么"半边）。
-    ///
-    /// 这些键就是各模块 crate 里声明的服务常量（`agent-module-session` 的
-    /// `SESSION_FACTORY_SERVICE`、`agent-module-loop` 的 `SERVICE_KEY` 等），
-    /// Core 与模块之间的契约。大多数模块不提供任何服务（只消费宿主接缝），
-    /// 返回空。
-    /// Emit the full module list (`BackendEvent::ModulesList`).
-    pub async fn emit_modules_list(&self) {
-        let modules: Vec<crate::event::ModuleInfo> = self
-            .module_host()
-            .descriptors()
-            .into_iter()
-            // 清单的语义是「当前挂载的模块」，不是「曾经发现的模块」：
-            // 禁用即卸载，已卸载的模块不再出现在管理面清单里。
-            .filter(|d| d.enabled)
-            .map(|d| {
-                // id 在 move 进 ModuleInfo 之前取一份，用于查 provides 映射。
-                let _id = d.id.clone();
-                // 作用域由 kind 派生（Core 是唯一计算方，Panel 只显示）。
-                // 在 move 掉 `d.kind` 之前算好。
-                let gating = crate::modules::scope_of_kind(&d.kind).as_str().to_string();
-                crate::event::ModuleInfo {
-                    id: d.id.clone(),
-                    name: d.name,
-                    version: d.version,
-                    kind: d.kind,
-                    description: d.description,
-                    tag: d.tag,
-                    author: d.author,
-                    builtin: d.builtin,
-                    runtime: d.runtime,
-                    package: d.package,
-                    gating,
-                    error: d.error,
-                    config_origin: d.config_origin,
-                    state: d.state,
-                    restarts: d.restarts,
-                    generation: d.generation,
-                    source_path: d.source_path,
-                    command: d.command,
-                    args: d.args,
-                    env_keys: d.env_keys,
-                    required_services: d.required_services,
-                    // 真实来源：模块清单的 `provides`（模块自己声明）。
-                    // 此前这里读一张硬编码表（4 个模块），与真实 `provide`
-                    // 调用是两处独立源——新增模块没人会记得补。
-                    provides_services: d.provided_services,
-                    optional_services: d.optional_services,
-                    pending_services: d.pending_services,
-                    subscribed_events: d.subscribed_events,
-                }
-            })
-            .collect();
-        self.emit(BackendEvent::ModulesList { modules });
     }
 }
 

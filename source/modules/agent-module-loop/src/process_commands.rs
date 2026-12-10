@@ -17,10 +17,10 @@
 //!
 //! ## 与模块命令的关系
 //!
-//! 顺序是：**模块命令**（S1 的 `Contribution::Command`）→ **进程级命令**（本
-//! 模块）→ **人格命令**（`Agent::apply_command` 的内置分支）。模块排最前是因为
-//! 它可以被禁用（禁用后自然回落到后面的层，这就是我们要的"命令域归模块"）；
-//! 进程级命令排第二是因为它们**没有归属人格**，落到 agent 上只会多绕一圈。
+//! 顺序是：**模块自我管理面**（[`ModuleAdminHost`]）→ **进程级命令**（本模块）
+//! → **人格命令**（`Agent::apply_command` 的内置分支）。管理面排最前是因为
+//! 它连人格管理器都不需要（面板一连上就会问模块清单，那时 manager 可能还没
+//! 起来）；进程级命令排第二是因为它们**没有归属人格**，落到 agent 上只会多绕一圈。
 
 use std::sync::Arc;
 
@@ -29,6 +29,96 @@ use agent_module_management::protocol::BackendCommand;
 use crate::agent::registry::{AgentRegistry, TeamAdmin};
 use crate::agent::Agent;
 use crate::event::BackendEvent;
+
+/// **模块自我管理面**的执行环境（`RequestModulesList` / `RestartModule`）。
+///
+/// ## 为什么单独一个结构，而不是并进 [`ProcessCommandHost`]
+///
+/// 命令泵里那两条命令的处理位置在 `AgentManager` 就绪检查**之前**：
+/// 面板一连上管理面就会问清单，而人格管理器可能还没起来。并进
+/// `ProcessCommandHost` 会强迫调用方先备好 `admin` / `registry`——那是这两条
+/// 命令根本用不到的两样东西。
+///
+/// ## 为什么这两条命令不在 `Agent::apply_command` 里
+///
+/// 它们没有 `team_id`、不读任何人格状态、只问宿主"现在挂了什么 / 帮我重启
+/// 这个"。此前住在 `apply_command` 里，纯粹因为模块宿主曾是 `Agent` 的字段；
+/// 宿主搬去 `agent-module-host` 之后剩下的唯一理由是"命令泵先把命令交给
+/// core_agent 再进 apply_command"——那只是**路由路径**，不是归属。
+///
+/// `emitter` 仍然是 `Arc<Agent>`：事件汇聚点在 `Agent` 上，这是泵这一层的
+/// 既有事实（`TeamsList` / `Error` 也走它），不是本命令域的领域依赖。
+pub struct ModuleAdminHost {
+    /// 事件出口（没有人格归属的事件都从这里发）。
+    pub emitter: Arc<Agent>,
+    /// 模块宿主。`None` = 未接线（嵌入式部署 / 裸装配）：两条命令回明确错误，
+    /// 而不是假装成功——空清单在面板上读作"没装任何模块"，与"链路断了"是两回事。
+    pub modules: Option<Arc<agent_module_host::ModuleHost>>,
+}
+
+impl ModuleAdminHost {
+    fn emit(&self, event: BackendEvent) {
+        self.emitter.emit(event);
+    }
+
+    fn error(&self, message: impl Into<String>) {
+        self.emit(BackendEvent::Error {
+            session_id: None,
+            message: message.into(),
+        });
+    }
+
+    /// 认领并处理一条模块自我管理面命令；返回 `true` = 已处理。
+    pub async fn try_handle(&self, cmd: &BackendCommand) -> bool {
+        match cmd {
+            BackendCommand::RequestModulesList => {
+                self.emit_modules_list();
+                true
+            }
+            BackendCommand::RestartModule { id } => {
+                self.restart_module(id).await;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 回一份模块清单（`ModulesList`）。
+    ///
+    /// 投影由宿主出（`ModuleHost::modules_list`）——这里只负责把它接到事件出口上。
+    fn emit_modules_list(&self) {
+        let Some(modules) = &self.modules else {
+            self.error("模块清单命令未在进程级被处理（模块宿主未接线）");
+            return;
+        };
+        self.emit(BackendEvent::ModulesList {
+            modules: modules.modules_list(),
+        });
+    }
+
+    /// 重启一个模块，并把结果与刷新后的清单都推给面板。
+    ///
+    /// 成败都回 `ModuleOpResult`：面板无法从"没有回执"区分"操作成功"与
+    /// "命令丢了"，只能靠超时猜。
+    async fn restart_module(&self, id: &str) {
+        let Some(modules) = &self.modules else {
+            self.error("重启模块命令未在进程级被处理（模块宿主未接线）");
+            return;
+        };
+        let result = modules.restart_module(id).await;
+        self.emit(BackendEvent::ModuleOpResult {
+            id: id.to_string(),
+            op: "restart".into(),
+            ok: result.is_ok(),
+            message: match &result {
+                Ok(()) => format!("{id} 已重启"),
+                Err(error) => format!("restart {id} failed: {error}"),
+            },
+        });
+        // 两种结果都刷新列表：失败时状态同样可能已变（停下来了但没起来）。
+        self.emit_modules_list();
+    }
+}
 
 /// 进程级命令的执行环境。
 ///
@@ -105,9 +195,9 @@ pub async fn try_handle(cmd: &BackendCommand, host: &ProcessCommandHost) -> bool
         } => {
             let result = match &host.panel_services {
                 Some(invoker) => invoker.invoke(service, method, payload.clone()).await,
-                None => Err(
-                    "面板服务通道未接线（宿主未装服务注册表；嵌入式部署无此能力）".to_string(),
-                ),
+                None => {
+                    Err("面板服务通道未接线（宿主未装服务注册表；嵌入式部署无此能力）".to_string())
+                }
             };
             match result {
                 Ok(data) => host.emit(BackendEvent::ServiceInvokeResult {
@@ -276,5 +366,191 @@ async fn toggle_team(host: &ProcessCommandHost, id: &str, enabled: bool) {
             ));
         }
         Err(e) => host.error(format!("toggle agent failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 捕获事件出口（`Agent::emit` 的第一站）。
+    fn capturing_agent() -> (
+        Arc<Agent>,
+        Arc<parking_lot::Mutex<Vec<agent_module_management::protocol::BackendEvent>>>,
+    ) {
+        let agent = Arc::new(Agent::new(
+            Arc::new(NullProvider),
+            crate::config::AgentConfig::default(),
+            crate::skill::SkillRegistry::new(),
+            agent_module_tools::ToolRegistry::new(),
+            Arc::new(echo_defs::module_instance::InstanceRegistry::new()),
+        ));
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        agent.attach_event_sink(Arc::new(move |event| captured.lock().push(event)));
+        (agent, seen)
+    }
+
+    /// 只满足 `Agent::new` 的最小 provider：这些测试不跑模型。
+    struct NullProvider;
+
+    #[async_trait::async_trait]
+    impl crate::llm::LlmProvider for NullProvider {
+        fn name(&self) -> &str {
+            "null"
+        }
+        fn default_model(&self) -> &str {
+            "null"
+        }
+        async fn chat(
+            &self,
+            _request: &crate::llm::ChatRequest,
+        ) -> Result<crate::llm::ChatResponse, crate::llm::LlmError> {
+            Err(crate::llm::LlmError::Config("not used".into()))
+        }
+        async fn chat_stream(
+            &self,
+            request: &crate::llm::ChatRequest,
+            _tx: tokio::sync::mpsc::UnboundedSender<crate::llm::ChatChunk>,
+        ) -> Result<crate::llm::ChatResponse, crate::llm::LlmError> {
+            self.chat(request).await
+        }
+    }
+
+    fn host_with(
+        modules: Option<Arc<crate::modules::ModuleHost>>,
+    ) -> (
+        ModuleAdminHost,
+        Arc<parking_lot::Mutex<Vec<agent_module_management::protocol::BackendEvent>>>,
+    ) {
+        let (agent, seen) = capturing_agent();
+        (
+            ModuleAdminHost {
+                emitter: agent,
+                modules,
+            },
+            seen,
+        )
+    }
+
+    /// 未接线 = 明确报错，**不发空清单**。
+    ///
+    /// 空清单在面板上读作"这个部署一个模块都没装"，与"这条链路断了"是两回事
+    /// ——后者要靠一条能看见的错误才查得出来。
+    #[tokio::test]
+    async fn unwired_host_errors_instead_of_an_empty_list() {
+        let (host, seen) = host_with(None);
+        assert!(host.try_handle(&BackendCommand::RequestModulesList).await);
+        let events = seen.lock();
+        assert!(
+            matches!(events.as_slice(), [BackendEvent::Error { .. }]),
+            "{events:?}"
+        );
+    }
+
+    /// 接线后回的是宿主算出来的清单（含 `gating` 派生列）。
+    #[tokio::test]
+    async fn modules_list_comes_from_the_host_projection() {
+        let modules = Arc::new(crate::modules::ModuleHost::new());
+        modules
+            .register_and_mount(Arc::new(echo_module::BuiltinModule::new(
+                echo_module::ModuleManifest::builtin(
+                    "test.module",
+                    "测试模块",
+                    "0.0.0",
+                    "tool",
+                    "只用来验证清单投影",
+                ),
+                |_ctx| Ok(vec![]),
+            )))
+            .expect("register + mount");
+
+        let (host, seen) = host_with(Some(modules));
+        assert!(host.try_handle(&BackendCommand::RequestModulesList).await);
+        let events = seen.lock();
+        let Some(BackendEvent::ModulesList { modules }) = events.first() else {
+            panic!("期望 ModulesList，得到 {events:?}");
+        };
+        assert_eq!(modules.len(), 1, "{modules:?}");
+        assert_eq!(modules[0].id, "test.module");
+        // 作用域由 kind 派生（`tool` → persona），说明投影走的是宿主的算法，
+        // 而不是这里另抄了一份。
+        assert_eq!(modules[0].gating, "persona");
+    }
+
+    /// 不认领别的命令——`try_handle` 返回 false 才会让命令泵继续往下路由。
+    #[tokio::test]
+    async fn other_commands_are_not_claimed() {
+        let (host, seen) = host_with(None);
+        for cmd in [
+            BackendCommand::RequestTeamsList,
+            BackendCommand::RequestToolsList,
+        ] {
+            assert!(!host.try_handle(&cmd).await, "{cmd:?} 不该被认领");
+        }
+        assert!(seen.lock().is_empty(), "不该发任何事件");
+    }
+
+    /// 重启管理面模块 = 自锁，必须**带原因**拒绝。
+    ///
+    /// 面板据此把原因显示给用户；一条只说 "failed" 的回执等于让人去翻日志。
+    #[tokio::test]
+    async fn restart_of_the_management_module_is_refused_with_a_reason() {
+        let modules = Arc::new(crate::modules::ModuleHost::new());
+        let (host, seen) = host_with(Some(modules));
+        let cmd = BackendCommand::RestartModule {
+            id: crate::modules::MANAGEMENT_PANEL_MODULE_ID.into(),
+        };
+        assert!(host.try_handle(&cmd).await);
+
+        let events = seen.lock();
+        let Some(BackendEvent::ModuleOpResult {
+            ok,
+            message,
+            op,
+            id,
+        }) = events.first()
+        else {
+            panic!("期望 ModuleOpResult，得到 {events:?}");
+        };
+        assert!(!ok, "管理面模块不许重启");
+        assert_eq!(op, "restart");
+        assert_eq!(id, crate::modules::MANAGEMENT_PANEL_MODULE_ID);
+        assert!(message.contains("Panel"), "原因要讲清后果: {message}");
+    }
+
+    /// 重启不存在的模块：失败也回执，且随后刷新清单（失败时状态同样可能已变）。
+    #[tokio::test]
+    async fn restart_of_an_unknown_module_acks_and_refreshes() {
+        let modules = Arc::new(crate::modules::ModuleHost::new());
+        let (host, seen) = host_with(Some(modules));
+        let cmd = BackendCommand::RestartModule {
+            id: "does.not.exist".into(),
+        };
+        assert!(host.try_handle(&cmd).await);
+
+        let events = seen.lock();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    BackendEvent::ModuleOpResult { ok: false, .. },
+                    BackendEvent::ModulesList { .. }
+                ]
+            ),
+            "期望 [ModuleOpResult(失败), ModulesList]，得到 {events:?}"
+        );
+    }
+
+    /// 重启未接线的宿主：明确报错，不回"重启成功"。
+    #[tokio::test]
+    async fn restart_without_a_host_errors() {
+        let (host, seen) = host_with(None);
+        let cmd = BackendCommand::RestartModule { id: "any".into() };
+        assert!(host.try_handle(&cmd).await);
+        assert!(
+            matches!(seen.lock().as_slice(), [BackendEvent::Error { .. }]),
+            "未接线应回 Error"
+        );
     }
 }

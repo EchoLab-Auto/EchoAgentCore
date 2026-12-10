@@ -12,13 +12,12 @@ echo-defs = { path = "../echo-defs" }
 echo-config = { workspace = true }
 echo-context = { workspace = true }
 echo-session = { path = "../echo-session" }
+agent-module-host = { path = "../agent-module-host" }
 agent-module-management = { path = "../agent-module-management" }
 echo-module = { workspace = true }
 echo-module-host = { workspace = true }
 base64 = { workspace = true }
 agent-module-provider-llm = { workspace = true }
-agent-module-self-update = { workspace = true }
-agent-module-proxy = { workspace = true }
 agent-module-shell = { workspace = true }
 agent-module-federation = { workspace = true }
 agent-module-session = { workspace = true }
@@ -27,7 +26,6 @@ agent-module-transcript = { workspace = true }
 agent-module-skills = { workspace = true }
 agent-module-tools = { workspace = true }
 agent-module-subagent = { workspace = true }
-agent-module-sanitize = { workspace = true }
 agent-module-workspace = { workspace = true }
 tokio.workspace = true
 parking_lot = "0.12"
@@ -52,6 +50,8 @@ tokio-util.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+# 只有测试用它（`RegistryRedactor`）：模块宿主搬走后生产代码不再构造脱敏器。
+agent-module-sanitize = { workspace = true }
 filetime = "0.2"
 echo-test-utils = { path = "../../test/utils" }
 proptest = "1"

@@ -1,0 +1,48 @@
+[package]
+name = "agent-module-host"
+description = "模块宿主：模块注册表、挂载计划、人格作用域、事件回流与命令分发（不认识 Agent）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# 框架：模块注册表与作用域（"模块怎么装"的机制层）。
+echo-module = { workspace = true }
+# 子进程模块的 supervisor 句柄（`echo-module-host` 是框架仓的传输/进程层；
+# 本 crate 名字相近但职责不同：这边只回答"模块挂到哪一层、命令归谁"）。
+echo-module-host = { workspace = true }
+echo-context = { workspace = true }
+echo-defs = { path = "../echo-defs" }
+# 命令分发的入参类型（`BackendCommand`）来自线契约。
+agent-module-management = { path = "../agent-module-management" }
+
+# 模块 id 的单一真值在各模块 crate 的 `MODULE_ID` 常量里，这里只做别名
+# （与搬迁前的形状一致，不新增第二份字面量）。
+#
+# 这些依赖**只读常量**：`BUILTIN_MODULE_IDS` 回答"随这个二进制发布的模块有
+# 哪些"，而那个答案由各模块自己的 `MODULE_ID` 拼出。方向仍是单向的——没有
+# 任何模块依赖本 crate（它们不依赖宿主，这正是"模块"的含义）。
+echo-config = { path = "../echo-config" }
+echo-session = { path = "../echo-session" }
+agent-module-federation = { workspace = true }
+agent-module-prodoc = { workspace = true }
+agent-module-proxy = { workspace = true }
+agent-module-sanitize = { workspace = true }
+agent-module-session = { workspace = true }
+agent-module-transcript = { workspace = true }
+agent-module-self-update = { workspace = true }
+agent-module-shell = { workspace = true }
+agent-module-skills = { workspace = true }
+agent-module-subagent = { workspace = true }
+agent-module-tools = { workspace = true }
+agent-module-workspace = { workspace = true }
+
+parking_lot = "0.12"
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio.workspace = true

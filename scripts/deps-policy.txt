@@ -43,6 +43,14 @@ modules/agent-module-shell                   echo-context echo-defs echo-module 
 test/utils                                echo-defs
 
 # ── 模块机制层 ─────────────────────────────────────────────────────────
+# 模块宿主（2026-11 从 agent-module-loop 拆出）：注册表 / 挂载计划 / 人格作用域 /
+# 事件回流 / 命令分发。**它不认识 Agent**——人格身份是令牌（`PersonaKey`），
+# 适配器注册是回调（`PersonaHostProvider`），都由持有 Agent 的那一层注入。
+#
+# 为什么它敢依赖一堆模块 crate：只为读它们的 `MODULE_ID` 常量拼出
+# `BUILTIN_MODULE_IDS`（"这个二进制装了哪些模块"是宿主的事实）。方向仍是单向
+# ——没有任何模块依赖本 crate，那正是"模块"的含义。
+modules/agent-module-host                    echo-context echo-defs echo-module echo-module-host echo-config echo-session agent-module-management agent-module-federation agent-module-prodoc agent-module-proxy agent-module-sanitize agent-module-session agent-module-shell agent-module-skills agent-module-subagent agent-module-tools agent-module-transcript agent-module-workspace
 # host 只认协议：领域适配（RemoteTool / RemoteInstance）已迁到 echo-module-adapter。
 # 领域适配层：把协议贡献翻译成 echo-defs 的 Tool / ModuleInstance trait。
 # 宿主保持领域中立（只认 echo-module-api），故适配器单独成 crate。
@@ -56,11 +64,14 @@ modules/agent-module-self-update             echo-context echo-module agent-modu
 # 「模块 → 服务键 → 宿主」而不是「模块 → 模块」。
 modules/agent-module-proxy                   echo-context echo-defs echo-module agent-module-management
 modules/agent-module-federation              echo-defs echo-context echo-module echo-protocol agent-module-management agent-module-tools
-modules/agent-module-loop                    echo-config echo-context echo-defs echo-module echo-module-api agent-module-federation agent-module-management agent-module-provider-llm agent-module-proxy agent-module-sanitize agent-module-self-update agent-module-session agent-module-shell agent-module-skills agent-module-subagent agent-module-tools agent-module-transcript agent-module-workspace echo-session echo-test-utils echo-module-host agent-module-prodoc
+# loop 不再依赖 proxy / self-update / sanitize 的生产面：模块宿主（含 `proxied`
+# 配置回灌、模块清单、事件回流）已搬去 `agent-module-host`。sanitize 只剩
+# dev-dependency（测试里的 `RegistryRedactor`）。
+modules/agent-module-loop                    agent-module-host echo-config echo-context echo-defs echo-module echo-module-api agent-module-federation agent-module-management agent-module-provider-llm agent-module-sanitize agent-module-session agent-module-shell agent-module-skills agent-module-subagent agent-module-tools agent-module-transcript agent-module-workspace echo-session echo-test-utils echo-module-host agent-module-prodoc
 modules/agent-module-session                 echo-context echo-defs echo-module agent-module-management echo-session
 modules/agent-module-sanitize                echo-context echo-defs echo-module
 modules/agent-module-transcript              echo-context echo-defs echo-module agent-module-management echo-session
 
 # ── 业务库与组合根（同处 modules/，但不是能力模块）─────────────────────────────────────────────────────
 # echo-agent 是业务 crate：**只有组合根可以依赖它**。
-modules/core agent-module-loop agent-module-proxy echo-config echo-context agent-module-shell echo-defs agent-module-shell agent-module-tools agent-module-federation echo-module agent-module-federation echo-module-host echo-module-loader agent-module-loop agent-module-management agent-module-panel agent-module-provider-llm agent-module-sanitize agent-module-session agent-module-transcript agent-module-self-update agent-module-skills agent-module-subagent agent-module-tools agent-module-workspace agent-module-management echo-session agent-module-prodoc
+modules/core agent-module-host agent-module-loop agent-module-proxy echo-config echo-context agent-module-shell echo-defs agent-module-shell agent-module-tools agent-module-federation echo-module agent-module-federation echo-module-host echo-module-loader agent-module-loop agent-module-management agent-module-panel agent-module-provider-llm agent-module-sanitize agent-module-session agent-module-transcript agent-module-self-update agent-module-skills agent-module-subagent agent-module-tools agent-module-workspace agent-module-management echo-session agent-module-prodoc

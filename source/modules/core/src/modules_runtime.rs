@@ -260,7 +260,7 @@ impl SubprocessControl {
     }
 }
 
-impl agent_module_loop::modules::SubprocessModuleControl for SubprocessControl {
+impl agent_module_host::SubprocessModuleControl for SubprocessControl {
     fn stop<'a>(
         &'a self,
         id: &'a str,
@@ -319,12 +319,12 @@ impl agent_module_loop::modules::SubprocessModuleControl for SubprocessControl {
         })
     }
 
-    fn status(&self, id: &str) -> Option<agent_module_loop::modules::SubprocessStatus> {
+    fn status(&self, id: &str) -> Option<agent_module_host::SubprocessStatus> {
         // 没有 handle 的两种已知情形（都要给出明确状态，不能"查不到"）：
         // ① 启动就没起来 → failed + 原因；② 配置关掉从未启动 → stopped。
         let Some(handle) = self.handles.get(id) else {
             if let Some(error) = self.failed.get(id) {
-                return Some(agent_module_loop::modules::SubprocessStatus {
+                return Some(agent_module_host::SubprocessStatus {
                     state: "failed".to_string(),
                     restarts: 0,
                     generation: 0,
@@ -332,7 +332,7 @@ impl agent_module_loop::modules::SubprocessModuleControl for SubprocessControl {
                 });
             }
             return self.disabled.contains(id).then(|| {
-                agent_module_loop::modules::SubprocessStatus {
+                agent_module_host::SubprocessStatus {
                     state: "stopped".to_string(),
                     restarts: 0,
                     generation: 0,
@@ -341,7 +341,7 @@ impl agent_module_loop::modules::SubprocessModuleControl for SubprocessControl {
             });
         };
         let state = handle.state();
-        Some(agent_module_loop::modules::SubprocessStatus {
+        Some(agent_module_host::SubprocessStatus {
             state: state.as_str().to_string(),
             restarts: handle.restarts(),
             generation: handle.generation(),
@@ -577,8 +577,8 @@ fn load_tree(config_path: &Path) -> Option<echo_module_loader::LoadedTree> {
 ///   （Panel 清单可见、可就地启用），只是启动时不挂载。
 ///
 /// 未在计划里出现的内置模块仍按目录顺序挂载——见
-/// [`agent_module_loop::modules::resolve_mount_order`] 的说明。
-pub fn builtin_mount_plan(config_path: &Path) -> Vec<agent_module_loop::modules::MountStep> {
+/// [`agent_module_host::resolve_mount_order`] 的说明。
+pub fn builtin_mount_plan(config_path: &Path) -> Vec<agent_module_host::MountStep> {
     use echo_module_loader::EntryKind;
     let Some(tree) = load_tree(config_path) else {
         return Vec::new();
@@ -586,7 +586,7 @@ pub fn builtin_mount_plan(config_path: &Path) -> Vec<agent_module_loop::modules:
     tree.entries
         .iter()
         .filter(|entry| entry.kind == EntryKind::Builtin)
-        .map(|entry| agent_module_loop::modules::MountStep::new(entry.id.clone(), entry.enabled))
+        .map(|entry| agent_module_host::MountStep::new(entry.id.clone(), entry.enabled))
         .collect()
 }
 
@@ -610,7 +610,7 @@ pub fn configured_entry_ids(path: &Path) -> std::collections::HashSet<String> {
 /// `modules.toml` 里内置行（`kind = "builtin"`）的 `[module.config]` → 配置表。
 ///
 /// 这是**配置下发**的装载端：结果交给
-/// [`agent_module_loop::modules::ModuleHost::set_configs`]，注册表在 `mount` 时按 id
+/// [`agent_module_host::ModuleHost::set_configs`]，注册表在 `mount` 时按 id
 /// 注入 `MountContext.config`，于是 in-process 模块不必自己去找并解析
 /// `modules.toml`（也就不会读到别人的配置）。
 ///
@@ -928,7 +928,7 @@ mod tests {
                 Ok(Vec::new())
             },
         );
-        let host = agent_module_loop::modules::ModuleHost::new();
+        let host = agent_module_host::ModuleHost::new();
         host.set_configs(builtin_configs(&dir.join("echo-agent-core.toml")));
         host.register_and_mount(Arc::new(module)).expect("mount ok");
 

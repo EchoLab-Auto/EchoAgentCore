@@ -279,6 +279,9 @@ impl AgentBuilder {
             agent.set_session_api_path(path);
         }
         let agent = Arc::new(agent);
+        // 人格作用域：把"这一层的适配器怎么注册"交回 agent 自己。
+        // 必须在 `Arc::new` 之后——provider 要捕获 `Arc<Agent>`。
+        agent.set_persona_hosts(Agent::persona_host_provider(&agent));
         if let Some(policy) = self.global_policy {
             agent.set_global_policy(policy);
         }

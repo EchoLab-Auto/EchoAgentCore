@@ -54,7 +54,8 @@ impl Agent {
         //    门控同语义；重新允许的恢复由上面的逐名双向步骤完成。全局状态
         //    （注册表）优先：运行期卸载不会被本步骤反向覆盖。
         for module_id in self.gated_module_ids() {
-            let persona_allows = crate::modules::profile_allows_module(profile, &module_id);
+            let persona_allows =
+                crate::modules::profile_allows_module(&profile.enabled_modules, &module_id);
             let globally_enabled = self.module_globally_enabled(&module_id);
             if !(persona_allows && globally_enabled) {
                 // 两个条件分开记：排查"这个人格为什么看不见某模块"时，
@@ -90,7 +91,7 @@ impl Agent {
             .and_then(|guard| {
                 guard
                     .as_ref()
-                    .map(|p| crate::modules::profile_allows_module(p, module_id))
+                    .map(|p| crate::modules::profile_allows_module(&p.enabled_modules, module_id))
             })
             .unwrap_or(true)
     }

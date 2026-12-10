@@ -18,6 +18,7 @@ echo-context.workspace = true
 echo-session.workspace = true
 agent-module-tools = { workspace = true }
 agent-module-shell = { workspace = true }
+agent-module-host = { path = "../agent-module-host" }
 agent-module-loop = { workspace = true }
 echo-module = { workspace = true }
 echo-module-host = { workspace = true }

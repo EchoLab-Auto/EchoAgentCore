@@ -44,7 +44,17 @@ pub mod llm;
 pub mod metrics;
 /// 模型出口服务（S4a）：provider / 配置 / 模型名 / profile 覆盖的唯一持有者。
 pub mod model_service;
-pub mod modules;
+/// 模块宿主**已独立成 crate**（`agent-module-host`）。
+///
+/// 2026-11 之前它是本 crate 的 `modules` 模块——那个 crate 名字叫 loop，
+/// 实际装着全进程共用的模块宿主（`modules.rs` 2771 行 + `scope.rs` 241 行），
+/// 而真正跟"循环与 Agent"有关的代码只有约 1500 行。搬出去之后本 crate 只留
+/// 循环与 Agent，宿主反向不再认识 `Agent`（见 `agent_module_host` 的 crate 文档）。
+///
+/// 这里保留 `pub use` 是为了**路径兼容**：`agent-module-loop::modules::X` 与
+/// crate 内部的 `crate::modules::X` 仍然解析到同一份东西。新代码请直接用
+/// `agent_module_host::X`——路径少一跳，也少一次"这东西到底在哪"的疑问。
+pub use agent_module_host as modules;
 /// 进程级命令（团队 CRUD）：不属于任何人格，命令泵在路由前先问这里。
 /// 进程级命令（团队 CRUD）：不属于任何人格，命令泵在路由前先问这里。
 pub mod process_commands;
