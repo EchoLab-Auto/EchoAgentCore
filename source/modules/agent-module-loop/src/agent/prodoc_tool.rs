@@ -448,11 +448,11 @@ mod receipt_contract_tests {
             "path": "modules/tools.md",
             "title": "工具系统",
             "id": "tools",
-            "link": "[📄 工具系统](#prodoc/%2Fsrv%2Fdocs/modules/tools.md)",
+            "link": "[工具系统](#prodoc/%2Fsrv%2Fdocs/modules/tools.md)",
         }))
         .expect("回执可解析");
         let first = text.lines().next().expect("有第一行");
-        assert_eq!(first, "[📄 工具系统](#prodoc/%2Fsrv%2Fdocs/modules/tools.md)");
+        assert_eq!(first, "[工具系统](#prodoc/%2Fsrv%2Fdocs/modules/tools.md)");
         assert!(text.contains("节点 id：tools"), "{text}");
     }
 
@@ -466,7 +466,7 @@ mod receipt_contract_tests {
             "matched": 120,
             "truncated": true,
             "documents": [
-                {"path": "a.md", "title": "甲", "link": "[📄 甲](#prodoc/%2Fsrv%2Fdocs/a.md)"},
+                {"path": "a.md", "title": "甲", "link": "[甲](#prodoc/%2Fsrv%2Fdocs/a.md)"},
                 {"path": "b.md", "title": "乙"},
             ],
         }))
