@@ -123,6 +123,11 @@ pub fn declarations() -> String {
     // 代理三态（2026-12）：`ApiProfileInfo.proxy` 与 `UpdateApiConfig.proxy`
     // 引用它，不显式声明的话生成物里会出现悬空的 `ProxyMode` 名字。
     out.push_str(&decl::<echo_defs::proxy::ProxyMode>());
+    // 凭证（2026-12）：三条事件引用它们，不显式声明生成物里会悬空。
+    // `CredentialStore` 是 trait，不进线格式，故不在清单里。
+    out.push_str(&decl::<echo_defs::credential::CredentialFieldSpec>());
+    out.push_str(&decl::<echo_defs::credential::CredentialRequest>());
+    out.push_str(&decl::<echo_defs::credential::CredentialSummary>());
     out.push_str(&decl::<super::FederationPeerInfo>());
     out.push_str(&decl::<super::FederatedNodeInfo>());
     out.push_str(&decl::<super::FederationLinkState>());

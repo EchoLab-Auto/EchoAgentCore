@@ -4,7 +4,7 @@ id: frame
 title: "框架（内核）"
 x: 648
 y: 588
-link: ["agents | 多 Agent 与会话", "memory | 会话记忆", "multimodal | 多模态输入", "config-persistence | 配置持久化", "logging | 日志与可观测性", "security-redaction | 敏感信息隔离"]
+link: ["agents | 多 Agent 与会话", "memory | 会话记忆", "multimodal | 多模态输入", "config-persistence | 配置持久化", "logging | 日志与可观测性", "security-redaction | 敏感信息隔离", "credentials | 凭证库"]
 ---
 
 # 框架（内核）
@@ -72,4 +72,4 @@ link: ["agents | 多 Agent 与会话", "memory | 会话记忆", "multimodal | �
 
 ---
 
-运行时子系统：[多 Agent 与会话](./agents.md)（Persona 装配、会话模型、工作区通道）、[Agent 循环](./agent-loop.md)、[会话记忆](./memory.md)、[多模态输入](./multimodal.md)、[配置持久化](./config-persistence.md)；模块体系见 [模块化设计](../modules/modules.md)；安全见 [敏感信息隔离（脱敏服务）](./security-redaction.md)。
+运行时子系统：[多 Agent 与会话](./agents.md)（Persona 装配、会话模型、工作区通道）、[Agent 循环](./agent-loop.md)、[会话记忆](./memory.md)、[多模态输入](./multimodal.md)、[配置持久化](./config-persistence.md)；模块体系见 [模块化设计](../modules/modules.md)；安全见 [敏感信息隔离（脱敏服务）](./security-redaction.md)；需要用户自己的第三方登录态时见 [凭证库](./credentials.md)。

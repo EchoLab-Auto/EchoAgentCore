@@ -120,6 +120,116 @@ impl ModuleAdminHost {
     }
 }
 
+/// 凭证索取命令的执行环境（`RequestCredential` / `SubmitCredential` …）。
+///
+/// ## 为什么单独一个结构，而不是并进 [`ProcessCommandHost`]
+///
+/// 和 [`ModuleAdminHost`] 同一条理由：**凭证不属于任何人格**，也不需要人格
+/// 管理器。并进 `ProcessCommandHost` 会让这些命令在"manager 尚未就绪"的窗口里
+/// 落到 agent 上——而那正是用户第一次配置凭证的时刻（装上就配）。
+///
+/// ## `admin: None` 的语义
+///
+/// 嵌入式部署没有组合根，也就没有凭证库。那时这五条命令回**明确错误**，
+/// 而不是假装成功：静默成功会让面板显示"已保存"，而磁盘上什么都没有。
+pub struct CredentialHost {
+    /// 事件出口：凭证请求与结果都没有人格归属。
+    pub emitter: Arc<Agent>,
+    /// 凭证库（组合根装配；`None` = 未接线）。
+    pub admin: Option<Arc<dyn echo_defs::credential::CredentialAdmin>>,
+}
+
+impl CredentialHost {
+    fn emit(&self, event: BackendEvent) {
+        self.emitter.emit(event);
+    }
+
+    fn error(&self, message: impl Into<String>) {
+        self.emit(BackendEvent::Error {
+            session_id: None,
+            message: message.into(),
+        });
+    }
+
+    /// 认领并处理一条凭证命令；返回 `true` = 已处理。
+    ///
+    /// **每条命令都必有回执**：`RequestCredential` 回 `CredentialRequested`
+    /// 或 `Error`；`SubmitCredential` 回 `CredentialResolved`（成功与失败都回）。
+    /// 失败不回落的话面板会一直停在"提交中"，用户只能刷新页面——这条教训在
+    /// `InvokeModuleOp` 上已经付过一次。
+    pub async fn try_handle(&self, cmd: &BackendCommand) -> bool {
+        match cmd {
+            BackendCommand::RequestCredential { target } => match &self.admin {
+                Some(admin) => match admin.request(target) {
+                    Ok(request) => self.emit(BackendEvent::CredentialRequested { request }),
+                    Err(error) => self.error(error),
+                },
+                None => self.error("凭证库未接线（嵌入式部署无此能力）"),
+            },
+            BackendCommand::SubmitCredential { id, values } => match &self.admin {
+                Some(admin) => match admin.submit(id, values.clone()) {
+                    Ok(target) => {
+                        self.emit(BackendEvent::CredentialResolved {
+                            id: id.clone(),
+                            target,
+                            ok: true,
+                            error: None,
+                        });
+                        // 顺手回一份新清单：面板提交完必然要刷新状态，让它少发
+                        // 一条命令，也少一个"清单与事实不一致"的窗口。
+                        self.emit_list();
+                    }
+                    Err(error) => self.emit(BackendEvent::CredentialResolved {
+                        id: id.clone(),
+                        target: String::new(),
+                        ok: false,
+                        error: Some(error),
+                    }),
+                },
+                None => self.emit(BackendEvent::CredentialResolved {
+                    id: id.clone(),
+                    target: String::new(),
+                    ok: false,
+                    error: Some("凭证库未接线（嵌入式部署无此能力）".into()),
+                }),
+            },
+            BackendCommand::CancelCredential { id } => {
+                if let Some(admin) = &self.admin {
+                    admin.cancel(id);
+                }
+                // 取消也回一条 Resolved：面板据此收掉弹层。没有它的话，用户点
+                // 「取消」后弹层要等超时才消失——看起来像按钮没反应。
+                self.emit(BackendEvent::CredentialResolved {
+                    id: id.clone(),
+                    target: String::new(),
+                    ok: true,
+                    error: None,
+                });
+            }
+            BackendCommand::RequestCredentialList => self.emit_list(),
+            BackendCommand::DeleteCredential { target } => match &self.admin {
+                Some(admin) => {
+                    // 删一个不存在的：幂等成功。用户视角"它已经没了"，报错只会
+                    // 让他怀疑自己点错了。
+                    admin.remove(target);
+                    self.emit_list();
+                }
+                None => self.error("凭证库未接线（嵌入式部署无此能力）"),
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    fn emit_list(&self) {
+        let items = match &self.admin {
+            Some(admin) => admin.list(),
+            None => Vec::new(),
+        };
+        self.emit(BackendEvent::CredentialList { items });
+    }
+}
+
 /// 进程级命令的执行环境。
 ///
 /// 前三个都是组合根在装配期就能拿到的：`admin` / `registry` 是同一个

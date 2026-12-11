@@ -1046,6 +1046,29 @@ pub enum BackendEvent {
         #[serde(default)]
         refreshable: bool,
     },
+    /// 一次凭证索取已就绪（响应 `RequestCredential`）。
+    ///
+    /// 面板据此渲染弹层。**这条事件里没有任何凭证值**——值只在相反方向
+    /// （`SubmitCredential`）流动，因此不必担心回推时泄漏。
+    CredentialRequested {
+        request: echo_defs::credential::CredentialRequest,
+    },
+    /// 一次凭证提交 / 取消有了结果。
+    ///
+    /// 提交失败时 `error` 说明原因（缺必填项、已过期、id 不存在）。三种都要
+    /// 回——**失败不回落**的话面板会一直停在"提交中"，用户只能刷新页面。
+    CredentialResolved {
+        id: String,
+        target: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+        error: Option<String>,
+    },
+    /// 已存凭证的元信息清单（响应 `RequestCredentialList` / 提交成功后）。
+    CredentialList {
+        items: Vec<echo_defs::credential::CredentialSummary>,
+    },
     /// API connectivity test result (response to `TestApi`).
     ApiTestResult {
         /// Tested config name (empty = top-level default).
@@ -1944,6 +1967,9 @@ impl BackendEvent {
             Self::WorkspaceGitStatus { .. } => "WorkspaceGitStatus",
             Self::WorkspaceFiles { .. } => "WorkspaceFiles",
             Self::BrowseDirectories { .. } => "BrowseDirectories",
+            Self::CredentialRequested { .. } => "CredentialRequested",
+            Self::CredentialResolved { .. } => "CredentialResolved",
+            Self::CredentialList { .. } => "CredentialList",
         }
     }
 }
@@ -2284,7 +2310,10 @@ mod session_history_tests {
             BackendCommand::RequestWorkspaceGitStatus { directories, .. } => {
                 assert_eq!(
                     directories,
-                    Some(vec!["/srv/repo".to_string(), "node://gpu/root/repo".to_string()])
+                    Some(vec![
+                        "/srv/repo".to_string(),
+                        "node://gpu/root/repo".to_string()
+                    ])
                 );
             }
             other => panic!("unexpected: {other:?}"),

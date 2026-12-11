@@ -18,6 +18,7 @@ mod agent_supervisor;
 mod builtin_modules;
 mod config;
 mod connect_cmd;
+mod credential_store;
 mod deployment;
 /// 模块能力目录的生成与门禁（各模块文档末尾的「服务与命令」节）。
 ///
@@ -943,6 +944,23 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             );
         None
     };
+    // ---- 凭证库（2026-12）----
+    //
+    // 用户自己的登录态（cookie 等）落在 `credentials.json`，`0600`；提交时
+    // 立刻登记进脱敏器，于是它出现在工具结果 / LLM 请求 / 平台外发里都会被
+    // 替换掉。构造时机必须**晚于** `redactor`：`Vault::new` 会把磁盘上已有的
+    // 值补登记一次——不补的话，重启后存下来的 cookie 会重新对模型可见。
+    //
+    // 与 `core.toml` 同目录，理由同 metrics_store：一次备份带走整套运行态。
+    let credential_vault: Arc<crate::credential_store::Vault> = crate::credential_store::Vault::new(
+        Some(
+            args.config_path()
+                .parent()
+                .map(|dir| dir.join("credentials.json"))
+                .unwrap_or_else(|| std::path::PathBuf::from("credentials.json")),
+        ),
+        redactor.clone(),
+    );
     // 敏感目录（模块实例外发文件闸门用；core.toml / 会话 / 凭据目录）。
     let sensitive_dirs = crate::security::sensitive_dirs(&args.config_path());
 
@@ -2615,6 +2633,13 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         emitter: pump_core.clone(),
         modules: Some(module_host.clone()),
     };
+    // 凭证命令（2026-12）：与上面同一条理由——**不需要人格管理器**。用户的
+    // 第一次配置往往发生在这个窗口里（装上就配），让它落到 agent 上会因为
+    // manager 未就绪而彻底没人接。
+    let pump_credentials = agent_module_loop::process_commands::CredentialHost {
+        emitter: pump_core.clone(),
+        admin: Some(credential_vault.clone()),
+    };
     let pump = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         loop {
@@ -2639,6 +2664,10 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 // 会拒绝）：把查询与重启模块的能力交给被管理的一方，模块一出
                 // 问题就没人能查、没人能重启它。
                 if pump_module_admin.try_handle(&cmd).await {
+                    continue;
+                }
+                // 凭证命令：紧跟管理面，同样不依赖 manager。
+                if pump_credentials.try_handle(&cmd).await {
                     continue;
                 }
                 // 进程级命令：命中即 `continue`，不落到任何 agent 上。

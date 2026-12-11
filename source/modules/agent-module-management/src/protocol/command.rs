@@ -66,6 +66,10 @@ pub const PANEL_READONLY_COMMANDS: &[&str] = &[
     "QueryApiChannels",
     "RequestInstanceStatus",
     "RequestSelfUpdateStatus",
+    // 凭证（只读那一半）。`CredentialRequested` / `CredentialResolved` 的事件
+    // 内容不含任何凭证值，所以只读 Panel 身份看清单是安全的——但**提交/撤销
+    // 不在其列**：那两条能改凭证，只读身份不该有写权限。
+    "RequestCredentialList",
     // 会话与时间线（只读）
     "RequestShellSessions",
     "RequestTrunkTimeline",
@@ -146,7 +150,16 @@ pub fn command_clearance(cmd: &BackendCommand) -> CommandClearance {
         | BackendCommand::StartChatGptLogin
         | BackendCommand::CancelChatGptLogin
         | BackendCommand::SubmitChatGptLoginCode { .. }
-        | BackendCommand::RequestChatGptStatus => CommandClearance::Frontend,
+        | BackendCommand::RequestChatGptStatus
+        // 凭证（2026-12）：**全部 Frontend 级**。凭证就是登录态，让模型能提交
+        // 或撤销凭证等于把"获取凭证"的能力交给提示注入——与上面 ChatGPT 登录
+        // 同一条理由。读清单（`RequestCredentialList`）也不放给模型：键名本身
+        // 就在透露这台机器上配了哪些账号。
+        | BackendCommand::RequestCredential { .. }
+        | BackendCommand::SubmitCredential { .. }
+        | BackendCommand::CancelCredential { .. }
+        | BackendCommand::RequestCredentialList
+        | BackendCommand::DeleteCredential { .. } => CommandClearance::Frontend,
         _ => CommandClearance::Agent,
     }
 }

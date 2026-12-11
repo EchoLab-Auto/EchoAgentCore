@@ -38,6 +38,7 @@ pub mod api_profile;
 pub mod attachment_store;
 pub mod chat;
 pub mod control_command;
+pub mod credential;
 pub mod disposer;
 pub mod execute;
 pub mod input_marker;

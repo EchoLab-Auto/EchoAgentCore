@@ -169,6 +169,39 @@ pub enum BackendCommand {
     ///
     /// 只读：面板进设置页时拉一次，用来决定显示「登录」还是「已登录」。
     RequestChatGptStatus,
+    /// 发起一次凭证索取：宿主据此回 `CredentialRequested`，面板渲染弹层。
+    ///
+    /// `target` 是语义名（`xiaohongshu`），不是 URL——要哪些字段由宿主侧的
+    /// 目标表决定，面板不必知道"小红书需要 web_session 还是 a1"。未知目标
+    /// 回 `CredentialResolved { ok: false }` 并附可用清单，不静默。
+    ///
+    /// 同一 `target` 同时只允许一个未完成请求：两处并发索取会让用户在两份
+    /// 一模一样的表单之间犹豫，而它们写的是同一格。
+    RequestCredential {
+        target: String,
+    },
+    /// 提交凭证。`id` 是 `CredentialRequested` 带回的一次性标识。
+    ///
+    /// 值**永不回显**：这条命令只有进来的方向，任何事件都不携带它。
+    /// 提交成功后宿主立刻把每个值登记进脱敏器——从这一刻起，它出现在工具
+    /// 结果、LLM 请求、平台外发里都会被替换成占位符。
+    SubmitCredential {
+        id: String,
+        /// 键 → 值。缺键即缺项（必填项缺失时整次提交失败，不存半份）。
+        values: std::collections::BTreeMap<String, String>,
+    },
+    /// 取消进行中的凭证索取（释放 pending 槽；面板关掉弹层时用）。
+    CancelCredential {
+        id: String,
+    },
+    /// 读已存凭证的**元信息**（键名与更新时间），回 `CredentialList`。
+    /// 不含任何值——没有"读回明文"的命令，也不该有。
+    RequestCredentialList,
+    /// 撤销某个目标的凭证。该值**仍留在脱敏器里**：已经散到日志/会话里的
+    /// 旧值不会因为撤销而变安全，继续打码才是对的。
+    DeleteCredential {
+        target: String,
+    },
     /// Request a full state snapshot（逐会话回 `BackendEvent::SessionUpdated`
     /// 等事件流，不发状态结构体）。
     RequestState,
@@ -839,6 +872,11 @@ impl BackendCommand {
             Self::CancelChatGptLogin => "CancelChatGptLogin",
             Self::SubmitChatGptLoginCode { .. } => "SubmitChatGptLoginCode",
             Self::RequestChatGptStatus => "RequestChatGptStatus",
+            Self::RequestCredential { .. } => "RequestCredential",
+            Self::SubmitCredential { .. } => "SubmitCredential",
+            Self::CancelCredential { .. } => "CancelCredential",
+            Self::RequestCredentialList => "RequestCredentialList",
+            Self::DeleteCredential { .. } => "DeleteCredential",
             Self::RequestState { .. } => "RequestState",
             Self::ToggleSkill { .. } => "ToggleSkill",
             Self::ToggleTool { .. } => "ToggleTool",

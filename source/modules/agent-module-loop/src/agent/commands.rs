@@ -371,6 +371,19 @@ impl Agent {
                     message: "API 命令由 echo-agent.provider.llm 模块处理，但该模块未启用".into(),
                 });
             }
+            // 凭证命令由命令泵里的 `process_commands::CredentialHost` 全权处理，
+            // **不该**落到这里。到了说明命令泵没装它（嵌入式装配），而人格
+            // 这边也没有凭证库——明确报错，不假装成功。
+            BackendCommand::RequestCredential { .. }
+            | BackendCommand::SubmitCredential { .. }
+            | BackendCommand::CancelCredential { .. }
+            | BackendCommand::RequestCredentialList
+            | BackendCommand::DeleteCredential { .. } => {
+                self.emit(BackendEvent::Error {
+                    session_id: None,
+                    message: "凭证命令需要命令泵装配凭证库（当前部署未提供）".into(),
+                });
+            }
             // 通用模块调用（2026-11）：宿主不认识 `method` / `payload`，只按
             // `module` 找到模块并把调用送进它的命令分发表。**必回一条
             // `ModuleInvokeResult`**——模块未挂载 / 未声明该方法 / 调用失败
