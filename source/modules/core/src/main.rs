@@ -1474,6 +1474,18 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                         shared_module_host.clone(),
                     ),
                 ));
+                // 文档清单 / 定位链接（同一模块的另一条命令）：agent 要"给出
+                // 一个点一下就跳到文档图某个节点的入口"，就得有人替它拼 href
+                // 并校验那篇文档真的存在——这两件事都不能交给模型的记忆。
+                t.register(std::sync::Arc::new(
+                    agent_module_loop::agent::prodoc_tool::ProDocDocsTool::new(
+                        shared_module_host.clone(),
+                    ),
+                ));
+                t.set_package(
+                    agent_module_loop::agent::prodoc_tool::DOCS_TOOL_NAME,
+                    agent_module_prodoc::MODULE_ID,
+                );
                 t.set_package(
                     agent_module_loop::agent::prodoc_tool::TOOL_NAME,
                     agent_module_prodoc::MODULE_ID,

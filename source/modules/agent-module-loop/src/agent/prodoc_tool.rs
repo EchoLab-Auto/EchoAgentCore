@@ -102,6 +102,191 @@ impl Tool for ProDocCheckTool {
     }
 }
 
+/// 暴露给模型的文档清单 / 定位链接工具名。
+pub const DOCS_TOOL_NAME: &str = "prodoc_docs";
+
+/// 转发到 prodoc 模块 `ProDocDocs` 命令的宿主代理。
+///
+/// ## 为什么它必须由宿主提供，而不是让模型自己拼链接
+///
+/// agent 想在回复里给一个"点一下跳到文档图那个节点"的入口，链接的 href 形状
+/// 是 `#prodoc/<编码后的根>/<相对路径>.md`——它要同时满足渲染器的拦截判据
+/// （以 `.md` 结束）和消息净化的白名单（`#` 开头）。这些规则**不该由模型记**：
+/// 拼错的表现是用户点了一下、什么都没发生，而任何日志里都不会有痕迹。
+///
+/// 所以工具替它拼，并且**在生成前校验那篇文档真的存在**——同样这条判断如果
+/// 留给浏览器做，那时用户已经点过了。
+pub struct ProDocDocsTool {
+    host: Arc<ModuleHost>,
+}
+
+impl ProDocDocsTool {
+    pub fn new(host: Arc<ModuleHost>) -> Self {
+        Self { host }
+    }
+}
+
+#[async_trait]
+impl Tool for ProDocDocsTool {
+    fn name(&self) -> &str {
+        DOCS_TOOL_NAME
+    }
+
+    fn description(&self) -> &str {
+        "在 ProDoc 文档群里找到一篇文档，并给出「点一下就在文档图中定位到它」的链接。\
+         op=list 列出文档群里的文档（可用 query 过滤），op=link 取某一篇的链接。\
+         返回的 link 是完整的 Markdown 链接，**原样放进回复正文**即可——用户\
+         点它会切到面板的「文档」视图并把这篇文档的框居中。\
+         root 必须是文档群根目录（与 prodoc_check 的 root 同一套白名单）。"
+    }
+
+    fn category(&self) -> &'static str {
+        "module"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["list", "link"],
+                    "description": "list 列文档（默认）；link 取某一篇的定位链接"
+                },
+                "root": {
+                    "type": "string",
+                    "description": "文档群根目录绝对路径（必须在模块配置的 roots 内）"
+                },
+                "path": {
+                    "type": "string",
+                    "description": "文档相对路径，如 `modules/tools.md`（op=link 必填）"
+                },
+                "query": {
+                    "type": "string",
+                    "description": "op=list 时的过滤词（按路径或标题包含匹配，大小写不敏感）"
+                },
+                "label": {
+                    "type": "string",
+                    "description": "可选：自定义链接文字（缺省用文档标题）"
+                }
+            },
+            "required": ["root"]
+        })
+    }
+
+    async fn execute(&self, arguments: Value) -> Result<String, ToolError> {
+        Ok(self.execute_rich(arguments).await?.text)
+    }
+
+    async fn execute_rich(&self, arguments: Value) -> Result<ToolResult, ToolError> {
+        self.execute_in(&ToolContext::default(), arguments).await
+    }
+
+    async fn execute_in(
+        &self,
+        context: &ToolContext,
+        arguments: Value,
+    ) -> Result<ToolResult, ToolError> {
+        let mut payload = arguments;
+        if let (Some(team_id), Some(object)) = (context.team_id.as_deref(), payload.as_object_mut())
+        {
+            object.insert("team_id".into(), Value::String(team_id.to_string()));
+        }
+        let outcome = self
+            .host
+            .dispatch_raw(agent_module_prodoc::commands::DOCS_COMMAND, payload)
+            .await;
+        match outcome {
+            None => Err(ToolError::Execution(
+                "prodoc 模块未启用（该智能体未挂载 ProDoc 文档群）".into(),
+            )),
+            Some(Err(message)) => Err(ToolError::Execution(message)),
+            Some(Ok(receipt)) => Ok(ToolResult::text(render_docs(&receipt)?)),
+        }
+    }
+}
+
+/// 曝光给模型的工具名（与 `prodoc_check` 同一条注册路径）。
+pub const TOOL_NAMES: [&str; 2] = [TOOL_NAME, DOCS_TOOL_NAME];
+
+/// 把清单 / 链接回执排版成给人/模型读的文本。
+///
+/// ## 为什么清单也要排版，而不是直接把 JSON 丢过去
+///
+/// `list` 回执里每篇都带一个完整链接，直接给 JSON 会让模型看到几十条
+/// `{"link": …}`——它要的是"哪几篇、叫什么"，需要链接时再取一条。所以清单
+/// 每行只给「标题 —— 路径」，而 `link` 回执单独把那条链接顶到第一行，让它
+/// 一眼就能原样复制。
+fn render_docs(receipt: &Value) -> Result<String, ToolError> {
+    let op = receipt
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .to_string();
+    let root = receipt
+        .get("root")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ToolError::Execution(
+                "prodoc 回执没有 root（模块与宿主的回执契约不一致）".into(),
+            )
+        })?
+        .to_string();
+
+    match op.as_str() {
+        "link" => {
+            let link = receipt
+                .get("link")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ToolError::Execution("prodoc 回执没有 link（契约不一致）".into())
+                })?;
+            let mut out = format!("{link}\n\n点它会在文档图中定位到这篇。原样放进回复正文即可。\n");
+            if let Some(id) = receipt.get("id").and_then(Value::as_str) {
+                out.push_str(&format!("节点 id：{id}\n"));
+            }
+            out.push_str(&format!("文档根：{root}\n"));
+            Ok(out)
+        }
+        _ => {
+            let documents = receipt
+                .get("documents")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    ToolError::Execution("prodoc 回执没有 documents（契约不一致）".into())
+                })?;
+            let total = receipt.get("total").and_then(Value::as_u64).unwrap_or(0);
+            let matched = receipt.get("matched").and_then(Value::as_u64).unwrap_or(0);
+            let query = receipt.get("query").and_then(Value::as_str);
+            let mut out = format!("文档群 {root}\n");
+            match query {
+                Some(query) => out.push_str(&format!(
+                    "共 {total} 篇，匹配「{query}」的 {matched} 篇\n"
+                )),
+                None => out.push_str(&format!("共 {total} 篇\n")),
+            }
+            for document in documents {
+                let path = document.get("path").and_then(Value::as_str).unwrap_or("");
+                let title = document.get("title").and_then(Value::as_str).unwrap_or("");
+                out.push_str(&format!("- {title} —— `{path}`\n"));
+            }
+            if receipt
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                // 截断必须说出来：否则模型会以为"这个文档群只有这么多篇"。
+                out.push_str("\n（清单已截断，用 query 缩小范围）\n");
+            }
+            if documents.is_empty() {
+                out.push_str("\n没有匹配的文档。\n");
+            }
+            out.push_str("\n取某一篇的定位链接：op=link 加 path。\n");
+            Ok(out)
+        }
+    }
+}
+
 /// 把命令回执排版成给人/模型读的文本。
 ///
 /// ## 为什么参数是模块导出的类型，而不是 `Value`
@@ -252,6 +437,56 @@ mod receipt_contract_tests {
         assert!(text.contains("3 篇 · 2 条连线 · 1 个错误 / 1 条警告"));
         // `file` 缺失的问题不该渲染出空括号
         assert!(text.contains("- [no-frame] 没有参数区\n"), "{text}");
+    }
+
+    /// 链接回执：那条链接必须在第一行，模型才能一眼原样复制。
+    #[test]
+    fn render_link_puts_the_link_first() {
+        let text = render_docs(&json!({
+            "op": "link",
+            "root": "/srv/docs",
+            "path": "modules/tools.md",
+            "title": "工具系统",
+            "id": "tools",
+            "link": "[📄 工具系统](#prodoc/%2Fsrv%2Fdocs/modules/tools.md)",
+        }))
+        .expect("回执可解析");
+        let first = text.lines().next().expect("有第一行");
+        assert_eq!(first, "[📄 工具系统](#prodoc/%2Fsrv%2Fdocs/modules/tools.md)");
+        assert!(text.contains("节点 id：tools"), "{text}");
+    }
+
+    /// 清单回执：只列「标题 —— 路径」，不把每条的链接都摊开刷屏。
+    #[test]
+    fn render_list_is_compact_and_mentions_truncation() {
+        let text = render_docs(&json!({
+            "op": "list",
+            "root": "/srv/docs",
+            "total": 120,
+            "matched": 120,
+            "truncated": true,
+            "documents": [
+                {"path": "a.md", "title": "甲", "link": "[📄 甲](#prodoc/%2Fsrv%2Fdocs/a.md)"},
+                {"path": "b.md", "title": "乙"},
+            ],
+        }))
+        .expect("回执可解析");
+        assert!(text.contains("共 120 篇"), "{text}");
+        assert!(text.contains("- 甲 —— `a.md`"), "{text}");
+        // 链接不该出现在清单里（需要时再 op=link 取一条）。
+        assert!(!text.contains("#prodoc/"), "清单不应摊开全部链接: {text}");
+        // 截断必须说出来，否则模型以为文档群只有 80 篇。
+        assert!(text.contains("已截断"), "{text}");
+    }
+
+    /// 空结果也要有话说，不能让模型看到一片空白自己去猜。
+    #[test]
+    fn render_list_explains_empty_result() {
+        let text = render_docs(&json!({
+            "op": "list", "root": "/srv/docs", "total": 3, "matched": 0, "documents": [],
+        }))
+        .expect("回执可解析");
+        assert!(text.contains("没有匹配的文档"), "{text}");
     }
 
     /// 契约不一致时给**明确错误**，而不是退化成"没有问题"。

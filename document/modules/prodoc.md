@@ -153,6 +153,35 @@ Node 进程去跑 CLI。复刻就有分叉风险，所以：
 检查逻辑在模块，中间只传 `team_id` 与 `root`。面板侧是画布工具栏的「检查」按钮，
 报告按错误 / 警告 / 提示分组展示。
 
+## 在对话里指路：定位链接（`prodoc_docs` 工具 / `ProDocDocs` 命令）
+
+agent 想让用户"去看某一篇文档"时，不必只报路径——`prodoc_docs` 取一条链接，用户点一下
+就从聊天跳到面板的「文档」视图，那篇的框在画布上居中高亮。
+
+```text
+#prodoc/<percent-encoded 根>/<相对路径>.md      带根
+#prodoc/<相对路径>.md                          不带根（用当前打开的根）
+```
+
+形状由两条硬约束叠出来，**都不是风格问题**：
+
+| 约束 | 来源 | 违反的后果 |
+|---|---|---|
+| 以 `.md` 结尾 | `MarkdownRenderer` 只拦截「`/` 开头 / `.` 开头 / `.md` 结尾」的链接 | 变成普通链接，走了浏览器默认行为 |
+| 以 `#` 开头 | DOMPurify 的默认 URI 白名单只放行 `http(s)` / `mailto` / 相对 / `#` | 自定义协议（`prodoc://…`）的 href 被**整条删掉**：元素还在、点了没反应、日志里一片安静 |
+
+两处规则各写了一遍（模块 `links.rs` 生成、面板扩展 `link-intent.ts` 解析），两侧各有一组
+对照单测钉住同一批用例——漂移的症状是"链接生成了，点进来定位不到"。
+
+**工具在生成前校验那篇真的存在**（这是它存在的理由）：同样的判断如果留给浏览器做，那时
+用户已经点过了。找不到时给相近候选，模型据此一次纠正。
+
+链路的其余部分在别处：点击怎么被接住是 Panel 的 `linkAction` 钩子（壳的通用问句，见
+Panel 仓的 `docs/ui-extensions.md`），画布怎么定位是模块仓的渲染器补丁
+（`vendor/patches/2026-12-focus-node.patch`）。模块仓那侧有完整一篇，
+[定位链接与跳转](https://github.com/EchoLab-Auto/agent-module-prodoc/blob/main/document/links.md)
+（文档随模块仓）。
+
 ## 尚未实现
 
 - **热更新推送**：CLI 用 Vite watcher 把整份 `files` 推给页面，本模块没有文件监听——面板靠手动「刷新」重拉快照。加监听要引 `notify` 依赖并处理去抖/单飞，属后续。
@@ -166,7 +195,7 @@ Node 进程去跑 CLI。复刻就有分叉风险，所以：
 
 | 模块 | 提供 | 硬依赖 | 软依赖 | 认领的管理面命令 |
 | --- | --- | --- | --- | --- |
-| `echo-agent.prodoc` | — | — | `echo-agent.host.skill_registrar` | `BrowseProDocDirs`、`DeleteProDocFile`、`ProDocCheck`、`ProDocRoots`、`ReadProDocFile`、`RequestProDocBundle`、`SaveProDocFile` |
+| `echo-agent.prodoc` | — | — | `echo-agent.host.skill_registrar` | `BrowseProDocDirs`、`DeleteProDocFile`、`ProDocCheck`、`ProDocDocs`、`ProDocRoots`、`ReadProDocFile`、`RequestProDocBundle`、`SaveProDocFile` |
 
 > 空（`—`）= 这一栏没有内容。**服务键**是 `Ctx` 服务表的字符串键（不是模块 id）：硬依赖缺失 = 拒绝挂载，软依赖缺失 = 照常挂载但那一半能力不接线。**命令**是管理面 WebSocket 的 `BackendCommand` 变体名。
 
