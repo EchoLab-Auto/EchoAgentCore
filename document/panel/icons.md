@@ -15,42 +15,34 @@ y: 4536
 
 ## 一、载体分工
 
-| 组件 | 承载 | 说明 |
-| --- | --- | --- |
-| `PanelIcon.vue` | **界面语义**图标 | **薄封装**在 ui-frame `NeumorphismIcon` 之上：只加 `tone` → `--panel-*` 语义色映射与 `strokeWidth` 透传；几何全部来自 ui-frame 注册表（83 个语义） |
-| `ToolIcon.vue` | **工具语义**图标 | 工具名 → 图标分派（`bash` / `files` / `code` / `subagent` …）+ 12 种专属 loading 动画（`bash` / `code` / `files` / `search` / `subagent` / `calc` / `todo` / `message` / `workspace` / `settings` / `tool` / `orchestration`）；产品特有，留在 Panel |
+几何只有一处真值：ui-frame 的 `NeumorphismIcon` + `@echolab-auto/ui-frame/icons` 注册表
+（83 个语义，24 基准 viewBox / `currentColor` / 尺寸七档 / 线宽按档自动）。Panel 侧两个载体：
 
-底层是 ui-frame 的 `NeumorphismIcon` + `@echolab-auto/ui-frame/icons` 注册表（83 个语义）：**24 基准 viewBox / `stroke="currentColor"` / 尺寸七档 / 线宽按档自动**。
+| 组件 | 承载 |
+| --- | --- |
+| `PanelIcon.vue` | **界面语义**图标。薄封装在 `NeumorphismIcon` 之上，只加 `tone` → `--panel-*` 语义色与 `strokeWidth` 透传 |
+| `ToolIcon.vue` | **工具语义**图标。工具名 → 图标分派 + 12 种专属 loading 动画；产品特有 |
 
-> 演进过程：Panel 先自建了 305 行的 `PanelIcon`（含 31 个 path），随后把几何全部上收进 ui-frame 注册表（缺的 `message` / `network` / `sparkle` 也一并补进去），PanelIcon 降到 82 行、只留产品语义色。**`PanelIcon` 自身不再持有任何 path 数据**。
->
-> 2026-12 收口完成：剩下 4 个文件的 28 处内联几何也迁走了（`ChatView` 的入口行与输入区、
-> `FullscreenToggleButton`、`WorkRunGroup`、`AgentSwitcher`），顺带补了注册表缺的 4 个通用
-> 语义（`cube` / `paperclip` / `send` / `pie-chart`）。**现在壳里只剩 `ToolIcon.vue` 一处内联
-> `<path>`（9 条）**，理由见下。
+### 为什么 `ToolIcon.vue` 是唯一例外
 
-### 唯一的豁免：`ToolIcon.vue`
+它 12 种图标**每一种**都靠"给 SVG 里的单个子元素挂 class"做动画（光标闪、计算器点依次落
+点、宫格轮闪）。而 `IconDefinition` 只描述整条 path 的 `d`，没有"哪个子元素叫什么"这一层，
+`NeumorphismIcon` 渲染出来拿不到可挂动画的句柄——换过去是 12 个动画静默失效，不报错、不空
+白，只是不动了。
 
-它的 12 种工具图标**每一种**都靠"给 SVG 里的单个子元素挂 class"做 loading 动画
-（`ti-bash__cursor` 闪烁光标、`ti-calc__dot--1..6` 依次落点、`ti-orch__q--1..4` 方块轮闪…）。
-注册表的 `IconDefinition` 只描述**整条 path 的 `d`**，没有"哪个子元素叫什么"这一层，
-`NeumorphismIcon` 渲染出来也拿不到可挂动画的句柄。
-
-所以它不是"重复画了一遍同样的几何"，而是一套**带动画的图标系统**——换过去的结果是 12 个
-动画全静默失效（不报错、不空白，只是不动了）。想收归得先让注册表支持具名子元素，那是一次
-协议级改动。
+所以它不是重复画同样的几何，而是一套**带动画的图标系统**。收归得先让注册表支持具名子元
+素，那是协议级改动。
 
 ### 门禁：`web/scripts/lint-icons.mjs`
 
-规范写得再清楚，没有东西会因为违反它而失败，它就只是注释——这个仓的历史就是证据：几何早就
-收归了，可内联 path 的数字只涨不跌，上面那段"4 个组件 33 处"在写下之后没过多久就与实测不符
-（5 个文件 37 处，其中一个是文档里根本没提到的）。
+规范若没有东西会因违反而失败，就只是注释。这个仓的历史正好是证据：几何早就收归过，可内联
+path 的数量只涨不跌，本文件上一版写的数字很快就不准了。
 
-`lint-icons.mjs` 扫 `web/src/**/*.{vue,ts,tsx}`，命中 `<path` / `<polyline` / `<circle` /
-`<rect` 等图元即失败；白名单只有 `ToolIcon.vue` 一条，且**必须写清理由**（空理由、或文件已
-不存在，也各算一条违例）。已接进 `npm run build`（`lint:icons` 早于 `vue-tsc`）。
+脚本扫 `web/src/**/*.{vue,ts,tsx}`，命中 `<path` / `<circle` / `<rect` 等图元即失败；白名单
+只有 `ToolIcon.vue`，且**必须写理由**（理由空着、或文件已不存在，各算一条违例）。已接进
+`npm run build`，早于 `vue-tsc`。
 
-加白名单比加图标贵是刻意的：**往注册表加一个语义只要一行，往白名单加一个文件要解释一段**。
+让"加白名单"比"加图标"贵是刻意的：**往注册表加一个语义一行，往白名单加一个文件要解释一段**。
 
 ```vue
 <PanelIcon name="home" />                        <!-- 默认 sm = 14px -->
