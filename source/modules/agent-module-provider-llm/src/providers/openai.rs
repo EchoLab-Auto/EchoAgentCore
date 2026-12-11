@@ -109,6 +109,21 @@ impl OpenAiProvider {
         }
         self
     }
+
+    /// 测试探针：当前的推理档位配置（`(thinking, effort, 发不发 thinking)`）。
+    ///
+    /// 只有测试需要从**已构造好的** provider 反查档位——`create_provider`
+    /// 返回 `Box<dyn LlmProvider>`，外部断言不到私有字段。生产代码不用它。
+    #[cfg(test)]
+    pub(crate) fn reasoning_knobs(
+        &self,
+    ) -> (
+        Option<echo_defs::ThinkingMode>,
+        echo_defs::ReasoningEffort,
+        bool,
+    ) {
+        (self.thinking, self.reasoning_effort, self.deepseek_thinking)
+    }
 }
 
 #[async_trait]

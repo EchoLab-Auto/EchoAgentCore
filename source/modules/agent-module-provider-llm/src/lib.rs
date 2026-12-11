@@ -258,22 +258,15 @@ pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, Llm
     };
 
     match provider_kind {
-        // OpenCode Go / Zen（订阅制网关，OpenAI 兼容）：**比普通第三方便多两件
-        // 事**——网关把身份与路由放在请求头里：
-        //   * `x-opencode-session`：稳定会话 id。官方文档明说"每个对话发一个
-        //     稳定 session id"，缺了直接 400 MissingSessionID（先于认证校验）；
-        //   * `user-agent`：官方要求客户端**用自己的** UA 自报家门（而不是通用
-        //     SDK 名），并声明"流量会被监控滥用"。伪装成 opencode 只会更容易
-        //     被判定异常，所以这里如实报 echo-agent。
-        "opencode-go" | "opencode" => {
-            let base = opencode_base_url(&cfg.base_url);
-            let provider = providers::openai::OpenAiProvider::new(&base, &cfg.api_key, &cfg.model)
-                .with_reasoning(cfg.thinking, cfg.reasoning_effort)
-                .with_header("x-opencode-session", &new_session_id())
-                .with_header("user-agent", &client_user_agent())
-                .with_proxy(proxy_choice);
-            Ok(Box::new(provider))
-        }
+        // OpenCode Go / Zen（订阅制网关，OpenAI 兼容）：网关把**身份与路由**
+        // 放在请求头里，这是它比普通第三方便多出来的两件事（见
+        // [`opencode_provider`]）。推理档位与其它 OpenAI 兼容端点同口径——
+        // 不发 DeepSeek 专有的 `thinking`，见 [`apply_openai_reasoning`]。
+        "opencode-go" | "opencode" => Ok(Box::new(opencode_provider(
+            cfg,
+            proxy_choice,
+            deepseek_reasoning,
+        ))),
         // Kimi For Coding（Kimi Code 订阅）：Anthropic 兼容端点
         //（`https://api.kimi.com/coding/v1/messages`），认证 = Kimi Code Console
         // 创建的 API Key（`x-api-key`），推理档位经 `output_config.effort`。
@@ -298,23 +291,15 @@ pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, Llm
             Ok(Box::new(provider))
         }
         "openai" | "deepseek" | "third-party" => {
-            let mut provider =
+            let provider =
                 providers::openai::OpenAiProvider::new(&cfg.base_url, &cfg.api_key, &cfg.model)
                     .with_proxy(proxy_choice);
-            match deepseek_reasoning {
-                // DeepSeek：`thinking` + `reasoning_effort`（前者是它的专有字段）
-                Some((thinking, effort)) => {
-                    provider = provider.with_reasoning(thinking, effort);
-                }
-                // 其它 OpenAI 兼容端点：只发标准 `reasoning_effort`。此前这里
-                // 整段跳过，`provider = "openai"` 的档位配置完全不生效。
-                None => {
-                    if cfg.thinking == echo_defs::ThinkingMode::Enabled {
-                        provider = provider.with_effort_only(cfg.reasoning_effort);
-                    }
-                }
-            }
-            Ok(Box::new(provider))
+            Ok(Box::new(apply_openai_reasoning(
+                provider,
+                deepseek_reasoning,
+                cfg.thinking,
+                cfg.reasoning_effort,
+            )))
         }
         // 原生 Anthropic / Claude：`thinking` 与 `reasoning_effort` 过去在这里
         // **被整段丢弃**（配置项存在但不生效），现在与 Kimi 分支同口径传递——
@@ -458,6 +443,70 @@ fn new_session_id() -> String {
     format!("ses_echo_{mixed:032x}")
 }
 
+/// OpenCode Go / Zen（订阅制网关）的 provider 构造。
+///
+/// 与其它 OpenAI 兼容分支**共用**同一套推理档位规则（见
+/// [`apply_openai_reasoning`]）——这一点曾经是错的：网关会把请求再译成
+/// 上游自家方言，而 DeepSeek 专有的 `thinking` 块在那里**没有等价表示**。
+/// 2026-12 实测 opencode.ai 转发 `gemini-4-argon` 到 Google Interactions 时
+/// 回 400：`thinking: cannot be represented by google-interactions`；去掉该
+/// 字段后同一请求 200。`thinking = "disabled"` 也救不了（照样发出去被拒）。
+///
+/// 网关另外把**身份与路由**放在请求头里，比普通第三方便多两件事：
+///   * `x-opencode-session`：稳定会话 id。官方文档明说"每个对话发一个
+///     稳定 session id"，缺了直接 400 MissingSessionID（先于认证校验）；
+///   * `user-agent`：官方要求客户端**用自己的** UA 自报家门（而不是通用
+///     SDK 名），并声明"流量会被监控滥用"。伪装成 opencode 只会更容易
+///     被判定异常，所以这里如实报 echo-agent。
+fn opencode_provider(
+    cfg: &ProviderConfig,
+    proxy_choice: providers::transport::ChannelProxy<'_>,
+    deepseek_reasoning: Option<(ThinkingMode, ReasoningEffort)>,
+) -> providers::openai::OpenAiProvider {
+    let base = opencode_base_url(&cfg.base_url);
+    let provider = providers::openai::OpenAiProvider::new(&base, &cfg.api_key, &cfg.model)
+        .with_header("x-opencode-session", &new_session_id())
+        .with_header("user-agent", &client_user_agent())
+        .with_proxy(proxy_choice);
+    apply_openai_reasoning(
+        provider,
+        deepseek_reasoning,
+        cfg.thinking,
+        cfg.reasoning_effort,
+    )
+}
+
+/// OpenAI 兼容通道的推理档位注入（`openai` / `deepseek` / `third-party` /
+/// `opencode` 共用一份规则）。
+///
+/// **只有目的地本身就是 DeepSeek 时才发 `thinking`**（`Some` 分支）：它是
+/// DeepSeek 的专有字段，通用转发网关（OpenCode Go/Zen、one-api 之类）会把它
+/// 译到上游方言，而那里没有等价表示——见 [`opencode_provider`] 的实测记录。
+/// 其余端点只发标准的 `reasoning_effort`（OpenAI o 系列 / gpt-5 系口径，
+/// DeepSeek 与第三方网关也都接受）；配置要求关闭思考时整段不发。
+fn apply_openai_reasoning(
+    provider: providers::openai::OpenAiProvider,
+    deepseek: Option<(ThinkingMode, ReasoningEffort)>,
+    thinking: ThinkingMode,
+    effort: ReasoningEffort,
+) -> providers::openai::OpenAiProvider {
+    match deepseek {
+        // DeepSeek：`thinking` + `reasoning_effort`（前者是它的专有字段）。
+        Some((deepseek_thinking, deepseek_effort)) => {
+            provider.with_reasoning(deepseek_thinking, deepseek_effort)
+        }
+        // 其它 OpenAI 兼容端点：只发标准 `reasoning_effort`。此前这里整段
+        // 跳过，`provider = "openai"` 的档位配置完全不生效。
+        None => {
+            if thinking == ThinkingMode::Enabled {
+                provider.with_effort_only(effort)
+            } else {
+                provider
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,6 +599,56 @@ mod tests {
         );
         let p = create_provider(&cfg("opencode-go", "")).unwrap();
         assert_eq!(p.name(), "openai");
+    }
+
+    /// 通用转发网关**不得**收到 DeepSeek 专有的 `thinking` 字段。
+    ///
+    /// 回归（2026-12）：opencode.ai 把 `gemini-4-argon` 转发到 Google
+    /// Interactions 时，见到 `thinking` 直接回 400：
+    /// `thinking: cannot be represented by google-interactions; use scoped
+    /// provider_options when the destination has an equivalent option`。
+    /// 同一请求去掉该字段后 200（`reasoning_effort` 照发即可，网关认）。
+    ///
+    /// 此前 `opencode-go` 分支用的是 `with_reasoning`——那是 DeepSeek 口径，
+    /// 会把 `thinking` 写进 body。现在它与 `third-party` 分支共用
+    /// [`apply_openai_reasoning`]，只有目的地就是 DeepSeek 时才发。
+    #[test]
+    fn opencode_gateway_never_sends_deepseek_thinking() {
+        for thinking in [ThinkingMode::Enabled, ThinkingMode::Disabled] {
+            let mut c = cfg("opencode-go", "");
+            c.thinking = thinking;
+            let p = opencode_provider(&c, providers::transport::ChannelProxy::Direct, None);
+            let (mode, effort, deepseek_thinking) = p.reasoning_knobs();
+            assert!(
+                !deepseek_thinking,
+                "网关通道不得发 thinking 字段（thinking={thinking:?} 时仍被置位）"
+            );
+            assert_eq!(effort, c.reasoning_effort, "标准 effort 应保留");
+            // `thinking = enabled` 才发 effort；`disabled` 时整段不发。
+            assert_eq!(
+                mode.is_some(),
+                thinking == ThinkingMode::Enabled,
+                "thinking={thinking:?} 时档位注入与配置不符"
+            );
+        }
+    }
+
+    /// 目的地**就是** DeepSeek 时仍然发 `thinking`（上游端点认这个字段，
+    /// 关掉会篡改既有行为）。两个分支共用同一份规则，一处断言即可。
+    #[test]
+    fn deepseek_keeps_sending_its_thinking_field() {
+        let mut c = cfg("deepseek", "https://api.deepseek.com");
+        c.thinking = ThinkingMode::Enabled;
+        let p = apply_openai_reasoning(
+            providers::openai::OpenAiProvider::new(&c.base_url, &c.api_key, &c.model),
+            Some((c.thinking, c.reasoning_effort)),
+            c.thinking,
+            c.reasoning_effort,
+        );
+        let (mode, effort, deepseek_thinking) = p.reasoning_knobs();
+        assert!(deepseek_thinking, "DeepSeek 端点必须保留 thinking 字段");
+        assert_eq!(mode, Some(ThinkingMode::Enabled));
+        assert_eq!(effort, ReasoningEffort::Max);
     }
 
     /// session id 必须带 `ses_` 前缀（网关按前缀识别）、长度固定、且每次不同。
