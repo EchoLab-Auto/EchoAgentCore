@@ -16,22 +16,34 @@ y: 4536
 ## 一、载体分工
 
 几何只有一处真值：ui-frame 的 `NeumorphismIcon` + `@echolab-auto/ui-frame/icons` 注册表
-（83 个语义，24 基准 viewBox / `currentColor` / 尺寸七档 / 线宽按档自动）。Panel 侧两个载体：
+（89 个语义，24 基准 viewBox / `currentColor` / 尺寸七档 / 线宽按档自动）。Panel 侧两个载体：
 
 | 组件 | 承载 |
 | --- | --- |
 | `PanelIcon.vue` | **界面语义**图标。薄封装在 `NeumorphismIcon` 之上，只加 `tone` → `--panel-*` 语义色与 `strokeWidth` 透传 |
-| `ToolIcon.vue` | **工具语义**图标。工具名 → 图标分派 + 12 种专属 loading 动画；产品特有 |
+| `ToolIcon.vue` | **工具语义**图标。工具名 → 语义名的映射表 + 每种工具的 loading 动画；**几何一行都不在自己手里** |
 
-### 为什么 `ToolIcon.vue` 是唯一例外
+**面板侧没有任何自绘图标签。**
 
-它 12 种图标**每一种**都靠"给 SVG 里的单个子元素挂 class"做动画（光标闪、计算器点依次落
-点、宫格轮闪）。而 `IconDefinition` 只描述整条 path 的 `d`，没有"哪个子元素叫什么"这一层，
-`NeumorphismIcon` 渲染出来拿不到可挂动画的句柄——换过去是 12 个动画静默失效，不报错、不空
-白，只是不动了。
+### 动画怎么跟着走：`data-part`
 
-所以它不是重复画同样的几何，而是一套**带动画的图标系统**。收归得先让注册表支持具名子元
-素，那是协议级改动。
+工具图标的动画是"只动其中一条路径"（光标闪、对勾描画、宫格逐格亮）。几何搬进注册表后，
+消费方拿不到子元素句柄——除非注册表自己给一个。
+
+`IconPath` 因此允许 `{ d, part }`（纯字符串仍然有效），`NeumorphismIcon` 把 `part` 渲染成
+`data-part`。于是分工是：
+
+| 归谁 | 什么 |
+| --- | --- |
+| 注册表 | 几何（唯一真值） |
+| 消费方 | 动画（它认识自己的语义），用 `:deep([data-part='cursor'])` 定位 |
+
+12 种工具图标对应 `terminal` / `file` / `code` / `list-check` / `calculator` / `search` /
+`network` / `message` / `gear` / `folder` / `grid` / `wrench`；其中 8 个用到 part，4 个动
+整个图标。
+
+> 这条分工由 `web/src/components/__tests__/ToolIcon.test.ts` 守着：它把 CSS 里每个
+> `[data-part='x']` 拿去注册表里核对——part 名写错的表现是"动画不动了"，不报错、不空白。
 
 ### 门禁：`web/scripts/lint-icons.mjs`
 
@@ -39,8 +51,8 @@ y: 4536
 path 的数量只涨不跌，本文件上一版写的数字很快就不准了。
 
 脚本扫 `web/src/**/*.{vue,ts,tsx}`，命中 `<path` / `<circle` / `<rect` 等图元即失败；白名单
-只有 `ToolIcon.vue`，且**必须写理由**（理由空着、或文件已不存在，各算一条违例）。已接进
-`npm run build`，早于 `vue-tsc`。
+**已清空**（2026-12 收口），加进去必须写理由（理由空着、或文件已不存在，各算一条违例）。
+已接进 `npm run build`，早于 `vue-tsc`。
 
 让"加白名单"比"加图标"贵是刻意的：**往注册表加一个语义一行，往白名单加一个文件要解释一段**。
 
