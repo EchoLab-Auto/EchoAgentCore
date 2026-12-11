@@ -66,15 +66,12 @@ path 的数量只涨不跌，本文件上一版写的数字很快就不准了。
 
 **禁用**：emoji 与符号字符充当控件图标（🔒 🏠 📁 ⛓ ☑ ☐ ⇥ ⇤ ▾ ▸ ⠿ ★ ⇧ ⚠ …）——内容表达（正文、说明文字）除外。
 
-> 现状：emoji 已清零；符号字符**尚有 5 处残留**（`SidebarCard.vue` 1 处、`SettingsView.vue` 4 处
-> 的折叠 caret 用 `▾ / ▸`），待换 `PanelIcon chevron-down / chevron-right`。
->
-> ⚠️ **lint 抓不到这条**：`web/scripts/lint-styles.mjs` 的 `EMOJI_ICON_RE` 只覆盖
-> `1F300-1FAFF` / `2600-27BF` / `2B00-2BFF` 三段——U+25B8 `▸`、U+25BE `▾`、U+21E4 `⇤`、
-> U+21E5 `⇥`、U+283F `⠿`、U+21E7 `⇧` 都不在区间内（只有 `★` U+2605 会被拦）。
-> 实测在上面 5 处残留存在时 `npm run lint:styles` **仍然 exit 0**——这条靠人工评审，别指望 CI。
+折叠指示一律用 `PanelIcon` 的 `chevron-down` / `chevron-right`。这类符号的问题不是"难看"，而是
+它们有自己的字形宽度与基线（`▸` 在 11px 字号下比 14px 图标窄一截），跟着容器字号飘，各处的粗
+细也不一致。
 
-> 修复前的实测偏差：尺寸 15px / 17px / 10px 三档自造（ChatView 发送/附件钮、文件树 chevron），线宽 1.3×5 / 1.8 自造（文件树自建 16 viewBox 图标体系），emoji 图标 15 处。
+> 修复前的实测偏差：尺寸 15px / 17px / 10px 三档自造、线宽 1.3×5 / 1.8 自造（文件树自建
+> 16 viewBox 体系）、emoji 图标 15 处、符号字符 5 处。**均已清零**。
 
 ---
 
@@ -101,6 +98,18 @@ cd web && npm run lint:styles
 
 - **规则 5**：SVG 的 `width`/`height` 属性与任意 `stroke-width` 须落在上表档位。
 - **规则 6**：`class` 含 `icon|ico|mark|caret|grip|badge|dot` 的元素内不得出现 emoji/符号字符。
+
+两条规则都**曾经没有执行者**，2026-12 补齐：
+
+| 漏在哪 | 后果 |
+|---|---|
+| `EMOJI_ICON_RE` 只覆盖 emoji 与杂项符号三段 | `▸` `▾` `⇤` `⇥` `⠿` `⇧` 不在任何区间内，5 处残留存在时 lint 仍 exit 0 |
+| 内容长度上限写的是 1–3 字符 | 真实写法是 `{{ open ? '▾' : '▸' }}`（二十多字符），永远匹配不上 |
+
+现在覆盖 `2190-21FF`（箭头）/ `25A0-25FF`（几何图形）/ `2800-28FF`（盲文点），内容取到闭合
+标签之前（Vue 表达式自然被包含）。注意 **CSS 的 `width`/`height` 优先于 SVG 的 `width`/`height`
+属性**——`.chip svg { width: 15px }` 这种写法会让 `:size="14"` 静默失效，规则 5 只看属性看不
+到它，别靠它兜底。
 
 CI 里与既有令牌规则（`var(--nf-*)` 禁用命名空间、幻影令牌名单、`--nm-*` 全量对照）同级执行。
 
