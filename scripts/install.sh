@@ -735,6 +735,65 @@ else
     fi
 fi
 
+# ── 自动脱会话（2026-12）──────────────────────────────────────────────
+# 安装器若身处 `echo-agent-core.service` 的 cgroup 里，激活段的 `systemctl
+# restart` 会把**整个 cgroup** 一并杀掉——安装器自己也在里面。后果是「二进制
+# 已替换、收尾与状态文件没写」的半截态，事后只能人工补（agent 驱动安装时必中：
+# bash 工具进程就是 Core 的子进程）。
+#
+# 判据读 `/proc/self/cgroup` 而不是「父进程是不是 Core」：嵌套 shell、sudo、
+# 容器 exec 都会让父进程判据失效，而 cgroup 成员关系正是 systemd 实际依据的
+# 那个事实。命中即用**瞬态单元**（独立 cgroup，与主服务平级）重新执行自己，
+# 这个手法与自更新链路（systemd-run 起 updater）同源。
+#
+# 只有脚本是**真实文件**时才能重执行：`curl … | bash` 的正文是 stdin，没有可
+# 重执行的路径——那种情况只能提前告警（补救办法：先落盘再跑）。
+if [[ "${ECHO_INSTALL_DETACHED:-}" != 1 ]] && ((DRY_RUN == 0)); then
+    installer_cgroup=$(cat /proc/self/cgroup 2>/dev/null || true)
+    if [[ "$installer_cgroup" == *echo-agent-core.service* ]]; then
+        if [[ -z "${BASH_SOURCE[0]:-}" ]]; then
+            echo "warning: this installer is running inside echo-agent-core.service's cgroup" >&2
+            echo "         and cannot detach itself (the script arrived on stdin). Activation" >&2
+            echo "         will terminate it midway. Re-run from a file instead:" >&2
+            echo "           curl -fsSL <script-url> -o /tmp/install.sh && bash /tmp/install.sh $*" >&2
+        elif ! command -v systemd-run >/dev/null 2>&1; then
+            echo "warning: systemd-run is unavailable, so this installer cannot leave the" >&2
+            echo "         echo-agent-core.service cgroup; activation may terminate it midway." >&2
+        else
+            echo "==> Installer is inside echo-agent-core.service's cgroup; re-executing detached"
+            # 绝对化脚本路径：`bash scripts/install.sh` 这类相对路径在瞬态单元里
+            # 未必还解析得到（单元的工作目录不保证与调用者相同）。
+            detach_script=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null ||
+                printf '%s' "${BASH_SOURCE[0]}")
+            # `%q` 保参：路径里有空格、参数里有引号时，拼出来的命令必须还能解析。
+            detach_argv=(bash "$detach_script")
+            for _detach_arg in "$@"; do detach_argv+=("$_detach_arg"); done
+            printf -v detach_cmd '%q ' "${detach_argv[@]}"
+            detach_unit=(systemd-run --collect --quiet --wait --pipe
+                --unit="echo-agent-install-$$" --description="echo-agent install")
+            if [[ "$SERVICE_SCOPE" != system ]]; then
+                detach_unit+=(--user)
+            fi
+            # 瞬态单元的环境是干净的：`HOME` 缺了会直接撞上脚本的 `set -u`，
+            # `SUDO_USER` 缺了会让"sudo 下装 user scope"的告警漏判。镜像/落点
+            # 相关的 ECHO_* 覆盖同理——不传就等于悄悄丢掉用户给的参数。
+            detach_env=(--setenv="HOME=$HOME" --setenv="ECHO_INSTALL_DETACHED=1")
+            for _detach_var in SUDO_USER ECHO_PREFIX ECHO_CN_MIRROR ECHO_GITHUB_PROXY \
+                ECHO_DOWNLOAD_MIRROR ECHO_INSTALL_MODE ECHO_REPOSITORY ECHO_REPOSITORY_URL \
+                PATH; do
+                if [[ -n "${!_detach_var:-}" ]]; then
+                    detach_env+=(--setenv="$_detach_var=${!_detach_var}")
+                fi
+            done
+            unset _detach_arg _detach_var
+            # `--wait --pipe`：让调用方看到实时输出、拿到真实退出码，而不是把安装
+            # 甩到后台当场报成功。
+            exec "${detach_unit[@]}" "${detach_env[@]}" /bin/bash -c "$detach_cmd"
+        fi
+    fi
+    unset installer_cgroup
+fi
+
 # ── 源码模式：上游仓库与分支 ──────────────────────────────────────────
 if [[ "$INSTALL_MODE" == source ]]; then
     if [[ -z "$REPOSITORY_URL" ]]; then
@@ -919,13 +978,45 @@ if [[ "$INSTALL_MODE" == binary ]]; then
     cleanup_work_dir() { rm -rf -- "$WORK_DIR"; }
     trap cleanup_work_dir EXIT
 
+    # GitHub 代理的默认前缀：没写 `--cn-mirror` 时**自动回退**用。取值必须与
+    # `resolve_cn_mirror` 里的 `: "${GITHUB_PROXY:=…}"` 一致——两处不同就等于
+    # "自动回退"悄悄换到了另一个源。
+    DEFAULT_GITHUB_PROXY="https://gh-proxy.com"
+
+    # 一次下载 = 直连 → 卡顿/失败即自动换镜像重试一次。
+    #
+    # 两层保护缺一个都会表现为"看起来在下载、实际永不到头"：
+    #   * `--speed-time 20 --speed-limit 20K`：**流速**低于 20KB/s 持续 20 秒
+    #     即判失败。`--max-time` 只管总时长，卡在中途要等满 10 分钟才报错
+    #     （2026-12 实测：直连拉 18MB 产物停在 7.4MB，六分钟毫无进展）；
+    #   * 自动回退：此前只有显式 `--cn-mirror` 才走代理，于是"慢网络装不上"
+    #     的默认建议是"加个参数再试"。现在默认就会自己换一次。
+    #
+    # `-sS` 而不是全静默：不刷进度条（会污染日志），但错误原因仍可见。
     download() { # url destination [max_time_secs]
         local url=$1 destination=$2 max_time=${3:-600}
-        # `--connect-timeout` 只管到"连接建立"，连上之后读数据慢仍会无限等。发版产物
-        # 15MB、镜像链路抖动时，没有 `--max-time` 就是"看起来在下载、实际永不到头"。
-        curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time "$max_time" \
-            --proto '=https,http' --proto-redir '=https' \
-            -o "$destination" "$url"
+        local -a curl_common=(
+            --connect-timeout 15 --proto '=https,http' --proto-redir '=https'
+            --speed-limit 20480 --speed-time 20
+        )
+        if curl -fLsS --retry 1 --retry-delay 2 --max-time "$max_time" \
+            "${curl_common[@]}" -o "$destination" "$url"; then
+            return 0
+        fi
+        # 显式 `--mirror` 已指向用户指定的前缀：不再套娃，直报失败。
+        [[ -n "$DOWNLOAD_MIRROR" ]] && return 1
+        local retry_url=""
+        if [[ -n "$GITHUB_PROXY" ]]; then
+            retry_url=$(github_mirror_url "$url")
+        elif [[ "$url" == https://github.com/* ]]; then
+            retry_url="$DEFAULT_GITHUB_PROXY/$url"
+        fi
+        if [[ -z "$retry_url" || "$retry_url" == "$url" ]]; then
+            return 1
+        fi
+        echo "==> Direct download stalled or failed; retrying via $retry_url" >&2
+        curl -fLsS --retry 3 --retry-delay 2 --max-time "$max_time" \
+            "${curl_common[@]}" -o "$destination" "$retry_url"
     }
 
     latest_release_tag() {
@@ -1921,6 +2012,152 @@ message=installation completed (mode ${INSTALL_MODE}${manifest_version:+, versio
 EOF
 mv -f "$status_temporary" "$STATUS_FILE"
 
+# ── 管理端口占用预检（2026-12）────────────────────────────────────────
+# 事故背景（site2-web-server，2026-12-11）：机器上还流着一个 11-29 的用户态
+# Core——它的配置目录已被后续安装删掉，进程却活着并抱着 `0.0.0.0:3132`。新装的
+# 系统态服务启动时绑定失败：
+#
+#   ERROR agent_module_management: management WS server stopped …
+#   error=bind management address 0.0.0.0:3132
+#
+# Core 把绑定失败当作**可恢复**错误：进程不退、服务仍报 active。于是原有的健康
+# 检查（`is-active` 连查三次）全绿、安装器报成功，而 3132 上应答的一直是那个旧
+# 进程（用着它内存里的旧令牌）——外部症状是「token 明明填对了却一直 401」，排查
+# 花了几个小时。
+#
+# 这里补两件事：**绑定前**清掉遗留 Core 进程；**绑定后**确认端口确实由本次启动
+# 的 MainPID 持有。「服务 active」不等于「端口绑上了」，这条区别是本事故的全部
+# 代价。
+management_port_of() { # <core.toml>
+    local config=$1 port=""
+    if [[ -f "$config" ]]; then
+        port=$(sed -nE 's/^[[:space:]]*management_address[[:space:]]*=[[:space:]]*"[^"]*:([0-9]+)".*/\1/p' \
+            "$config" 2>/dev/null | head -1)
+    fi
+    # 配置缺失/格式不认识时按出厂默认走：宁可多查一次 3132，也不跳过检查。
+    [[ "$port" =~ ^[0-9]+$ ]] || port=3132
+    printf '%s' "$port"
+}
+
+# 本地 LISTEN 在该端口的进程 PID（每行一个）。
+port_listener_pids() { # <port>
+    local port=$1
+    if command -v ss >/dev/null 2>&1; then
+        ss -tlnpH 2>/dev/null | awk -v p=":$port" '$4 ~ p"$"' |
+            grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u || true
+    elif command -v lsof >/dev/null 2>&1; then
+        lsof -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | sort -u || true
+    fi
+}
+
+pid_cmdline() { # <pid>
+    tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null || true
+}
+
+# 激活前的端口预检：清掉遗留 Core，其它占用者直接拒绝激活。
+ensure_management_port_available() {
+    local port
+    port=$(management_port_of "$CORE_CONFIG")
+    if ! command -v ss >/dev/null 2>&1 && ! command -v lsof >/dev/null 2>&1; then
+        echo "warning: neither ss nor lsof is available; skipping the management port" >&2
+        echo "         preflight (a leftover Core could silently keep port $port)." >&2
+        return 0
+    fi
+    local own_pid=""
+    own_pid=$("${SYSTEMCTL[@]}" show -p MainPID echo-agent-core.service 2>/dev/null |
+        sed -nE 's/^MainPID=([0-9]+)$/\1/p' || true)
+    [[ "$own_pid" == 0 ]] && own_pid=""
+
+    local pids
+    pids=$(port_listener_pids "$port")
+    [[ -n "$pids" ]] || return 0
+
+    local pid cmd killed=0
+    for pid in $pids; do
+        # 本单元现役进程：`systemctl restart` 会先停它、端口随之释放——这是
+        # 正常升级路径，不是冲突。
+        [[ -n "$own_pid" && "$pid" == "$own_pid" ]] && continue
+        cmd=$(pid_cmdline "$pid")
+        if [[ "$cmd" == *echo-agent-core* ]]; then
+            echo "==> Management port $port is held by a leftover Core process (pid $pid)"
+            echo "    $cmd"
+            echo "    (Core treats a bind failure as recoverable: it keeps running while the"
+            echo "     service still reports active, and the stale process keeps the port)"
+            kill -TERM "$pid" 2>/dev/null || true
+            killed=1
+        else
+            echo "error: management port $port is already in use by pid $pid" >&2
+            echo "       ${cmd:-(command line unavailable)}" >&2
+            echo "       Stop that process (or point Core at another port) and re-run." >&2
+            echo "       Not touching it: only a leftover Core is auto-cleaned." >&2
+            return 1
+        fi
+    done
+
+    if ((killed)); then
+        # TERM 后最多等 5 秒，不退就 KILL。Core 的排空窗口是给「有活跃回复」的
+        # 正规服务用的；这里的对象是无人等待的遗留进程，不值得陪它排空。
+        local waited=0 still
+        while ((waited < 50)); do
+            still=0
+            for pid in $pids; do
+                [[ -n "$own_pid" && "$pid" == "$own_pid" ]] && continue
+                [[ -d "/proc/$pid" ]] && still=1
+            done
+            ((still == 0)) && break
+            sleep 0.1
+            ((waited += 1))
+        done
+        for pid in $pids; do
+            [[ -n "$own_pid" && "$pid" == "$own_pid" ]] && continue
+            [[ -d "/proc/$pid" ]] || continue
+            echo "==> pid $pid ignored SIGTERM for 5s; sending SIGKILL"
+            kill -KILL "$pid" 2>/dev/null || true
+        done
+        sleep 1
+    fi
+
+    # 复查：清完之后端口必须真的空了。只剩本单元现役进程是允许的（restart 会
+    # 释放它）；还有别人就该失败——否则接下来的重启注定又绑不上，又重演一遍
+    # 「安装成功但 401」。
+    local remain
+    remain=$(port_listener_pids "$port" | tr '\n' ' ' | sed -E 's/ +$//')
+    if [[ -n "$remain" && "$remain" != "$own_pid" ]]; then
+        echo "error: management port $port is still held after cleanup (pids: $remain)" >&2
+        return 1
+    fi
+    return 0
+}
+
+# 激活后的端口确认：端口必须由**本单元当前**的 MainPID 持有。
+verify_management_port_owned() {
+    local port pid holders
+    port=$(management_port_of "$CORE_CONFIG")
+    pid=$("${SYSTEMCTL[@]}" show -p MainPID echo-agent-core.service 2>/dev/null |
+        sed -nE 's/^MainPID=([0-9]+)$/\1/p' || true)
+    if [[ -z "$pid" || "$pid" == 0 ]]; then
+        echo "error: cannot resolve MainPID of echo-agent-core.service" >&2
+        return 1
+    fi
+    if ! command -v ss >/dev/null 2>&1 && ! command -v lsof >/dev/null 2>&1; then
+        return 0
+    fi
+    holders=$(port_listener_pids "$port")
+    if ! printf '%s\n' "$holders" | grep -qx "$pid"; then
+        echo "error: Core is active (pid $pid) but is NOT listening on management port $port" >&2
+        echo "       holders: ${holders:-none}" >&2
+        echo "       Core logs that as a recoverable error and stays up, so \"active\"" >&2
+        echo "       alone does not mean the Panel can reach it. Check the log:" >&2
+        if [[ "$SERVICE_SCOPE" == system ]]; then
+            echo "         journalctl -u echo-agent-core.service -n 40 | grep -i bind" >&2
+        else
+            echo "         journalctl --user -u echo-agent-core.service -n 40 | grep -i bind" >&2
+        fi
+        return 1
+    fi
+    return 0
+}
+
 # ── 激活 ──────────────────────────────────────────────────────────────
 INSTALL_PHASE=activating
 "${SYSTEMCTL[@]}" daemon-reload
@@ -1930,6 +2167,9 @@ INSTALL_PHASE=activating
 # 见 ensure_service_linger 的注释：缺这一步，登出即停、重启不自启。
 ensure_service_linger
 if ((START_SERVICE)); then
+    # 先清端口再重启：遗留 Core 占着端口时，新 Core 会「启动成功但绑不上」，而
+    # 那只在它自己的日志里可见（见 ensure_management_port_available 的事故记录）。
+    ensure_management_port_available
     "${SYSTEMCTL[@]}" restart echo-agent-core.service
     core_healthy=0
     healthy_checks=0
@@ -1949,6 +2189,9 @@ if ((START_SERVICE)); then
         echo "error: Core did not become active after installation" >&2
         false
     fi
+    # `is-active` 只回答「进程在」。绑定失败是非致命错误——Core 会继续跑，
+    # 所以这里必须再确认端口真的归它所有，否则安装器会谎报成功。
+    verify_management_port_owned || false
 fi
 
 INSTALL_TRANSACTION=0
