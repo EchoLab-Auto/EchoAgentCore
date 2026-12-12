@@ -25,7 +25,7 @@ fn workspace_root(workspace: &std::path::Path) -> PathBuf {
 /// 工作流里 agent 的工作区只覆盖一个仓库，显式绝对路径允许工作区外的读写
 /// （如 agent 工作在 Core 仓库、同时要改 Panel 仓库）；相对路径必须落在
 /// 工作区内——穿越防护见 [`guard_relative_path`]。
-fn resolve_tool_path(workspace: &std::path::Path, raw: &str) -> PathBuf {
+pub(crate) fn resolve_tool_path(workspace: &std::path::Path, raw: &str) -> PathBuf {
     if raw.starts_with('/') {
         PathBuf::from(raw)
     } else {
@@ -44,7 +44,7 @@ fn resolve_tool_path(workspace: &std::path::Path, raw: &str) -> PathBuf {
 /// 「不存在」，旧实现因此回退到父目录（父目录在工作区内）而放行，随后
 /// `fs::write` 跟随链接把内容写到区外。这里改用 `symlink_metadata` 判断
 /// 节点本身是否存在：悬空链接一律拒绝（目标不可解析，无法证明落在工作区）。
-fn guard_relative_path(
+pub(crate) fn guard_relative_path(
     workspace: &std::path::Path,
     path: &std::path::Path,
 ) -> Result<(), ToolError> {

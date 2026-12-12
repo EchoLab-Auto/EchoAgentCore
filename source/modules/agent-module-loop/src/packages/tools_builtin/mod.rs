@@ -57,6 +57,7 @@ pub fn build_registry(
     session_query: Option<std::sync::Arc<dyn echo_defs::session_query::SessionQuery>>,
     provider: Option<std::sync::Arc<dyn BuiltinToolProvider>>,
     shell_provider: Option<std::sync::Arc<dyn ShellToolProvider>>,
+    protected_paths: Vec<std::path::PathBuf>,
 ) -> crate::tool::ToolRegistry {
     let provider = provider.unwrap_or_else(agent_module_tools::module::standalone_provider);
     let cx = ToolsHostCtx {
@@ -66,6 +67,8 @@ pub fn build_registry(
         // 共享配置存储：`list_api_profiles` 读供应商池的唯一入口。
         config_store: Some(config_store),
         session_query,
+        // 外发文件闸门（`share_file`）：配置目录 + 常见凭据目录，命中即拒。
+        protected_paths,
     };
     let mut registry = provider.registry(&cx);
 
@@ -126,6 +129,7 @@ mod tests {
             // 带上 shell 模块造的工具一起查重名：两个模块产出的名字同处一张
             // 注册表，撞名会被静默覆盖（这正是本测试要抓的）。
             Some(crate::tool::builtin::standalone_shell_provider()),
+            Vec::new(),
         );
         let conflicts = registry.name_conflicts();
         assert!(conflicts.is_empty(), "内置工具重名: {conflicts:?}");
@@ -148,6 +152,7 @@ mod tests {
             None,
             // 不传 shell provider：这条只关心 `list_api_profiles` 有没有接线。
             None,
+            Vec::new(),
         );
         assert!(
             registry.contains_tool("list_api_profiles"),

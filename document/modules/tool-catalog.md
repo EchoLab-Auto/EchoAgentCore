@@ -3,8 +3,6 @@ prodoc: true
 id: tool-catalog
 title: "内置工具目录"
 group: Core
-x: 1248
-y: 1344
 ---
 
 <!-- 自动生成，请勿手改：`echo-agent::tool::builtin::build_registry`） -->
@@ -17,7 +15,7 @@ y: 1344
 
 ## 工具一览
 
-共 **19** 个内置工具，按注册名排序。
+共 **20** 个内置工具，按注册名排序。
 
 | 工具 | 分类 | 说明 |
 | --- | --- | --- |
@@ -38,6 +36,7 @@ y: 1344
 | `read_session` | builtin | 只读查看历史会话。view=model 返回模型实际可见的压缩上下文；view=audit 返回消息、工具调用/耗时及模型步骤/token/耗时。默认当前会话；limit 默认50、最大200；工具结果正文默认不返回，需 include_t…｜包：`echo-agent.tools.builtin` |
 | `read_url` | builtin | 读取一个网页的正文（Markdown）。当 web_search 的摘要不够、需要看原文细节（文档、安装步骤、报错信息、API 表格）时使用。参数: url(完整 http/https 地址)。｜包：`echo-agent.tools.builtin` |
 | `search_code` | builtin | Search project source files for a pattern. Default mode is literal, case-insensitive text; set regex=true for a regular …｜包：`echo-agent.tools.builtin` |
+| `share_file` | builtin | 把本机文件共享到会话里，用户可在面板聊天里点击下载（文件落到媒体库，链路上只传链接）。用于：生成的报告 / 日志 / 数据文件 / 打包产物等"用户要拿走"的东西。参数 path 相对工作区根（绝对路径也行，但配置与凭据目录会被拒）；可选 …｜包：`echo-agent.tools.builtin` |
 | `web_search` | builtin | 搜索网页获取最新信息（新闻、天气、百科、实时数据）。参数: query(搜索关键词), max_results(可选, 默认5, 最大10)。｜包：`echo-agent.tools.builtin` |
 | `write_file` | builtin | Create a new file or overwrite an existing file with new content. Use this to create or update source files, config file…｜包：`echo-agent.tools.builtin` |
 

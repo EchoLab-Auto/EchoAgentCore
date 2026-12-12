@@ -70,6 +70,9 @@ async fn render_tool_catalog() -> String {
         // Shell 工具（`bash-start` / `bash-exec` / `bash-stop`）由 shell 模块造
         // （2026-11 拆出）——目录要包含它们，所以这里给它一个 standalone provider。
         Some(agent_module_shell::standalone_provider()),
+        // 外发文件闸门不影响"有哪些工具"，只影响执行时放不放行：目录里
+        // 不需要受保护目录名单。
+        Vec::new(),
     );
     // `full_definitions` 是**面板同源**的那一份：name / description / category /
     // package 全在里面（`snapshot` 拿的是工具状态快照，不是定义）。

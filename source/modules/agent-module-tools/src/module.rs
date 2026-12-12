@@ -61,6 +61,12 @@ pub struct ToolsHostCtx {
     /// 会话只读查询端口（`list_sessions` / `read_session` 的数据源）。
     /// `None` = 未接线：**不注册**这两个工具，而不是给一个读盘或空结果的实现。
     pub session_query: Option<Arc<dyn echo_defs::session_query::SessionQuery>>,
+    /// 受保护目录（配置目录 + 常见凭据目录）：`share_file` 命中即拒发。
+    ///
+    /// 空 = 未接线（测试 / 嵌入式）：闸门退化成"只按工作区沙箱"，仍不允许
+    /// 相对路径穿越，但绝对路径不额外拦截。组合根必须传真实名单——它是
+    /// 「整文件外发」的唯一卡口。
+    pub protected_paths: Vec<std::path::PathBuf>,
 }
 
 /// 内置工具集的构造契约：端口进，配好的工具箱出。
@@ -100,6 +106,16 @@ impl BuiltinToolProvider for BuiltinTools {
             Some(guard.clone()),
             cx.invoker.clone(),
         );
+        // 文件共享（`share_file`）：落到媒体库、给一条可点击下载的链接。
+        //
+        // 与读文件工具共用工作区沙箱，但**多一道**敏感目录闸门：读得到不等于
+        // 该摆到 URL 上（`~/.ssh` 之类同 uid 可读，可整文件外发是最直接的外泄）。
+        // 媒体目录与 web 后端读的是同一个（`$ECHO_MEDIA_DIR` 或 HOME 缺省）。
+        registry.register(Arc::new(crate::ShareFileTool::new(
+            cx.workspace.clone(),
+            cx.protected_paths.clone(),
+            echo_defs::media_store::media_dir(),
+        )));
         // `bash-*` 三个工具**不在这里**：它们随 shell 会话一起搬进
         // `agent-module-shell`（2026-11）。本模块只留一次性 `bash`。
         // 每个工具打上本包标签：`echo-agent.tools.builtin` 的启停按包批量生效
@@ -289,6 +305,7 @@ mod tests {
             invoker: None,
             config_store: None,
             session_query: None,
+            protected_paths: Vec::new(),
         }
     }
 

@@ -158,6 +158,41 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+/// 任意字节落盘，返回媒体 id（`<hash>.<ext>`）。内容相同则复用既有文件。
+///
+/// 与图片那条的区别只有一条：扩展名由调用方给（文件名要保留给下载方看），
+/// 而不是从 MIME 反推。下载场景（`share_file`）传的就是源文件的扩展名——
+/// 换成 MIME 反推会把 `.md`、`.py`、`.zip` 一律变成 `.bin`。
+///
+/// `ext` 只接受 `[A-Za-z0-9]` 且 ≤10 字符，其余一律 `bin`：它是 URL 里的
+/// 一部分，也是磁盘文件名的一部分，不能让调用方（模型）拼出路径分隔符。
+pub fn save_bytes_in(dir: &Path, bytes: &[u8], ext: &str) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("empty payload".into());
+    }
+    if bytes.len() > MAX_STORED_BYTES {
+        return Err(format!(
+            "file too large to store ({} bytes > {MAX_STORED_BYTES})",
+            bytes.len()
+        ));
+    }
+    let id = format!("{}.{}", content_id(bytes), safe_ext(ext));
+    let path = dir.join(&id);
+    if !path.exists() {
+        write_atomic(&path, bytes)?;
+    }
+    Ok(id)
+}
+
+/// 扩展名净化：只留字母数字，超长或为空回 `bin`。
+fn safe_ext(ext: &str) -> String {
+    let ext = ext.trim().trim_start_matches('.');
+    if ext.is_empty() || ext.len() > 10 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return "bin".to_string();
+    }
+    ext.to_ascii_lowercase()
+}
+
 /// 图片字节落盘，返回媒体 id（`<hash>.<ext>`）。内容相同则复用既有文件。
 pub fn save_image_bytes(bytes: &[u8], mime: &str) -> Result<String, String> {
     save_image_bytes_in(&media_dir(), bytes, mime)
@@ -178,12 +213,7 @@ pub fn save_image_bytes_in(
             bytes.len()
         ));
     }
-    let id = format!("{}.{}", content_id(bytes), ext_for_mime(mime));
-    let path = dir.join(&id);
-    if !path.exists() {
-        write_atomic(&path, bytes)?;
-    }
-    Ok(id)
+    save_bytes_in(dir, bytes, ext_for_mime(mime))
 }
 
 /// 内嵌 data URI 落盘，返回媒体 id。仅支持 `;base64,` 载荷。
@@ -395,6 +425,29 @@ mod tests {
             let other = save_image_bytes(b"GIF89a-other", "image/gif").unwrap();
             assert_ne!(id_one, other);
         });
+    }
+
+    /// 通用字节落盘（`share_file` 的底座）：扩展名由调用方给，且必须净化。
+    ///
+    /// 扩展名是**模型可控**的（源文件名的一部分）：`../../x` 这种值若能原样
+    /// 进文件名，等于让一次工具调用写出目录穿越。
+    #[test]
+    fn save_bytes_keeps_ext_and_refuses_weird_ones() {
+        let dir = temp_media_dir("bytes");
+        let _cleanup = DirGuard(dir.clone());
+        let id = save_bytes_in(&dir, b"col1,col2\n", "csv").unwrap();
+        assert!(id.ends_with(".csv"), "{id}");
+        assert_eq!(std::fs::read(dir.join(&id)).unwrap(), b"col1,col2\n");
+        // 同内容同扩展名 → 同一个 id（去重）；换扩展名 → 另一个 id（取回类型不同）。
+        assert_eq!(id, save_bytes_in(&dir, b"col1,col2\n", "csv").unwrap());
+        assert_ne!(id, save_bytes_in(&dir, b"col1,col2\n", "txt").unwrap());
+        // 净化：路径分隔符 / 点 / 超长 / 非 ASCII 一律回 `bin`。
+        for bad in ["", ".", "a/b", "x.y", "工具", &"a".repeat(11)] {
+            let id = save_bytes_in(&dir, format!("x-{bad}").as_bytes(), bad).unwrap();
+            assert!(id.ends_with(".bin"), "扩展名 {bad:?} 应回 bin：{id}");
+        }
+        // 空载荷拒绝：0 字节文件没有下载价值，且会让 `<img>` 类消费方困惑。
+        assert!(save_bytes_in(&dir, b"", "txt").is_err());
     }
 
     #[test]

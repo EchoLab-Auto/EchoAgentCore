@@ -1439,6 +1439,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                     // Shell 工具由 shell 模块造（2026-11 拆出的独立模块）：
                     // 未挂载 = 这个 persona 没有 `bash-*` 工具，正是想要的效果。
                     agent_module_loop::tool::builtin::resolve_shell_provider(&tool_ctx),
+                    // 外发文件闸门（`share_file`）：与模块实例的 `send_file`
+                    // 同一份名单——配置目录与常见凭据目录禁止整文件外发。
+                    sensitive_dirs2.clone(),
                 );
                 // 工具结果出口卡口（2026-10 安全）：本 persona 注册表注入
                 // 脱敏器——所有工具（内置 / 模块 / 远程 / 子代理直呼）的
