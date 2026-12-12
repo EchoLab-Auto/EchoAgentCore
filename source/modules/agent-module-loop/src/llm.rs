@@ -12,7 +12,9 @@
 //! 公开路径与函数签名保持原样（`echo_agent::llm::create_provider` 等），
 //! 既有调用点零改动。
 
-pub use agent_module_provider_llm::{kimi_base_url, ProviderConfig, UsageRecorder};
+pub use agent_module_provider_llm::{
+    kimi_base_url, ProviderConfig, ProxyResolver, UsageRecorder,
+};
 pub use echo_defs::llm::{LlmError, LlmProvider};
 pub use echo_defs::message::{
     ChatChunk, ChatMessage, ChatRequest, ChatResponse, ChatRole, ToolCall, ToolCallDelta, Usage,
@@ -50,7 +52,21 @@ fn project(cfg: &AgentConfig) -> ProviderConfig {
 /// base_url 以 `/anthropic` 结尾时自动走 Anthropic Messages 客户端，
 /// 即使 provider 名为 openai/deepseek——判定逻辑在模块 crate 内。
 pub fn create_provider(cfg: &AgentConfig) -> Result<Box<dyn LlmProvider>, LlmError> {
-    agent_module_provider_llm::create_provider(&project(cfg))
+    create_provider_with_lookup(cfg, None)
+}
+
+/// 同 [`create_provider`]，但带上出口代理的**实时**来源。
+///
+/// 宿主侧一律走这个入口（`Agent::build_provider`）：`AgentConfig::proxy_url`
+/// 是装配那一刻的快照，而代理模块的 mount 晚于 agent 构造，快照在冷启动时
+/// **必然**为空——ChatGPT 通道会退化成直连并报 403 地区拒绝。
+///
+/// `lookup` 为 `None` 时行为与 [`create_provider`] 完全一致（单测 / 无模块）。
+pub fn create_provider_with_lookup(
+    cfg: &AgentConfig,
+    lookup: Option<ProxyResolver>,
+) -> Result<Box<dyn LlmProvider>, LlmError> {
+    agent_module_provider_llm::create_provider_with(&project(cfg), lookup)
 }
 
 /// 用计量装饰器包装 provider（token 用量记录；余额/用量图表数据源）。

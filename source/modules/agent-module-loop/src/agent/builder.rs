@@ -78,6 +78,8 @@ pub struct AgentBuilder {
     redactor: Option<Arc<dyn echo_defs::sanitize::Redactor>>,
     /// API 指标存储（可选；余额/用量时间序列的记录与查询）。
     metrics: Option<Arc<crate::metrics::MetricsStore>>,
+    /// 出口代理地址的**实时**来源（可选；缺省 = provider 只认配置快照）。
+    proxy_resolver: Option<crate::llm::ProxyResolver>,
 }
 
 impl AgentBuilder {
@@ -112,6 +114,7 @@ impl AgentBuilder {
             global_policy: None,
             redactor: None,
             metrics: None,
+            proxy_resolver: None,
         }
     }
 
@@ -233,6 +236,16 @@ impl AgentBuilder {
         self
     }
 
+    /// 出口代理地址的**实时**来源（可选）。
+    ///
+    /// 注入后每次建 provider 都会现查一次，而不是用装配时的快照——代理模块
+    /// 的 mount 晚于 agent 构造，冷启动快照必然为空（见
+    /// `crate::llm::create_provider_with_lookup` 的说明）。
+    pub fn proxy_resolver(mut self, resolver: crate::llm::ProxyResolver) -> Self {
+        self.proxy_resolver = Some(resolver);
+        self
+    }
+
     /// 完成装配，返回 `Arc<Agent>`（组合根本来就以 Arc 持有；subagent
     /// 运行态装配需要 `&Arc<Self>`）。必填槽缺失 = 装配 bug，fail-fast
     /// panic（消息指明缺哪个）。
@@ -308,6 +321,9 @@ impl AgentBuilder {
         }
         if let Some(store) = self.metrics {
             agent.set_metrics(store);
+        }
+        if let Some(resolver) = self.proxy_resolver {
+            agent.set_proxy_resolver(resolver);
         }
         agent
     }

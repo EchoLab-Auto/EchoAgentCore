@@ -96,7 +96,7 @@ impl CompactionHost for AgentCompactionHost<'_> {
             }
             global.api_key = global.effective_api_key();
             global.base_url = global.effective_base_url();
-            let boxed = match crate::llm::create_provider(&global) {
+            let boxed = match self.agent.build_provider(&global) {
                 Ok(provider) => provider,
                 Err(error) => {
                     tracing::warn!(

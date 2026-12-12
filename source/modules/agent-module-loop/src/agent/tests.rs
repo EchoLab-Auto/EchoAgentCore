@@ -1607,6 +1607,37 @@ async fn update_api_config_persists() {
     std::fs::remove_file(&tmp).ok();
 }
 
+// ── 出口代理的实时来源（2026-12 冷启动 403）──
+
+/// 注入的实时来源要能被 provider 构建路径拿到。
+///
+/// 这条只测**接缝**：`build_provider` 必须把 `ports.proxy` 里的闭包交给
+/// provider 工厂。真正的"闭包优先于快照"在 provider 侧已有单测
+/// （`agent-module-provider-llm` 的 `live_resolver_wins_over_snapshot`）。
+///
+/// 为什么它值得一条测试：装配时漏掉一行 `.proxy_resolver(...)`，整套机制
+/// 静默失效——症状与"根本没修"完全相同，只有冷启动 403 时才看得出来。
+#[tokio::test]
+async fn proxy_resolver_slot_reaches_build_path() {
+    let agent = test_agent(Arc::new(MockProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        reply: "x".into(),
+    }));
+    assert!(
+        agent.proxy_resolver().is_none(),
+        "未接线时没有任何来源：provider 只能看配置快照"
+    );
+    let called = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&called);
+    agent.set_proxy_resolver(Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some("http://127.0.0.1:17897".into())
+    }));
+    let resolver = agent.proxy_resolver().expect("注入后应能取回");
+    assert_eq!(resolver().as_deref(), Some("http://127.0.0.1:17897"));
+    assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 // ── 会话级 API 覆盖（2026-10）──
 
 /// 会话级覆盖：设置后 resolve_session_provider 返回专用 provider；

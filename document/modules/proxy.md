@@ -42,21 +42,40 @@ Clash Verge 复制配置的 shell 脚本、一个用 curl + python 挑节点的�
 ```
 agent-module-proxy  ──provide──▶  echo-agent.host.proxy
                                         │  (Arc<dyn ProxyUrlSource>)
-组合根 make_agent 现读一次 ──▶ AgentConfig.proxy_url
+组合根把「怎么查」包成闭包 ──▶ AgentBuilder::proxy_resolver
                                         │
-                          ProviderConfig.proxy_url
+                                  Agent.ports.proxy
                                         │
-              chatgpt::auth::proxy_url_with()  ← 显式值优先
+              Agent::build_provider ──▶ create_provider_with_lookup
                                         │
-                    build_client / preflight / refresh / fetch_usage
+                    ProviderConfig.proxy_url（快照，仅回落）
+                                        │
+              ChatGptProvider::effective_proxy()  ← 每次请求现查
+                                        │
+                    client_now() / refresh / preflight / fetch_usage
 ```
 
-优先级是 **显式注入 → `ECHO_CHATGPT_PROXY` → `HTTPS_PROXY`**。显式值排第一
-是有意的：模块在跑的时候它才知道真实地址（端口可配、可停用），而环境变量是
-进程启动时的快照。反过来排会让"面板里改了端口"永远不生效。
+优先级是 **实时代理来源 → `ProviderConfig.proxy_url` 快照 → 环境变量**
+（`ECHO_CHATGPT_PROXY` → `HTTPS_PROXY`）。
 
-代理没在运行时 `url()` 返回 `None`，provider 自动回落环境变量——**模块被禁用
-或未就绪时行为与加这个模块之前完全一致**。
+### 为什么是闭包，不是一个值（2026-12 事故）
+
+组合根建 agent 早于模块挂载（日志顺序就是 `agent supervisor ready` 在
+`modules mounted` 之前，差几十毫秒），而代理地址正是 `echo-agent.proxy` 在
+mount 时才登记的。于是 `AgentConfig.proxy_url` 在**冷启动时必然为空**——
+ChatGPT 通道退化成直连，`auth.openai.com` 回
+`403 unsupported_country_region_territory`，而面板里代理一片绿。
+
+快照还会以第二种方式过期：面板换了代理端口并重启代理，持有旧 URL 的 client
+每条连接都拨向死端口。
+
+所以现在存的是**闭包**：`Agent` 在每次建 provider 时调用它，`ChatGptProvider`
+在每次请求时调用它，地址变了就重建 client（`ClientSlot` 按地址缓存，地址没变
+复用连接池）。`ProviderConfig.proxy_url` 退化成回落值——没装代理模块、
+解析暂时取不到时仍然是它，行为与引入闭包之前一致。
+
+代理没在运行时 `url()` 返回 `None`，provider 回落快照再回落环境变量——
+**模块被禁用或未就绪时行为与加这个模块之前完全一致**。
 
 ## 面板能改什么
 

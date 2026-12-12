@@ -155,8 +155,16 @@ Core 原有的 `openai` provider 只讲 `/chat/completions`。这条通道走的
 {"error":{"code":"unsupported_country_region_territory"}}
 ```
 
-Core 把这句翻译成「配 `HTTPS_PROXY` 后重试」（reqwest 默认读该环境变量），
-而不是把裸 403 抛给用户——**这是本机实测到的真实失败形态**。
+Core 把它翻译成一条**按顺序**的排查路径，而不是裸 403：
+
+1. 面板「设置 → 代理」里的代理是否在跑、当前节点落地在哪（香港 / 中国大陆会被拒）；
+2. 这条通道的 `proxy_mode`（`auto` 只让 ChatGPT 走代理，`never` 是显式直连）；
+3. 只有**没装代理模块**时才需要 `ECHO_CHATGPT_PROXY`——端口以面板为准。
+
+第 1 条排在最前是 2026-12 改的。此前这里写的是「配 `HTTPS_PROXY` 后重试」，
+等于暗示"你没配代理"，而实际遇到的多半是**已经配了**：代理模块在跑，Core
+却拿到一个空地址（装配早于模块挂载，见 `document/modules/proxy.md`
+「为什么是闭包」）。照旧提示去设环境变量还会覆盖设备真实端口，把排查方向带偏。
 
 ## 排错
 
@@ -166,7 +174,7 @@ Core 把这句翻译成「配 `HTTPS_PROXY` 后重试」（reqwest 默认读该�
 | `绑定 127.0.0.1:1455 失败` | 本机 codex CLI 正在登录 | 关掉它再重试 |
 | `state 不匹配` | 回调被伪造 / 用了旧的 URL | 重新发起登录 |
 | `HTTP 401` | 令牌失效且 refresh 也失败 | 重新登录 |
-| `unsupported_country_region_territory` | 地区限制 | 配代理 |
+| `unsupported_country_region_territory` | 地区限制，或代理没被用上 | 面板「设置 → 代理」看是否在跑、节点落地在哪；再确认这条通道的 `proxy_mode` 不是 `never` |
 | 回答不遵守人格 | 系统提示词位置错了（回归） | 查 `build_request_body` 的单测 |
 | 面板点「登录」没反应 | 面板发的命令名与 Core 注册的不一致（无载荷变体必须发裸字符串） | `typecheck-extensions` 之外，`ApiSettingsChatGpt` 测试盯住线格式 |
 | 「已有登录在进行中」 | 上一次登录仍在等回调（占着 1455） | 点「取消登录」，或等它 5 分钟超时 |

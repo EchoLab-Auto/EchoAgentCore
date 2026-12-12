@@ -247,7 +247,7 @@ impl Agent {
             cfg.thinking = resolved.thinking;
             cfg.reasoning_effort = resolved.reasoning_effort;
         }
-        let provider = match crate::llm::create_provider(&resolved) {
+        let provider = match self.build_provider(&resolved) {
             Ok(p) => p,
             Err(e) => {
                 self.emit(BackendEvent::Error {

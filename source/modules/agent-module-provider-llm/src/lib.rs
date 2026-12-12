@@ -222,12 +222,40 @@ pub fn module_with_login_slots(
     )
 }
 
+/// 出口代理地址的**实时**来源：调用时返回当前真值，而不是构建时快照。
+///
+/// ## 为什么需要它（2026-12 实际故障）
+///
+/// `ProviderConfig::proxy_url` 是**建 provider 那一刻**的快照。组合根建 agent
+/// 早于模块挂载，而代理地址由 `echo-agent.proxy` 在 mount 时才登记进服务表——
+/// 于是冷启动时快照**必然**是 `None`，ChatGPT 通道退化成直连、`auth.openai.com`
+/// 回 `403 unsupported_country_region_territory`，而面板里代理明明在跑。
+///
+/// 快照过期还有第二种形态：代理换端口重启（面板可点），持有旧 URL 的 client
+/// 打过去必然是连接失败。
+///
+/// 所以代理地址必须**在用到时**才解析。宿主把「怎么查」以闭包形式交进来，
+/// 本 crate 不认识 `Ctx` / 服务表 / 模块，只认这个签名。
+pub type ProxyResolver = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// 按配置构建一个 provider。
 ///
 /// base_url 以 `/anthropic` 结尾时（如 DeepSeek 的 Anthropic 兼容端点
 /// `https://api.deepseek.com/anthropic`）自动走 Anthropic Messages 格式客户端，
 /// 即使 provider 名为 openai/deepseek。
 pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, LlmError> {
+    create_provider_with(cfg, None)
+}
+
+/// 同 [`create_provider`]，但带一个**实时代理地址来源**。
+///
+/// 只在"这一路本来就要走代理"（`ProxyMode` 与通道要求共同决定）时才把它交给
+/// provider——`ProxyMode::Never` 是"连环境变量都别看"的明确意图，此时挂一个会
+/// 返回地址的解析器等于反过来违背配置。
+pub fn create_provider_with(
+    cfg: &ProviderConfig,
+    proxy_resolver: Option<ProxyResolver>,
+) -> Result<Box<dyn LlmProvider>, LlmError> {
     let provider_kind = if cfg.provider.is_empty() {
         return Err(LlmError::Config(
             "no LLM provider configured — use /api in TUI or set [agent] provider in config".into(),
@@ -343,6 +371,9 @@ pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, Llm
                 providers::transport::ChannelProxy::Url(url) => (Some(url), true),
                 providers::transport::ChannelProxy::Environment => (None, true),
             };
+            // 实时来源只在"这一路确实要走代理"时挂（见 [`create_provider_with`]）。
+            // 快照有值也仍然挂：代理换端口后旧地址就是死的。
+            let live = if use_proxy { proxy_resolver } else { None };
             Ok(Box::new(
                 chatgpt::ChatGptProvider::new_with_proxy_mode(
                     auth,
@@ -350,7 +381,8 @@ pub fn create_provider(cfg: &ProviderConfig) -> Result<Box<dyn LlmProvider>, Llm
                     proxy_url,
                     allow_env,
                 )?
-                .with_reasoning(cfg.reasoning_effort),
+                .with_reasoning(cfg.reasoning_effort)
+                .with_proxy_resolver(live),
             ))
         }
         "ollama" => Ok(Box::new(

@@ -193,7 +193,7 @@ impl Agent {
         resolved.api_key = resolved.effective_api_key();
         resolved.base_url = resolved.effective_base_url();
         self.register_config_secrets(&resolved);
-        match crate::llm::create_provider(&resolved) {
+        match self.build_provider(&resolved) {
             Ok(p) => {
                 let provider: Arc<dyn LlmProvider> = Arc::from(p);
                 let provider = match self.metrics() {
@@ -297,7 +297,7 @@ impl Agent {
         // 安全：新 provider 登记该 profile 的密钥（幂等）；计量归属 = profile
         // 名（余额/用量图表的命名空间一致）。
         self.register_config_secrets(&probe);
-        let built = crate::llm::create_provider(&probe)
+        let built = self.build_provider(&probe)
             .map_err(|e| format!("模型 profile「{name}」provider 构建失败: {e}"))?;
         let provider: Arc<dyn LlmProvider> = Arc::from(built);
         let provider = match self.metrics() {
@@ -1247,7 +1247,9 @@ impl ApiAdminHost for AgentApiAdminHost {
             // 只影响这一次测试。
             let base = self.agent.model.config.read().await.clone();
             let probe_config = config_from_snapshot(&base, &snapshot);
-            let provider = create_provider(&probe_config)
+            // 探针也走实时代理来源：用过期快照去探，会把"代理换了端口"
+            // 报成"API Key 无效"，而面板上代理明明在跑。
+            let provider = self.agent.build_provider(&probe_config)
                 .map_err(|error| format!("provider build failed: {error}"))?;
             let request = ChatRequest {
                 model: probe_config.model.clone(),

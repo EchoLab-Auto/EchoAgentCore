@@ -220,6 +220,17 @@ impl ModuleSubsystem {
 /// 共同点：**都没有模块就没它们**，且都必须"优雅缺省"——未挂载时命令回明确
 /// 错误，而不是 panic 或静默换实现。这是 S1 定下的降级纪律。
 pub(crate) struct ModulePorts {
+    /// 出口代理地址的**实时**来源（`echo-agent.host.proxy` 服务键的闭包形式）。
+    ///
+    /// 为什么存闭包而不是地址：`AgentConfig::proxy_url` 是装配那一刻的快照，
+    /// 而代理模块的 mount 发生在 agent 构造**之后**——冷启动时快照**必然**是
+    /// `None`，ChatGPT 通道于是退化成直连、`auth.openai.com` 回
+    /// `403 unsupported_country_region_territory`（2026-12 实际故障）。
+    /// 闭包在**调用时**才查服务表，那时代理模块早已 mount 完。
+    ///
+    /// `None` = 组合根未接线（单测 / 嵌入式）：此时 provider 只能看快照。
+    pub(crate) proxy:
+        std::sync::RwLock<Option<crate::llm::ProxyResolver>>,
     /// 工作区状态**镜像**（`echo-agent.workspace` 模块推送的快照；组合根按
     /// persona 注入）。None = 未挂载（命令由模块回明确错误）。
     ///
@@ -240,6 +251,7 @@ pub(crate) struct ModulePorts {
 impl ModulePorts {
     pub(crate) fn unlinked() -> Self {
         Self {
+            proxy: std::sync::RwLock::new(None),
             workspace_mirror: std::sync::RwLock::new(None),
             shell: agent_module_shell::ShellHandle::new(),
             subagent: std::sync::RwLock::new(None),

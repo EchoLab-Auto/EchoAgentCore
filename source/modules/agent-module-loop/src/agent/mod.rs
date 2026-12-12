@@ -59,7 +59,7 @@ use crate::bridge::BackendHandle;
 use crate::command::BackendCommand;
 use crate::config::{AgentConfig, ApiProfile};
 use crate::event::BackendEvent;
-use crate::llm::{create_provider, ChatChunk, ChatMessage, ChatRequest, LlmProvider, ToolCall};
+use crate::llm::{ChatChunk, ChatMessage, ChatRequest, LlmProvider, ToolCall};
 use crate::session::{Session, TrunkStore};
 // 会话工厂契约（解耦计划 S6）：`Agent::new` 经它要 trunk，而不是直接构造。
 use crate::skill::SkillRegistry;
@@ -746,6 +746,33 @@ impl Agent {
             .read()
             .ok()
             .and_then(|slot| slot.clone())
+    }
+
+    /// 注入出口代理地址的**实时**来源（组合根装配期；`AgentBuilder::proxy_resolver`）。
+    pub(crate) fn set_proxy_resolver(&self, resolver: crate::llm::ProxyResolver) {
+        if let Ok(mut slot) = self.ports.proxy.write() {
+            *slot = Some(resolver);
+        } else {
+            tracing::warn!("proxy resolver slot poisoned, ignoring set_proxy_resolver");
+        }
+    }
+
+    /// 当前出口代理地址来源（未接线 / 锁中毒 = None）。
+    pub(crate) fn proxy_resolver(&self) -> Option<crate::llm::ProxyResolver> {
+        self.ports.proxy.read().ok().and_then(|slot| slot.clone())
+    }
+
+    /// 建一个 provider：**带上实时代理来源**。
+    ///
+    /// 所有宿主侧的 provider 构建都必须走这里（`rebuild_provider` / 会话
+    /// profile 覆盖 / persona 应用 / 压缩备用出口 / 探活）。直接用
+    /// `llm::create_provider(&cfg)` 会退回"只认快照"，也就是冷启动那条
+    /// 403 路径（见 [`crate::llm::create_provider_with_lookup`]）。
+    pub(crate) fn build_provider(
+        &self,
+        cfg: &crate::config::AgentConfig,
+    ) -> Result<Box<dyn crate::llm::LlmProvider>, crate::llm::LlmError> {
+        crate::llm::create_provider_with_lookup(cfg, self.proxy_resolver())
     }
 
     /// 文本脱敏：无脱敏器或未命中时返回原文副本。
@@ -1592,7 +1619,7 @@ impl Agent {
             }
         };
         // 计量归属：profile 名（与全局/persona 级同口径）。
-        let provider = match crate::llm::create_provider(&probe) {
+        let provider = match self.build_provider(&probe) {
             Ok(p) => Arc::from(p),
             Err(e) => {
                 self.emit(BackendEvent::Notice {

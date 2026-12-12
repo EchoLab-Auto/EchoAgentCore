@@ -1109,12 +1109,27 @@ pub async fn refresh_with_mode(
 ///
 /// 实测（本机直连）：`auth.openai.com` 与 `chatgpt.com` 对部分地区返回
 /// `403 unsupported_country_region_territory`。裸把这个 JSON 抛给用户只会
-/// 得到"HTTP 403"，而真正要做的动作是**配代理**——这条路径一句提示就能
-/// 省掉一轮排查。
+/// 得到"HTTP 403"，而真正要做的动作是**让请求从支持地区出去**——这条路径
+/// 一句提示就能省掉一轮排查。
+///
+/// ## 为什么不再先教人 `export HTTPS_PROXY`（2026-12 更正）
+///
+/// 那样写等于暗示"你没配代理"。而实际遇到这条错误的多半是**已经配了**：
+/// 代理模块在跑、面板里一片绿，Core 却拿着一个空地址（装配早于 mount，
+/// 见 [`crate::ProxyResolver`]）。照着旧提示去设环境变量，还会把设备上
+/// 真正在用的端口（面板可改）覆盖成示例里的 7890，排查方向彻底跑偏。
+///
+/// 所以顺序是：先看面板里的代理模块，再看这条通道的 `proxy_mode`，最后才
+/// 是环境变量兜底。
 pub(crate) fn explain_http_error(status: u16, body: &str) -> String {
     if body.contains("unsupported_country_region_territory") {
         return format!(
-            "HTTP {status}：OpenAI 不支持当前所在国家/地区（unsupported_country_region_territory）。\n             这条通道必须能直连 openai.com——请给 Core 配代理后重试：\n               export HTTPS_PROXY=http://127.0.0.1:7890   （reqwest 默认读这个环境变量）"
+            "HTTP {status}：OpenAI 不支持当前所在国家/地区（unsupported_country_region_territory）。\n\
+             按顺序看三处：\n  \
+             1) 面板「设置 → 代理」：代理是否在运行、当前节点落地在哪（香港/中国大陆会被拒）；\n  \
+             2) 这条通道的 `proxy_mode`：`auto` 只让 ChatGPT 走代理，`never` 是显式直连；\n  \
+             3) 只有**没装代理模块**时才需要环境变量：`ECHO_CHATGPT_PROXY=http://127.0.0.1:<端口>`\n     \
+             （端口以面板代理页为准，不要照抄示例）。"
         );
     }
     if body.contains("invalid_client") {
@@ -1588,17 +1603,29 @@ mod tests {
         unsafe { std::env::remove_var("ECHO_CHATGPT_CALLBACK_BIND") };
     }
 
-    /// 地区封锁必须是"配代理"这条可执行提示，而不是裸 HTTP 403。
+    /// 地区封锁必须给出**按顺序**的排查动作，而不是裸 HTTP 403。
+    ///
     /// 实测本机直连 auth.openai.com 就是这个错——用户看到的第一句话决定
-    /// 他下一步做什么。
+    /// 他下一步做什么。2026-12 更正：先指面板代理页，环境变量排最后。
+    /// 此前第一句教人 `export HTTPS_PROXY=…:7890`，而真实故障是"已经配了
+    /// 代理、Core 没拿到地址"，那行提示把排查方向带到了没配代理上。
     #[test]
-    fn geo_block_message_tells_user_to_configure_proxy() {
+    fn geo_block_message_lists_panel_proxy_first() {
         let message = explain_http_error(
             403,
             r#"{"error":{"code":"unsupported_country_region_territory"}}"#,
         );
         assert!(message.contains("不支持当前所在国家/地区"), "{message}");
-        assert!(message.contains("HTTPS_PROXY"), "{message}");
+        let panel = message.find("面板「设置 → 代理」").expect("必须先指面板代理页");
+        let env = message.find("ECHO_CHATGPT_PROXY").expect("环境变量兜底仍要写");
+        assert!(
+            panel < env,
+            "顺序反了：先看面板（多数环境已配代理），环境变量只兜底\n{message}"
+        );
+        assert!(
+            !message.contains("7890"),
+            "不要写死示例端口——真机端口由面板可改，照抄会指向死端口\n{message}"
+        );
     }
 
     /// client_id 被上游拒时要说清"这是上游收紧，不是你的配置错"。

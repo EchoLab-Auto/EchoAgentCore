@@ -54,9 +54,19 @@ use echo_defs::message::{
 };
 
 use super::auth::{self, ChatGptAuth};
+use crate::ProxyResolver;
 
 /// 读空闲超时（与 `openai.rs` 同一口径）：上游慢速滴流不该挂住整个 turn。
 const READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// 当前 client 与它是**按哪个代理地址**造出来的（`None` = 直连/跟随环境）。
+///
+/// 存这个键是为了"地址变了才重建"：`reqwest::Client` 自带连接池，每次请求都
+/// 新建等于每次重开 TCP + TLS，而绝大多数请求代理地址根本没变。
+struct ClientSlot {
+    proxy: Option<String>,
+    client: reqwest::Client,
+}
 
 /// ChatGPT 订阅 provider。
 pub struct ChatGptProvider {
@@ -65,12 +75,19 @@ pub struct ChatGptProvider {
     /// 可变共享：一个 provider 实例可能服务很多次请求，跨请求复用新令牌，
     /// 否则每次都要读盘 + 可能重复刷新。
     auth: tokio::sync::Mutex<ChatGptAuth>,
-    client: reqwest::Client,
+    /// 当前 client（按代理地址缓存，见 [`ClientSlot`]）。用 std 锁：临界区里
+    /// 只有比较与克隆，不跨 await。
+    client: std::sync::Mutex<ClientSlot>,
     reasoning_effort: echo_defs::ReasoningEffort,
     /// 建 provider 时拿到的显式代理（刷新令牌时复用，避免刷新落到直连）。
+    ///
+    /// 它是**回落值**：有 [`Self::proxy_resolver`] 时以解析结果为准。
     proxy_url: Option<String>,
     /// 是否允许回落环境变量代理。`ProxyMode::Never` 时为 `false`。
     proxy_allow_env: bool,
+    /// 出口代理的**实时**来源（宿主注入）。每请求解析一次：代理可能在 Core
+    /// 起来之后才启动、也可能换端口重启，快照过期就是死地址。
+    proxy_resolver: Option<ProxyResolver>,
 }
 
 impl ChatGptProvider {
@@ -106,16 +123,30 @@ impl ChatGptProvider {
         proxy_url: Option<&str>,
         allow_env_proxy: bool,
     ) -> Result<Self, LlmError> {
+        // 构造期先建一次：地址写错要**建的时候**就报，而不是等第一次请求才炸
+        //（那时人已经在查"为什么消息发不出去"）。
         let client = auth::build_client_with_fallback(proxy_url, allow_env_proxy)
             .map_err(LlmError::Config)?;
         Ok(Self {
             model: model.to_string(),
             auth: tokio::sync::Mutex::new(auth),
             reasoning_effort: echo_defs::ReasoningEffort::default(),
-            client,
+            client: std::sync::Mutex::new(ClientSlot {
+                proxy: proxy_url.map(str::to_string),
+                client,
+            }),
             proxy_url: proxy_url.map(str::to_string),
             proxy_allow_env: allow_env_proxy,
+            proxy_resolver: None,
         })
+    }
+
+    /// 挂上**实时**代理地址来源（见 [`ProxyResolver`]）。
+    ///
+    /// 不挂 = 完全按构造时的快照走，与引入它之前的行为一致。
+    pub fn with_proxy_resolver(mut self, resolver: Option<ProxyResolver>) -> Self {
+        self.proxy_resolver = resolver;
+        self
     }
 
     /// 设置推理强度（builder 风格；默认取 [`echo_defs::ReasoningEffort::default`]）。
@@ -124,17 +155,62 @@ impl ChatGptProvider {
         self
     }
 
+    /// 当前该用的代理：实时来源优先，取不到回落到构造时的快照。
+    ///
+    /// 回落而不是"实时为空就当没有"，是因为两种情况的含义不同：
+    /// - 没有挂解析器（宿主未接线 / 单测）→ 只能看快照；
+    /// - 挂了但暂时取不到（代理没起）→ 快照也可能是对的，而 `None` 会让
+    ///   `allow_env` 生效、退化成跟随环境变量，与引入实时来源之前一致。
+    ///
+    /// `ProxyMode::Never` 时 `allow_env = false`，此时回落的 `None` 就是直连。
+    fn effective_proxy(&self) -> Option<String> {
+        if let Some(resolve) = self.proxy_resolver.as_ref() {
+            if let Some(url) = resolve() {
+                return Some(url);
+            }
+        }
+        self.proxy_url.clone()
+    }
+
+    /// 取一个**按当前代理地址**配置好的 client（地址没变就复用连接池）。
+    ///
+    /// 代理换端口 / 后启动之后，旧 client 的每条连接都会拨向死端口——所以
+    /// 这里比对地址，变了就重建。重建失败不回退旧 client：拿一个已知打不通
+    /// 的 client 去请求，只会把"地址变了"伪装成"网络超时"。
+    fn client_now(&self) -> Result<reqwest::Client, LlmError> {
+        let want = self.effective_proxy();
+        {
+            let slot = self
+                .client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.proxy == want {
+                return Ok(slot.client.clone());
+            }
+        }
+        let client = auth::build_client_with_fallback(want.as_deref(), self.proxy_allow_env)
+            .map_err(LlmError::Config)?;
+        {
+            let mut slot = self
+                .client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // 两个并发请求可能同时发现地址变了：后者写入的是同一份地址与新
+            // client，覆盖无害。这里不做"先到先得"，因为旧值已被判定过期。
+            slot.proxy = want;
+            slot.client = client.clone();
+        }
+        Ok(client)
+    }
+
     /// 取一份未过期的令牌（必要时刷新并写回）。
     async fn fresh_auth(&self) -> Result<ChatGptAuth, LlmError> {
         let mut guard = self.auth.lock().await;
         if !guard.is_expired() {
             return Ok(guard.clone());
         }
-        let refreshed = auth::refresh_with_mode(
-            &guard,
-            self.proxy_url.as_deref(),
-            self.proxy_allow_env,
-        )
+        let proxy = self.effective_proxy();
+        let refreshed = auth::refresh_with_mode(&guard, proxy.as_deref(), self.proxy_allow_env)
         .await
             .map_err(|error| LlmError::Config(format!("ChatGPT 令牌刷新失败：{error}")))?;
         auth::save(&refreshed)
@@ -197,10 +273,12 @@ impl ChatGptProvider {
         payload: Vec<u8>,
     ) -> Result<reqwest::Response, LlmError> {
         const ATTEMPTS: u32 = 3;
+        // 每轮重试用同一个 client（同一地址）；地址在这一次请求内变了只会
+        // 发生在"代理刚重启"这一瞬间，下一次请求自然会换成新的。
+        let client = self.client_now()?;
         let mut last: Option<String> = None;
         for attempt in 1..=ATTEMPTS {
-            let outcome = self
-                .client
+            let outcome = client
                 .post(self.endpoint())
                 .bearer_auth(&auth.access_token)
                 .header("chatgpt-account-id", &auth.account_id)
@@ -1284,6 +1362,79 @@ mod tests {
         unsafe { std::env::remove_var("ECHO_CHATGPT_PROXY") };
         let message = error.to_string();
         assert!(message.contains("代理地址无效"), "{message}");
+    }
+
+    // ── 出口代理的实时来源（2026-12 冷启动 403 事故）─────────────────
+    //
+    // 组合根建 agent 早于模块挂载，快照因此**必然**为空：ChatGPT 通道退化成
+    // 直连并报 `403 unsupported_country_region_territory`，而面板里代理明明
+    // 在跑。以下三条钉住"解析器优先、快照回落、地址变了重建 client"。
+
+    fn test_auth() -> ChatGptAuth {
+        ChatGptAuth {
+            access_token: "t".into(),
+            refresh_token: String::new(),
+            id_token: String::new(),
+            account_id: "a".into(),
+            expires_at_ms: i64::MAX,
+            email: String::new(),
+        }
+    }
+
+    #[test]
+    fn live_resolver_wins_over_snapshot() {
+        // allow_env = false：这三条不测环境变量回落，也就不会与
+        // `provider_construction_surfaces_invalid_proxy` 的 set_var 抢变量。
+        let provider = ChatGptProvider::new_with_proxy_mode(test_auth(), "m", None, false)
+            .unwrap()
+            .with_proxy_resolver(Some(std::sync::Arc::new(|| {
+                Some("http://127.0.0.1:17897".to_string())
+            })));
+        assert_eq!(
+            provider.effective_proxy().as_deref(),
+            Some("http://127.0.0.1:17897"),
+            "快照为空时，实时来源必须补上——这正是冷启动那条路径"
+        );
+    }
+
+    #[test]
+    fn resolver_absent_falls_back_to_snapshot() {
+        let provider = ChatGptProvider::new_with_proxy_mode(
+            test_auth(),
+            "m",
+            Some("http://127.0.0.1:7890"),
+            false,
+        )
+        .unwrap()
+        .with_proxy_resolver(Some(std::sync::Arc::new(|| None)));
+        assert_eq!(
+            provider.effective_proxy().as_deref(),
+            Some("http://127.0.0.1:7890"),
+            "解析器取不到时回落快照：没装代理模块的部署行为不能变"
+        );
+    }
+
+    #[test]
+    fn client_is_rebuilt_when_proxy_changes() {
+        let port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(17897));
+        let p = std::sync::Arc::clone(&port);
+        let provider = ChatGptProvider::new_with_proxy_mode(test_auth(), "m", None, false)
+            .unwrap()
+            .with_proxy_resolver(Some(std::sync::Arc::new(move || {
+                Some(format!(
+                    "http://127.0.0.1:{}",
+                    p.load(std::sync::atomic::Ordering::SeqCst)
+                ))
+            })));
+        provider.client_now().expect("首个 client 应建成功");
+        port.store(17898, std::sync::atomic::Ordering::SeqCst);
+        provider.client_now().expect("换端口后应重建成功");
+        let slot = provider.client.lock().unwrap();
+        assert_eq!(
+            slot.proxy.as_deref(),
+            Some("http://127.0.0.1:17898"),
+            "地址变了就必须重建：旧 client 的每条连接都拨向死端口"
+        );
     }
 
     /// 请求体**不能**带 `include: ["reasoning_summary_text"]`。

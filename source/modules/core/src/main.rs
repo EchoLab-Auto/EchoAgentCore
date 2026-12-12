@@ -973,13 +973,24 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             .unwrap_or_else(|| std::path::PathBuf::from(".")),
     ));
 
-    let provider = agent_module_loop::llm::create_provider(&provider_cfg)?;
-    info!(provider = %provider_cfg.provider, model = %provider_cfg.model, "llm provider ready");
-
     // ---- Service context (dsh-style service locator) ----
     // Core services are registered under stable keys; extension modules and
     // consumers resolve by key instead of importing concrete providers.
+    //
+    // 它在 provider 之前建：provider 要一个**实时代理来源**闭包（见下），
+    // 而 `Ctx::default()` 本身无依赖。
     let ctx: Arc<echo_context::Ctx> = Arc::new(echo_context::Ctx::default());
+
+    // 出口代理地址来源：**闭包**而不是当前值。
+    //
+    // 建 provider 早于模块挂载（`modules mounted` 在那之后），此刻查服务表
+    // 必然是空的——而代理地址正是 `echo-agent.proxy` 在 mount 时登记的。
+    // 传闭包，provider 每次请求自己去问，冷启动那个空窗期就不再影响结果。
+    let proxy_lookup = agent_module_loop::agent::provider_host::proxy_lookup_from_ctx(&ctx);
+
+    let provider =
+        agent_module_loop::llm::create_provider_with_lookup(&provider_cfg, Some(proxy_lookup.clone()))?;
+    info!(provider = %provider_cfg.provider, model = %provider_cfg.model, "llm provider ready");
     // LLM 出口装饰：先包计量（token 用量记录），再包脱敏（请求出口卡口），
     // 之后才分发给一切下游（runner / agent / subagent）。
     let base_provider: Arc<dyn agent_module_loop::LlmProvider> = Arc::from(provider);
@@ -1327,6 +1338,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     let factory_sensitive_dirs = sensitive_dirs.clone();
     let factory_outbound_policy =
         crate::security::OutboundPolicy::from_config(&cfg.security.sanitize.outbound);
+    // 出口代理来源（闭包，可克隆）：每个 persona 的 builder 与"persona 级
+    // provider"都要一份——它们建 provider 的时刻同样早于模块挂载。
+    let factory_proxy_lookup = proxy_lookup.clone();
     let factory_config_path = args.config_path();
     // 节点身份（NodeId + 区域名）：所有 persona 共用一份，装配期下发。
     let factory_node_identity = node_identity.clone();
@@ -1573,7 +1587,10 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                         if resolved.apply_named_profile(name) {
                             resolved.api_key = resolved.effective_api_key();
                             resolved.base_url = resolved.effective_base_url();
-                            match agent_module_loop::llm::create_provider(&resolved) {
+                            match agent_module_loop::llm::create_provider_with_lookup(
+                                &resolved,
+                                Some(factory_proxy_lookup.clone()),
+                            ) {
                                 Ok(p) => {
                                     api_cfg_override = Some(resolved.clone());
                                     let provider: Arc<dyn agent_module_loop::LlmProvider> =
@@ -1637,6 +1654,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                     ),
                 ))
                 .metrics(metrics2.clone())
+                // 出口代理来源：每次建 provider 现查（模块挂载晚于 agent
+                // 构造，快照在冷启动必然为空——见 `create_provider_with_lookup`）。
+                .proxy_resolver(factory_proxy_lookup.clone())
                 .node_identity(factory_node_identity.clone())
                 .global_policy(factory_global_policy.clone())
                 .federation(factory_federation.clone());
