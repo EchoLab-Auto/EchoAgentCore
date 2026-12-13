@@ -501,7 +501,13 @@ select_update_scope() {
     for path in "${changed[@]}"; do
         matched=0
         for module in "${MODULE_BINARIES[@]}"; do
-            if [[ "$path" == "source/modules/$modules/"* ]]; then
+            # 变量是 `$module`（单数，循环变量），不是不存在的 `$modules`。
+            # 后者在 `[[ ]]` 里**不会报错**（`set -u` 对算术/数组之外的空展开
+            # 不拦），只会静默展开成空串 → 模式变成 `source/modules//*` →
+            # 永远不匹配 → `SELECTED_MODULES` 恒空 → 模块从来没被自更新替换过。
+            # 直到 `MODULE_BINARIES` 有了第一个成员（agent-module-mcp）才暴露：
+            # 构建产物 6.2 MB，装机目录里还是上一次手动 install 的 7.9 MB。
+            if [[ "$path" == "source/modules/$module/"* ]]; then
                 matched=1
                 if [[ ! " ${SELECTED_MODULES[*]} " =~ " $module " ]]; then
                     SELECTED_MODULES+=("$module")
