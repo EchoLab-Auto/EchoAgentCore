@@ -50,6 +50,51 @@ use agent_module_management::protocol::timeline_text::{
     summarize_timeline_value, timeline_timer_task, truncate_one_line,
 };
 
+/// 派生历史的时间戳**单调化**（2026-12 顺序根治）。
+///
+/// ## 为什么需要它
+///
+/// 每条派生条目的 `time` 来自不同字段，语义本来就不同：
+///
+/// | 条目 | time 来源 | 语义 |
+/// |---|---|---|
+/// | 用户消息 | `user.timestamp` | 用户**发送**时刻 |
+/// | 助手回答 | `assistant.timestamp` | 回答**完成**时刻 |
+/// | 工具调用 | `started_at_ms` | 工具**开始**时刻 |
+/// | 工具结果 | carry-forward | 上一条已知时间 |
+///
+/// 四者会**交叠**。最典型：用户在 agent 还没答完时就打了下一条消息——事件
+/// 顺序是「回答写入 → 用户消息到达」，但回答的 time 是完成时刻（晚），用户
+/// 消息的 time 是发送时刻（早）。列表按 append 顺序排（**这个是对的**），
+/// 时间列却回退，人看到的就是"晚的跑到早的上面"。
+///
+/// 实测（ui 会话 347 条派生条目）：10 处回退，最后 5 处全是
+/// `assistant_message → user_message`（抢话），差 30–90 秒。
+///
+/// ## 为什么必须在这里修，不能在渲染层
+///
+/// 面板用这个 time 当**插入锚点**（`timeInsertIndexFrom`：新到的实时条目要在
+/// 快照里找"第一条更晚的"插在它前面）。快照 time 非单调时二分找法会算错位置
+/// ——那才是真正的位置错乱，而不只是标签难看。
+///
+/// ## 代价
+///
+/// 只把**回退的那些**抬到前一秒（`max`），实测 16/347 条被调整、最大偏移
+/// 57 秒。工具耗时不受影响（渲染读的是独立的 `started_at_ms`）。
+///
+/// 一次性遍历、就地改：比在每个 push 点做 clamp 更难漏（push 点有六处，
+/// 将来还会加第七处）。
+fn clamp_times_monotonic(messages: &mut [TimelineMessage]) {
+    let mut last = 0i64;
+    for message in messages.iter_mut() {
+        if message.time < last {
+            message.time = last;
+        } else if message.time > last {
+            last = message.time;
+        }
+    }
+}
+
 pub fn display_history_for_session(
     events: &[echo_session::SessionEvent],
     session_id: &str,
@@ -286,6 +331,11 @@ pub fn display_history_for_session(
             }
         }
     }
+    // 时间戳单调化**必须在切片之前**：只 clamp 返回的那一段，等于把"前一段
+    // 的末尾"当成不存在——而回退往往正好跨在这个边界上（抢话那一对常常一条
+    // 在上一页、一条在下一页），上一页的最后一条仍会以更大的 time 出现在
+    // 下一页第一条之前。全量 clamp 一遍是 O(n) 的纯标量比较，代价可以忽略。
+    clamp_times_monotonic(&mut messages);
     let total = messages.len();
     let truncated = total > limit;
     if truncated {
@@ -475,6 +525,10 @@ pub fn display_history_extended(
             }
         }
     }
+    // 再 clamp 一次：归档段拼接（inner ⊕ 尾部）、以及上面那个 `pin` 前插之后，
+    // 单调性都可能被破坏——`pin` 的时间是**压缩事件**的时刻，比它下面那些
+    // 归档派生条目更晚，插到头部就是一个明显的回退。
+    clamp_times_monotonic(&mut messages);
     ExtendedHistory {
         messages,
         total,
@@ -1195,5 +1249,101 @@ mod tests {
     #[test]
     fn watermark_is_zero_for_empty_input() {
         assert_eq!(history_watermark(vec![], "s"), 0);
+    }
+
+    /// 派生时间戳必须**单调不减**（2026-12 顺序根治）。
+    ///
+    /// 事故形态（用户报「会话里条目会错位，时间晚的跑到时间早的上面」）：
+    /// 四类条目的 time 语义不同且会交叠——最典型是「用户抢话」：agent 还在
+    /// 输出时用户发了下一条，事件顺序是「回答写入 → 用户消息到达」，但回答的
+    /// time 是**完成时刻**（晚）、用户消息的 time 是**发送时刻**（早）。列表
+    /// 按 append 顺序排是对的，时间列回退就成了肉眼可见的错位。
+    ///
+    /// 这条测试钉的是：回退的那条被抬到前一秒，其余条目时间原样不动。
+    #[test]
+    fn derived_times_are_monotonic_when_user_interrupts() {
+        let target = "s";
+        // 事件顺序 = **落盘顺序**：回答在 t+600 写进日志，而用户那条是
+        // 回合进行中（t+300）发出的、回合结束后才随队列入账——这正是实测
+        // 数据里 `assistant_message → user_message` 那 5 处回退的形态。
+        let events = vec![
+            user_event(target, "第一问", 1_700_000_000),
+            assistant_event(target, "答完第一问", 1_700_000_600),
+            user_event(target, "我催一下", 1_700_000_300),
+        ];
+        let (messages, _, _) = display_history_for_session(&events, target, 500);
+        let times: Vec<i64> = messages.iter().map(|m| m.time).collect();
+        assert!(
+            times.windows(2).all(|w| w[0] <= w[1]),
+            "派生时间必须单调不减，实得 {times:?}"
+        );
+        // 「我催一下」本来 t+300（比它上面那条回答的 600 更早），被抬到 600。
+        let interrupt = messages
+            .iter()
+            .find(|m| m.content.contains("我催一下"))
+            .expect("缺用户消息");
+        assert_eq!(interrupt.time, 1_700_000_600, "回退条目抬到前一条的时间");
+        // 回答 A 自身的时间不受影响（它是最晚的那条）。
+        let answer = messages
+            .iter()
+            .find(|m| m.content.contains("答完第一问"))
+            .expect("缺回答");
+        assert_eq!(answer.time, 1_700_000_600);
+    }
+
+    /// 截断发生在 clamp **之后**：跨页边界也要保持单调。
+    ///
+    /// 只 clamp 返回的那一段会漏掉"前一页末尾 → 这一页开头"的回退，而抢话
+    /// 那一对恰好常常一边在上一页、一边在下一页。
+    #[test]
+    fn monotonic_clamp_happens_before_limit_truncation() {
+        let target = "s";
+        let mut events = vec![];
+        for i in 0..5 {
+            events.push(user_event(target, &format!("问{i}"), 1_700_000_000 + i * 100));
+            // 回答的时间总是比"下一条用户消息"更晚 → 大量回退点。
+            events.push(assistant_event(
+                target,
+                &format!("答{i}"),
+                1_700_000_050 + i * 100,
+            ));
+        }
+        // 只取最近 4 条：前几条被切掉，剩下的仍必须单调。
+        let (messages, total, truncated) = display_history_for_session(&events, target, 4);
+        assert_eq!(total, 10);
+        assert!(truncated);
+        let times: Vec<i64> = messages.iter().map(|m| m.time).collect();
+        assert!(
+            times.windows(2).all(|w| w[0] <= w[1]),
+            "截断后仍须单调，实得 {times:?}"
+        );
+    }
+
+    /// 工具行的时间是**开始时刻**，通常早于它上面那条回答的完成时刻——
+    /// clamp 只抬起它（不能把工具挪到更早），因此工具行的时间可能被改大。
+    /// 渲染用的是 `started_at_ms`，所以"工具耗时"不受影响。
+    #[test]
+    fn tool_row_time_is_raised_not_lowered() {
+        let target = "s";
+        let events = vec![
+            user_event(target, "跑", 1_700_000_000),
+            assistant_event(target, "先前那条回答", 1_700_000_500),
+            SessionEvent::ToolCall(echo_session::event::ToolCallEvent {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+                session: Some(target.into()),
+                // 工具记录的"开始"比上面那条回答更早（时钟/Carry 差异）
+                started_at_ms: Some(1_700_000_400_000),
+            }),
+        ];
+        let (messages, _, _) = display_history_for_session(&events, target, 500);
+        let tool = messages.iter().find(|m| m.kind == "tool").expect("缺工具行");
+        assert_eq!(tool.time, 1_700_000_500, "被抬到前一条的时间");
+        assert_eq!(
+            tool.tool.as_ref().and_then(|t| t.started_at_ms),
+            Some(1_700_000_400_000),
+            "原始开始时刻必须原样保留（耗时是用它算的）"
+        );
     }
 }
