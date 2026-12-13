@@ -1103,6 +1103,15 @@ pub enum BackendEvent {
         /// Human-readable message (error detail or success note).
         #[serde(default)]
         message: String,
+        /// 订阅配额明细（只有 `openai-chatgpt` 通道有；金额类通道为 null）。
+        ///
+        /// 为什么不复用上面那五个字段：`total` / `granted` / `topped_up`
+        /// 是**金额**语义，ChatGPT 通道一直在借位（百分比塞 `total`、套餐名
+        /// 塞 `currency`）。配额窗口与重置卡塞不进去，硬塞会让每个消费方都要
+        /// 先判断"这个 `total` 到底是钱还是百分比"。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+        quota: Option<ApiQuota>,
     },
     /// API profile 指标时间序列（响应 `QueryApiMetrics`）：Core 本地积累的
     /// 余额快照（`balance_snapshot_secs` 周期采样）与 token 用量（每次 LLM
@@ -1828,6 +1837,37 @@ pub struct ApiProfileInfo {
     /// 这一家走不走出口代理（面板据此渲染三态选择）。
     #[serde(default)]
     pub proxy: echo_defs::proxy::ProxyMode,
+}
+
+/// 订阅配额明细（[`BackendEvent::ApiBalanceResult`] 的 `quota`）。
+///
+/// 全部字段都是**原始值**，不做单位换算与本地化：谁展示谁负责格式化
+/// （面板按用户的时区/语言决定"8 小时 22 分钟后"还是时间戳）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+pub struct ApiQuota {
+    /// 套餐类型（`prolite` / `pro` / `plus` / `free` …）。
+    pub plan_type: String,
+    /// 当前窗口已用百分比（0-100）。
+    pub used_percent: u32,
+    /// 主配额窗口长度（秒）；0 = 上游没给。
+    pub window_seconds: u64,
+    /// 下次重置的 Unix 秒；0 = 未知。
+    pub reset_at: u64,
+    /// 距离重置还有多少秒；0 = 未知或立即可用。
+    pub reset_after_seconds: u64,
+    /// 重置卡总张数（`rate_limit_reset_credits.available_count`）。
+    pub reset_credits: u32,
+    /// 其中当前窗口适用的张数。
+    pub applicable_reset_credits: u32,
+    /// 付费余额原样字符串（`credits.balance`；空 = 上游没给）。
+    pub credits_balance: String,
+    /// 是否有付费余额。
+    pub has_credits: bool,
+    /// 是否无限量（企业账号）。
+    pub unlimited: bool,
+    /// 消费控制是否已触顶。
+    pub spend_control_reached: bool,
 }
 
 /// 单个 API profile 的指标序列（[`BackendEvent::ApiMetrics`] 元素）。

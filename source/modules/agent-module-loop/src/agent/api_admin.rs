@@ -18,6 +18,7 @@
 //! 同输出——复制是"模块不依赖宿主配置类型"的代价，测试是这笔代价的利息。
 
 use super::*;
+use agent_module_management::protocol::ApiQuota;
 use agent_module_provider_llm::api_admin::{self as admin_api, ApiAdminHost, ApiSnapshot};
 
 /// 本 agent **生效 API** 的唯一解析口径（2026-11）。
@@ -774,6 +775,19 @@ impl Agent {
                 return;
             }
         };
+        // 出口代理：**实时**来源优先，快照兜底。
+        //
+        // 这条路径此前只读 `probe.proxy_url`——那是建 agent 时的快照，而代理
+        // 模块的 mount 晚于 agent 构造，冷启动时**必然为空**。于是「查额度」
+        // 直连 `chatgpt.com` 被地区拒绝（403 unsupported_country_region_territory），
+        // 面板上一句"额度查询失败"，而代理明明在跑。与 provider 调用路径同源
+        // 的那个闭包（`Agent::proxy_resolver`）就是为这件事存下来的。
+        let mut probe = probe;
+        if let Some(resolver) = self.proxy_resolver() {
+            if let Some(url) = resolver() {
+                probe.proxy_url = Some(url);
+            }
+        }
         let is_chatgpt = probe.provider == "openai-chatgpt";
         match fetch_balance(&probe).await {
             Ok(fetched) => {
@@ -806,6 +820,19 @@ impl Agent {
                     topped_up: fetched.topped_up,
                     currency: fetched.currency,
                     message,
+                    quota: fetched.quota.map(|quota| ApiQuota {
+                        plan_type: quota.plan_type,
+                        used_percent: quota.used_percent,
+                        window_seconds: quota.window_seconds,
+                        reset_at: quota.reset_at,
+                        reset_after_seconds: quota.reset_after_seconds,
+                        reset_credits: quota.reset_credits,
+                        applicable_reset_credits: quota.applicable_reset_credits,
+                        credits_balance: quota.credits_balance,
+                        has_credits: quota.has_credits,
+                        unlimited: quota.unlimited,
+                        spend_control_reached: quota.spend_control_reached,
+                    }),
                 });
             }
             Err(message) => self.emit_balance_fail(name, message).await,
@@ -823,6 +850,7 @@ impl Agent {
             topped_up: String::new(),
             currency: String::new(),
             message,
+            quota: None,
         });
     }
 
@@ -1088,7 +1116,13 @@ pub(crate) async fn fetch_balance(probe: &AgentConfig) -> Result<BalanceFetch, S
 /// - `granted` = reset_at（Unix 秒字符串）
 /// - `topped_up` = reset_after_seconds
 /// - `available` = 是否还能调用
+///
+/// 2026-12：`quota` 明细可���后**优先用它**——它带来窗口长度、重置卡、付费
+/// 余额三样前者没有的信息。旧的借用字段保留为回落（老 Core / 老前缀数据）。
 fn chatgpt_quota_summary(fetched: &BalanceFetch) -> String {
+    if let Some(quota) = fetched.quota.as_ref() {
+        return quota_summary(quota);
+    }
     let plan = if fetched.currency.is_empty() {
         "未知套餐"
     } else {
@@ -1124,6 +1158,94 @@ fn chatgpt_quota_summary(fetched: &BalanceFetch) -> String {
     } else {
         format!("ChatGPT 订阅 {plan} 配额已用尽（{percent}%），{reset_text} 重置{countdown}")
     }
+}
+
+/// 用结构化明细拼配额摘要（人话，一行）。
+///
+/// 为什么不复用 [`ChatGptUsage::human_summary`]：那份活在上游模块里、不带
+/// 本地时区格式化（模块不依赖 chrono 的时区表也有意为之）。这里的输入是
+/// 已经投影过的 [`ApiQuota`]，格式化归宿主——它知道用户在哪。
+fn quota_summary(quota: &agent_module_provider_llm::balance::BalanceQuota) -> String {
+    let plan = if quota.plan_type.is_empty() {
+        "未知套餐".to_string()
+    } else {
+        quota.plan_type.clone()
+    };
+    // 窗口：上游只给秒数，换算成"7 天"这类说法比 604800 好读。
+    let window = if quota.window_seconds >= 86400 {
+        format!("{} 天窗口，", quota.window_seconds / 86400)
+    } else if quota.window_seconds > 0 {
+        format!("{} 小时窗口，", quota.window_seconds / 3600)
+    } else {
+        String::new()
+    };
+    let reset_text = if quota.reset_at > 0 {
+        match chrono::DateTime::from_timestamp(quota.reset_at as i64, 0) {
+            Some(utc) => utc
+                .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+                .format("%m-%d %H:%M")
+                .to_string(),
+            None => format!("unix {}", quota.reset_at),
+        }
+    } else {
+        "未知".to_string()
+    };
+    let countdown = if quota.reset_after_seconds > 0 {
+        let h = quota.reset_after_seconds / 3600;
+        let m = (quota.reset_after_seconds % 3600) / 60;
+        if h >= 24 {
+            format!("（{} 天 {} 小时后）", h / 24, h % 24)
+        } else {
+            format!("（{h} 小时 {m} 分后）")
+        }
+    } else {
+        String::new()
+    };
+    // 重置卡是配额打满时唯一的自救手段，无论有没有都要说——"0 张"本身
+    // 就是答案（用户据此知道只能等窗口）。
+    let cards = if quota.reset_credits > 0 {
+        if quota.applicable_reset_credits == quota.reset_credits {
+            format!("重置卡 {} 张", quota.reset_credits)
+        } else {
+            format!(
+                "重置卡 {} 张（当前可用 {} 张）",
+                quota.reset_credits, quota.applicable_reset_credits
+            )
+        }
+    } else {
+        "无重置卡".to_string()
+    };
+    let mut extras = vec![cards];
+    if quota.unlimited {
+        extras.push("不限量".to_string());
+    }
+    if quota.has_credits && !quota.credits_balance.is_empty() && quota.credits_balance != "0" {
+        extras.push(format!("付费余额 {}", quota.credits_balance));
+    }
+    if quota.spend_control_reached {
+        extras.push("已达消费上限".to_string());
+    }
+    let tail = extras.join(" · ");
+    if quota.used_percent >= 100 || !fetched_available(quota) {
+        format!(
+            "ChatGPT 订阅 {plan} 配额已用尽（{}%），{window}{reset_text} 重置{countdown} · {tail}",
+            quota.used_percent
+        )
+    } else {
+        format!(
+            "ChatGPT 订阅 {plan} 已用 {}%，{window}{reset_text} 重置 · {tail}",
+            quota.used_percent
+        )
+    }
+}
+
+/// 配额是否还可调用。`used_percent < 100` 且没触顶。
+///
+/// 单独一个函数是为了让上面那句判断读起来是"是否可用"而不是一串比较；
+/// 真正的权威是 `rate_limit.allowed`，但它没进 `ApiQuota`（面板要按
+/// `available` 字段渲染，那是同一份数据）。
+fn fetched_available(quota: &agent_module_provider_llm::balance::BalanceQuota) -> bool {
+    !quota.spend_control_reached && quota.used_percent < 100
 }
 
 /// 宽松解析金额字符串（失败 = 0.0；不阻断快照记录）。
@@ -1276,6 +1398,53 @@ impl ApiAdminHost for AgentApiAdminHost {
 #[cfg(test)]
 mod snapshot_parity_tests {
     use super::*;
+
+    /// 配额摘要：把明细摊成一句话，且**重置卡无论如何都要出现**。
+    ///
+    /// 这条守的是"用户看得懂自己还有没有救"：配额 100% 时，唯一有用的信息
+    /// 是"有没有重置卡 + 什么时候自动重置"。缺了任何一项，用户只能干等或
+    /// 手动去 ChatGPT 网站翻两页。
+    #[test]
+    fn quota_summary_surfaces_reset_cards_and_window() {
+        use agent_module_provider_llm::balance::BalanceQuota;
+        let quota = BalanceQuota {
+            plan_type: "prolite".into(),
+            used_percent: 100,
+            window_seconds: 604800,
+            reset_at: 1797665459,
+            reset_after_seconds: 74 * 3600,
+            reset_credits: 3,
+            applicable_reset_credits: 3,
+            credits_balance: "0".into(),
+            has_credits: false,
+            unlimited: false,
+            spend_control_reached: false,
+        };
+        let text = quota_summary(&quota);
+        assert!(text.contains("配额已用尽"), "{text}");
+        assert!(text.contains("7 天窗口"), "{text}");
+        assert!(text.contains("重置卡 3 张"), "{text}");
+        assert!(text.contains("3 天 2 小时后"), "倒计时按天+小时给：{text}");
+
+        // 卡分档且只有部分适用时，两个数都要露出来。
+        let partial = BalanceQuota {
+            used_percent: 43,
+            reset_credits: 4,
+            applicable_reset_credits: 1,
+            ..quota.clone()
+        };
+        let text = quota_summary(&partial);
+        assert!(text.contains("已用 43%"), "{text}");
+        assert!(text.contains("重置卡 4 张（当前可用 1 张）"), "{text}");
+
+        // 没有卡也必须说，空着等于让用户以为没查到。
+        let none = BalanceQuota {
+            reset_credits: 0,
+            applicable_reset_credits: 0,
+            ..quota
+        };
+        assert!(quota_summary(&none).contains("无重置卡"));
+    }
 
     /// 模块侧的 [`ApiSnapshot`] 复制了 `AgentConfig` 的四个解析口径。
     ///

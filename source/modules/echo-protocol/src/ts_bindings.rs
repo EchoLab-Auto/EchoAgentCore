@@ -113,6 +113,10 @@ pub fn declarations() -> String {
     out.push_str(&decl::<super::ApiChannelDefaults>());
     out.push_str(&decl::<super::ApiChannelInfo>());
     out.push_str(&decl::<super::SessionApiOverrideEntry>());
+    // 订阅配额明细（2026-12）：`ApiBalanceResult.quota` 引用它。ts-rs 不做
+    // 传递闭包收集，不显式声明生成物里就只有一个悬空的 `ApiQuota` 名字
+    // （实测就是这么发现的：`quota?: ApiQuota | null` 而类型本身没生成）。
+    out.push_str(&decl::<super::ApiQuota>());
     out.push_str(&decl::<super::ApiMetricsEntry>());
     out.push_str(&decl::<super::ApiBalancePoint>());
     out.push_str(&decl::<super::ApiUsagePoint>());

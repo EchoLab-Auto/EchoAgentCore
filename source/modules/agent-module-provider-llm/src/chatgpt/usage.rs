@@ -53,6 +53,26 @@ pub struct ChatGptUsage {
     pub reset_after_seconds: u64,
     /// 用户邮箱（展示用）。
     pub email: String,
+    /// **重置卡**可用张数（`rate_limit_reset_credits.available_count`）。
+    ///
+    /// ChatGPT 订阅（Plus/Pro 一档）在窗口打满后可以手动"重置"若干次，
+    /// 上游叫 rate limit reset credits。0 = 没有卡，不是"查不到"。
+    pub reset_credits: u32,
+    /// 其中**当前窗口适用**的张数（`applicable_available_count`）。
+    ///
+    /// 与总数分开是有意义的：卡是分档的，某些卡只对特定窗口/套餐生效，
+    /// 上游用这个字段回答"现在这张卡能不能用"。
+    pub applicable_reset_credits: u32,
+    /// 付费余额（`credits.balance`，字符串原样；`"0"` = 没有）。
+    ///
+    /// 与订阅配额是两套东西：配额按窗口重置，余额是**按量付费**的钱。
+    pub credits_balance: String,
+    /// 是否有付费余额（`credits.has_credits`）。
+    pub has_credits: bool,
+    /// 是否无限量（企业/特殊账号）。
+    pub unlimited: bool,
+    /// 消费控制是否已触顶（`spend_control.reached`）。
+    pub spend_control_reached: bool,
 }
 
 impl ChatGptUsage {
@@ -98,14 +118,34 @@ impl ChatGptUsage {
         } else {
             String::new()
         };
+        // 重置卡与付费余额是"配额之外还有没有路"的两条信息，附在摘要尾部：
+        // 配额打满时它们决定用户能不能自己救回来（有卡就重置，没卡就等窗口）。
+        let mut tail = String::new();
+        if self.reset_credits > 0 {
+            tail.push_str(&format!(
+                " · 重置卡 {} 张（当前可用 {} 张）",
+                self.reset_credits, self.applicable_reset_credits
+            ));
+        } else {
+            tail.push_str(" · 无重置卡");
+        }
+        if self.has_credits && !self.credits_balance.is_empty() && self.credits_balance != "0" {
+            tail.push_str(&format!(" · 付费余额 {}", self.credits_balance));
+        }
+        if self.unlimited {
+            tail.push_str(" · 不限量");
+        }
+        if self.spend_control_reached {
+            tail.push_str(" · 已达消费上限");
+        }
         if self.limit_reached || !self.allowed {
             format!(
-                "ChatGPT 订阅 {plan} 配额已用尽（{}%），{window}{reset_text} 重置{countdown}",
+                "ChatGPT 订阅 {plan} 配额已用尽（{}%），{window}{reset_text} 重置{countdown}{tail}",
                 self.used_percent
             )
         } else {
             format!(
-                "ChatGPT 订阅 {plan} 已用 {}%，{window}{reset_text} 重置",
+                "ChatGPT 订阅 {plan} 已用 {}%，{window}{reset_text} 重置{tail}",
                 self.used_percent
             )
         }
@@ -230,6 +270,39 @@ fn parse_usage(body: &str) -> Result<ChatGptUsage, serde_json::Error> {
                 .unwrap_or(0);
         }
     }
+    // 重置卡：`rate_limit_reset_credits`（2026-12 实测字段名）。
+    if let Some(reset) = root.get("rate_limit_reset_credits") {
+        out.reset_credits = reset
+            .get("available_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        out.applicable_reset_credits = reset
+            .get("applicable_available_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+    }
+    // 付费余额（按量付费的钱，与订阅配额两套语义）。
+    if let Some(credits) = root.get("credits") {
+        out.has_credits = credits
+            .get("has_credits")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        out.unlimited = credits
+            .get("unlimited")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        out.credits_balance = match credits.get("balance") {
+            Some(serde_json::Value::String(text)) => text.clone(),
+            Some(serde_json::Value::Number(number)) => number.to_string(),
+            _ => String::new(),
+        };
+    }
+    if let Some(control) = root.get("spend_control") {
+        out.spend_control_reached = control
+            .get("reached")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    }
     Ok(out)
 }
 
@@ -270,6 +343,63 @@ mod tests {
         assert_eq!(usage.reset_at, 1795247617);
         assert_eq!(usage.reset_after_seconds, 266897);
         assert_eq!(usage.email, "e@x.com");
+    }
+
+    /// 2026-12 实测样本（prolite，43% 已用）：带 `rate_limit_reset_credits`
+    /// 与 `credits` 两个此前没解析的块。
+    const SAMPLE_WITH_RESET: &str = r#"{
+        "plan_type": "prolite",
+        "email": "e@x.com",
+        "rate_limit": {
+            "allowed": true,
+            "limit_reached": false,
+            "primary_window": {
+                "used_percent": 43,
+                "limit_window_seconds": 604800,
+                "reset_after_seconds": 511048,
+                "reset_at": 1797665459
+            }
+        },
+        "credits": {"has_credits": false, "unlimited": false, "balance": "0"},
+        "spend_control": {"reached": false, "individual_limit": null},
+        "rate_limit_reset_credits": {"available_count": 2, "applicable_available_count": 1}
+    }"#;
+
+    /// 重置卡数量必须解析出来——它是配额打满时唯一能自救的手段，
+    /// 面板上"有没有卡"与"用了多少"是两个独立的问题。
+    #[test]
+    fn parses_reset_credits_and_paid_balance() {
+        let usage = parse_usage(SAMPLE_WITH_RESET).expect("sample parses");
+        assert_eq!(usage.reset_credits, 2, "总数");
+        assert_eq!(
+            usage.applicable_reset_credits, 1,
+            "当前窗口可用的张数可能与总数不同：卡是分档的"
+        );
+        assert!(!usage.has_credits);
+        assert_eq!(usage.credits_balance, "0");
+        assert!(!usage.spend_control_reached);
+        let text = usage.human_summary();
+        assert!(text.contains("重置卡 2 张（当前可用 1 张）"), "{text}");
+        assert!(text.contains("43%"), "{text}");
+    }
+
+    /// 没有卡时说"无重置卡"——空着会让用户以为没查到。
+    #[test]
+    fn summary_says_no_reset_cards_explicitly() {
+        let usage = parse_usage(SAMPLE).unwrap();
+        let text = usage.human_summary();
+        assert!(text.contains("无重置卡"), "{text}");
+    }
+
+    /// `credits.balance` 上游可能是数字而不是字符串：两种都要吃得下。
+    #[test]
+    fn credits_balance_accepts_number_or_string() {
+        let body = r#"{"credits": {"has_credits": true, "balance": 12.5}}"#;
+        let usage = parse_usage(body).unwrap();
+        assert!(usage.has_credits);
+        assert_eq!(usage.credits_balance, "12.5");
+        let text = usage.human_summary();
+        assert!(text.contains("付费余额 12.5"), "{text}");
     }
 
     #[test]

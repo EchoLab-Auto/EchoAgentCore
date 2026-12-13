@@ -138,6 +138,41 @@ Core 原有的 `openai` provider 只讲 `/chat/completions`。这条通道走的
 刻意**没有**加 `OpenAI-Beta` 这类常见头：二进制里找不到，多带一个可疑头
 只会更容易被判异常。
 
+## 额度查询（面板「查额度」）
+
+订阅通道的配额没有公开 API，走的是 Codex CLI 的内部端点：
+
+```text
+GET https://chatgpt.com/backend-api/codex/usage
+Authorization: Bearer <access_token>
+chatgpt-account-id: <account_id>
+originator: codex_cli_rs
+```
+
+`/backend-api/wham/usage` 是同结构的备用别名，两个都失败才报错。
+
+解析的字段（2026-12 实测：`prolite`、已用 43%）：
+
+| 字段 | 含义 |
+|---|---|
+| `rate_limit.primary_window.used_percent` | 当前窗口已用百分比 |
+| `limit_window_seconds` / `reset_at` / `reset_after_seconds` | 窗口长度与重置时刻 |
+| `rate_limit_reset_credits.available_count` | **重置卡**总张数 |
+| `rate_limit_reset_credits.applicable_available_count` | 当前窗口可用的张数（卡分档） |
+| `credits.balance` / `has_credits` | 按量付费余额（与订阅配额是两套东西） |
+| `spend_control.reached` | 消费上限是否触顶 |
+
+### 两条容易错的接线
+
+**一、必须走实时的出口代理。** 这条端点和模型调用一样受地区限制，而
+`probe.proxy_url` 是建 agent 时的快照——冷启动时必然为空。`query_api_balance`
+因此先问 `Agent::proxy_resolver()`（闭包，调用时查服务键），快照只作回落。
+缺了这一步的症状：面板上"额度查询失败：https://chatgpt.com/…"，而代理明明在跑。
+
+**二、结构化明细单独一条字段。** 旧实现把配额借位进金额字段（百分比塞
+`total`、套餐名塞 `currency`），`ApiBalanceResult.quota` 是后加的明细
+（窗口 / 重置卡 / 付费余额），面板按它格式化；借位字段只为兼容保留。
+
 ## 风险边界（必须知情）
 
 1. **client_id 是 Codex CLI 的，不是发给第三方程序的**。这是全生态的普遍做法

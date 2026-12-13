@@ -31,6 +31,40 @@ pub struct BalanceFetch {
     pub topped_up: String,
     /// 币种（`CNY` / `USD`）。
     pub currency: String,
+    /// 订阅配额的结构化明细（只有 `openai-chatgpt` 有；金额类通道为 `None`）。
+    ///
+    /// 为什么另开一个字段而不是继续往上面那五个里塞：那五个是**金额**语义
+    /// （`total` / `granted` / `topped_up`），ChatGPT 通道一直在借用它们
+    /// （百分比塞 `total`、套餐名塞 `currency`），够用但读起来别扭。新增的
+    /// 明细是"配额窗口 + 重置卡 + 付费余额"，塞不进金额语义。
+    pub quota: Option<BalanceQuota>,
+}
+
+/// 订阅配额的明细（`/backend-api/codex/usage` 的窄投影）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BalanceQuota {
+    /// 套餐类型（`prolite` / `pro` / `plus` …）。
+    pub plan_type: String,
+    /// 当前窗口已用百分比（0-100）。
+    pub used_percent: u32,
+    /// 主配额窗口长度（秒）；0 = 上游没给。
+    pub window_seconds: u64,
+    /// 下次重置的 Unix 秒；0 = 未知。
+    pub reset_at: u64,
+    /// 距离重置还有多少秒；0 = 未知或立即可用。
+    pub reset_after_seconds: u64,
+    /// 重置卡总张数（`rate_limit_reset_credits.available_count`）。
+    pub reset_credits: u32,
+    /// 当前窗口可用的重置卡张数。
+    pub applicable_reset_credits: u32,
+    /// 付费余额原样字符串（`credits.balance`）。
+    pub credits_balance: String,
+    /// 是否有付费余额。
+    pub has_credits: bool,
+    /// 是否无限量。
+    pub unlimited: bool,
+    /// 消费控制是否已触顶。
+    pub spend_control_reached: bool,
 }
 
 /// 从 `base_url` 推导 DeepSeek 余额查询端点。
@@ -91,7 +125,20 @@ async fn fetch_chatgpt_quota(proxy_url: Option<&str>) -> Result<BalanceFetch, St
         total: usage.used_percent.to_string(),
         granted: usage.reset_at.to_string(),
         topped_up: usage.reset_after_seconds.to_string(),
-        currency: usage.plan_type,
+        currency: usage.plan_type.clone(),
+        quota: Some(BalanceQuota {
+            plan_type: usage.plan_type,
+            used_percent: usage.used_percent,
+            window_seconds: usage.window_seconds,
+            reset_at: usage.reset_at,
+            reset_after_seconds: usage.reset_after_seconds,
+            reset_credits: usage.reset_credits,
+            applicable_reset_credits: usage.applicable_reset_credits,
+            credits_balance: usage.credits_balance,
+            has_credits: usage.has_credits,
+            unlimited: usage.unlimited,
+            spend_control_reached: usage.spend_control_reached,
+        }),
     })
 }
 
@@ -163,6 +210,8 @@ async fn fetch_deepseek_balance(probe: &ProviderConfig) -> Result<BalanceFetch, 
                     .map(|i| i.topped_up_balance.clone())
                     .unwrap_or_default(),
                 currency: info.map(|i| i.currency.clone()).unwrap_or_default(),
+                // 金额类通道没有配额窗口，明确留空（不是"查不到"）。
+                quota: None,
             })
         }
         Ok(Err(message)) => Err(message),
