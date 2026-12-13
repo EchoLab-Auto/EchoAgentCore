@@ -34,29 +34,46 @@ max_result_bytes = 262144
 
 [[module.config.servers]]
 name = "memory"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-memory"]
-[module.config.servers.env]
-MEMORY_FILE_PATH = "/home/me/.config/echo-agent-core/mcp/memory.json"
-
 [[module.config.servers]]
 name = "playwright"
 command = "npx"
 args = ["-y", "@playwright/mcp@latest", "--headless", "--no-sandbox"]
 call_timeout_secs = 180
+
+# 远程 server：走 streamable HTTP 而不是拉起本地进程。
+# 主流 SaaS（Notion / Linear / Sentry…）只有这一种形态。
+[[module.config.servers]]
+name = "linear"
+transport = "http"
+url = "https://mcp.linear.app/mcp"
+[module.config.servers.headers]
+Authorization = "Bearer lin_api_xxx"
 ```
 
 | 键 | 缺省 | 说明 |
 |---|---|---|
 | `servers[].name` | —— | 参与工具名（`mcp__<name>__<tool>`），必须唯一 |
-| `servers[].command` / `args` | —— | 怎么拉起这个 server |
+| `servers[].transport` | `"stdio"` | `"stdio"` 拉起本地子进程；`"http"` 连远程 streamable HTTP 端点 |
+| `servers[].command` / `args` | —— | `stdio` 必填：怎么拉起这个 server（`http` 下写它会报错） |
+| `servers[].url` | —— | `http` 必填：端点地址（`stdio` 下写它会报错） |
+| `servers[].headers` | `{}` | `http` 每次请求附带的头。`Authorization` 要把 scheme 自己写全 |
 | `servers[].env` | `{}` | **附加**环境变量（宿主透传的 PATH 仍有效） |
 | `servers[].cwd` | 模块进程 cwd | 工作目录 |
 | `servers[].call_timeout_secs` | 120 | 单次 `tools/call` 超时 |
 | `servers[].enabled` | `true` | 临时停用一个 server 而不删配置 |
 | `startup_budget_ms` | 3500 | 握手阶段等 server 就绪的预算；**必须小于宿主的 5 秒握手超时** |
-| `data_dir` | `$ECHO_MCP_DATA_DIR` 或 `./mcp` | 工具清单缓存目录 |
+| `data_dir` | `$ECHO_MCP_DATA_DIR` 或 `./mcp` | 工具清单缓存目��� |
 | `tool_prefix` | `mcp__` | 工具名前缀 |
+| `max_result_bytes` | 262144 | 单次结果文本上限，超出截断并注明 |
+
+**两种传输的"断了"含义不同**：`stdio` 后面是一个子进程，它退出就是能力消失，
+模块会退避重连；`http` 是无状态的（每次 `tools/call` 一次独立 POST），端点
+中途挂掉不会有日志，失败只从调用侧暴露——错误消息里带 URL。工具表两种情况下
+都**不撤**。
+
+**改 `servers` 之后要重启 Core**：模块自己会重连、会更新它的工具表，但宿主
+那份工具清单是启动时定下的快照（`main.rs` 把它抓成 `Arc<Vec<...>>` 分发给
+每个 persona）。
 | `max_result_bytes` | 262144 | 单次结果文本上限，超出截断并注明 |
 
 **改 `servers` 之后要重启 Core**：模块自己会重连、会更新它的工具表，但宿主

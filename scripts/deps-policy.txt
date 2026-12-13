@@ -57,6 +57,7 @@ modules/agent-module-host                    echo-context echo-defs echo-module 
 
 # ── Phase 3 外迁的内置模块 ─────────────────────────────────────────────
 modules/agent-module-provider-llm echo-config echo-context echo-defs echo-module agent-module-management
+modules/agent-module-mcp                   echo-context echo-defs echo-module echo-module-sdk
 modules/agent-module-skills                  echo-defs echo-context echo-module agent-module-management
 modules/agent-module-self-update             echo-context echo-module agent-module-management
 # 出口代理：只依赖词汇 + 模块机制 + 线协议。**不依赖 provider-llm / loop**——

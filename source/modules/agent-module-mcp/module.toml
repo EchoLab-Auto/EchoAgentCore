@@ -10,7 +10,7 @@
 id = "echo-agent.mcp"
 name = "MCP 客户端"
 kind = "tool"
-description = "把外部 Model Context Protocol server 的工具接进工具表（stdio 传输；工具名 mcp__<server>__<tool>）"
+description = "把外部 Model Context Protocol server 的工具接进工具表（stdio 子进程或远程 streamable HTTP；工具名 mcp__<server>__<tool>）"
 # `builtin` / `tag` 只对"随宿主发布"的进程内模块有意义。本模块以独立二进制
 # 交付，宿主会用 `ModuleRuntime::Subprocess` + `outside` 覆盖它们（面板分组读
 # 的就是后者），这里保留原值只为让同一份 module.toml 在两种读法下都合法。

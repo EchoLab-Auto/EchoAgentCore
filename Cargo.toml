@@ -79,8 +79,21 @@ echo-module-loader = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch",
 # `agent-module-mcp` 用它把 MCP server 的工具接成宿主贡献。
 echo-module-sdk = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.19.4" }
 # MCP 官方 Rust SDK（客户端侧）。**不自写协议**：JSON-RPC 两种传输 + 三版
+# MCP 官方 Rust SDK（客户端侧）。**不自写协议**：JSON-RPC 两种传输 + 三版
 # 规范演进的维护成本远超收益，而 rmcp 已实现稳定版规范并兼容旧版。
-rmcp = { version = "3.13.0", features = ["client", "transport-child-process"] }
+#
+# - `transport-child-process`：stdio（拉起本地子进程）。
+# - `transport-streamable-http-client-reqwest`：远程 server 的 streamable HTTP
+#   客户端（主流 SaaS 的 MCP server 只有这一种形态）。
+# - `reqwest`：给上面那个客户端底下的 reqwest 开 TLS（`reqwest?/rustls`）。
+#   不加这个 rmcp 的 reqwest 是 `default-features = false`，`https://` 地址会在
+#   运行时才失败——而几乎所有远程 MCP server 都是 https。
+rmcp = { version = "3.13.0", features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "reqwest",
+] }
 agent-module-provider-llm = { path = "source/modules/agent-module-provider-llm" }
 agent-module-skills = { path = "source/modules/agent-module-skills" }
 agent-module-federation = { path = "source/modules/agent-module-federation" }

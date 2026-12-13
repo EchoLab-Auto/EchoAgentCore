@@ -16,11 +16,12 @@
 //! ## 形态
 //!
 //! ```text
-//! Host ──Invoke(tools/call)──▶ 本模块 ──tools/call──▶ MCP server（子进程）
+//! Host ──Invoke(tools/call)──▶ 本模块 ──tools/call──▶ MCP server（子进程 / 远程 HTTP）
 //!      ◀──InvokeResult────────         ◀──result────
 //! ```
 //!
-//! - 传输：stdio（v1）。远程 Streamable HTTP 见「未做的部分」。
+//! - 传输：`transport = "stdio"`（缺省，拉起本地子进程）或 `transport = "http"`
+//!   （远程 streamable HTTP，配 `url`）。两条路的握手之后完全共用一份代码。
 //! - 工具名：`mcp__<server>__<tool>`，压成 `[A-Za-z0-9_-]` 且 ≤64
 //!   （provider 的 function-calling 硬约束，见 [`naming`]）。
 //! - 工具清单：握手时上报（框架要求 `contributions()` 同步）。慢 server 靠
@@ -30,15 +31,18 @@
 //!
 //! ## 未做的部分（明确的边界，不是遗漏）
 //!
-//! - **Streamable HTTP 传输**：rmcp 支持，但远程 server 还要配代理与鉴权，
-//!   而代理是进程外模块拿不到的宿主服务（见下）。
+//! - **鉴权的刷新**：`headers` 里写的 token 是静态的（没有 OAuth 流程、不会
+//!   自动续期）。token 过期表现为握手/调用失败，需要改配置重启。
 //! - **代理**：宿主只给子进程模块注册了 `sanitizer` 一个 HostCall 服务，
 //!   `echo-agent.host.proxy` 是进程内的 `Ctx` 服务，本模块够不着。远程 server
-//!   要走代理只能自己在 `[module.env]` 里配 `HTTPS_PROXY`（rmcp 底下的
-//!   reqwest 认这个变量）。这是刻意的取舍：为了拿一个地址而把模块改成进程内，
-//!   会让"第三方 server 崩了连累宿主"变成真实风险。
-//! - **`tools/list_changed`**：模块会重连并更新自己的工具表，但宿主那边的工具
-//!   清单是启动时定下的（`main.rs` 把模块工具抓成 `Arc<Vec<...>>` 分发给每个
+//! - **代理**：宿主只给子进程模块注册了 `sanitizer` 一个 HostCall 服务，
+//!   `echo-agent.host.proxy` 是进程内的 `Ctx` 服务，本模块够不着。远程 server
+//!   要走代理只能自己在 `[module.env]` 里配 `HTTPS_PROXY`（注意是**模块进程**
+//!   的环境，不是 `servers[].env`——http 没有子进程）。这条路径有效：rmcp 用
+//!   `reqwest::Client::default()` 建 client，而 reqwest 默认就启用系统代理
+//!   （只有显式 `add_proxy` 才会关掉），所以环境变量会被读到。这是刻意的取舍：
+//!   为了拿一个地址而把模块改成进程内，会让"第三方 server 崩了连累宿主"变成
+//!   真实风险。
 //!   persona）。所以新增 server / server 升级工具之后**要重启 Core**。
 //! - **`sampling` / `roots` / `elicitation`**（服务端反向请求）：rmcp 的客户端
 //!   handler 是 `()`，这些能力没协商，server 也就不会发。

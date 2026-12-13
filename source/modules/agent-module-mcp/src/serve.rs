@@ -383,7 +383,7 @@ mod tests {
             .configure(json!({"servers": [{"name": "x"}]}))
             .await
             .unwrap_err();
-        assert!(error.contains("command"), "{error}");
+        assert!(error.contains("缺少 command"), "{error}");
     }
 
     /// 缓存能在握手阶段就给出工具表——这是慢 server 唯一可用的补救。
@@ -400,7 +400,10 @@ mod tests {
         // 先造一份缓存：模拟"上一次启动时这个 server 报过工具"。
         let spec = crate::config::ServerSpec {
             name: "fs".into(),
-            command: "/nonexistent/mcp-fs".into(),
+            transport: crate::config::TransportKind::Stdio,
+            command: Some("/nonexistent/mcp-fs".into()),
+            url: None,
+            headers: Default::default(),
             args: vec![],
             env: Default::default(),
             cwd: None,

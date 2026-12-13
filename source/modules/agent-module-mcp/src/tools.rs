@@ -184,7 +184,10 @@ mod tests {
     fn spec(name: &str) -> ServerSpec {
         ServerSpec {
             name: name.into(),
-            command: "srv".into(),
+            transport: crate::config::TransportKind::Stdio,
+            command: Some("srv".into()),
+            url: None,
+            headers: Default::default(),
             args: vec![],
             env: Default::default(),
             cwd: None,
@@ -252,7 +255,7 @@ mod tests {
 
         // 命令变了 → 指纹变 → 缓存不采纳。
         let mut changed = spec("fs");
-        changed.command = "other".into();
+        changed.command = Some("other".into());
         let mut table = ToolTable::new("mcp__");
         table.seed_from_cache(&cache, &[changed]);
         assert!(table.entries().is_empty());

@@ -29,10 +29,12 @@ use std::time::Duration;
 
 use rmcp::model::Tool;
 use rmcp::service::{Peer, RunningService};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{RoleClient, ServiceExt};
 use tokio::sync::RwLock;
 
-use crate::config::ServerSpec;
+use crate::config::{ServerSpec, TransportKind};
 
 /// 首次重连等待；每次失败翻倍，封顶 [`MAX_BACKOFF`]。
 const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
@@ -130,6 +132,20 @@ impl ServerHandle {
                 Ok(service) => {
                     backoff = INITIAL_BACKOFF;
                     // 守到断开：`is_closed()` 覆盖"子进程退出"和"transport 关闭"。
+                    //
+                    // **两种传输在这里的语义不同，别把它当成同一个"连接"**：
+                    //
+                    // - stdio：`RunningService` 背后是一个子进程。它退出 =
+                    //   能力消失，必须重连（`spawn` 一个新的）。
+                    // - http：无状态——每次 `tools/call` 都是一次独立的 POST。
+                    //   `is_closed()` 反映的是"握手那一轮请求完了"，不是
+                    //   "端点还活着"（实测：杀掉 server 后它仍为 false）。
+                    //   所以下面这个循环对 http 实际上**不会跳出**，也就不会
+                    //   重连。这不是遗漏：重连换不来一条更耐久的连接，端点
+                    //   恢复后下一次调用自然就成功了（不用重新握手）。
+                    //   端点挂掉的表现落在**调用侧**：失败消息里带 URL，说清
+                    //   是哪个端点连不上。工具表也**不撤**——理由同文件头
+                    //   「连接断了，工具表要不要撤」。
                     while !service.is_closed() {
                         tokio::time::sleep(LIVENESS_POLL).await;
                     }
@@ -152,14 +168,31 @@ impl ServerHandle {
     }
 
     /// 建立一条连接、拉工具表、装进共享槽。返回 `RunningService` 供调用方守着。
+    ///
+    /// **只有"建传输 + 握手"这一步按 transport 分流**：两种传输的 `serve()`
+    /// 会实例化出不同的泛型类型（`TokioChildProcess` vs
+    /// `StreamableHttpClientTransport<reqwest::Client>`，错误类型也不同），没法
+    /// 塞进同一个变量。之后的 `tools/list`、共享槽、状态机对两者**逐字相同**，
+    /// 所以只写一份——复制粘贴那一段的下场是"以后改一处忘了另一处"。
     async fn connect_and_install(
         &self,
         on_tools: &Arc<ToolsSink>,
     ) -> Result<Arc<RunningService<RoleClient, ()>>, String> {
-        let transport = spawn_transport(&self.spec)?;
-        let service = ().serve(transport).await.map_err(|error| {
-            format!("握手失败（命令是 `{}`？）：{error}", describe_command(&self.spec))
-        })?;
+        let service = match self.spec.transport {
+            TransportKind::Stdio => {
+                let transport = spawn_stdio_transport(&self.spec)?;
+                ().serve(transport)
+                    .await
+                    .map_err(|error| handshake_failed(&self.spec, error))?
+            }
+            TransportKind::Http => {
+                let config = http_transport_config(&self.spec)?;
+                let transport = StreamableHttpClientTransport::from_config(config);
+                ().serve(transport)
+                    .await
+                    .map_err(|error| handshake_failed(&self.spec, error))?
+            }
+        };
         let service = Arc::new(service);
         let peer = service.peer().clone();
 
@@ -184,18 +217,57 @@ impl ServerHandle {
             _service: Arc::clone(&service),
         }));
         on_tools.install(&self.spec, tools).await;
-        tracing::info!(server = %self.name, tools = count, "MCP server 已就绪");
+        if self.spec.transport.is_http() {
+            // 与 stdio 分开说：http 的"就绪"只意味着**握手那一刻**端点认了
+            // 我们、工具表拉到了。之后端点挂掉不会有任何日志（见 `supervise`
+            // 里那段说明），失败只从调用侧暴露。
+            tracing::info!(
+                server = %self.name,
+                tools = count,
+                url = self.spec.url.as_deref().unwrap_or("<未配置>"),
+                "MCP server 已就绪（streamable HTTP，每次调用独立请求）"
+            );
+        } else {
+            tracing::info!(server = %self.name, tools = count, "MCP server 已就绪");
+        }
         Ok(service)
     }
 }
 
-/// 组装子进程传输。默认 stderr **继承**（rmcp 的缺省）——server 的日志会走
+/// 握手失败的一句话：说清"是哪个端点、连不上/不认它"。
+///
+/// 两种传输的 error 类型不同（`std::io::Error` / `StreamableHttpError<_>`），
+/// 但这里只需要 `Display`。
+fn handshake_failed(spec: &ServerSpec, error: impl std::fmt::Display) -> String {
+    let label = if spec.transport.is_http() {
+        "地址是"
+    } else {
+        "命令是"
+    };
+    format!(
+        "握手失败（{label} `{}`？）：{error}",
+        describe_command(spec)
+    )
+}
+
+/// 组装 stdio 子进程传输。默认 stderr **继承**（rmcp 的缺省）——server 的日志会走
 /// 模块的 stderr，宿主逐行转发并打上模块前缀。这比捕获进内存好：不需要排空
 /// 管道（写满就死锁），也不丢日志。
-fn spawn_transport(
-    spec: &ServerSpec,
-) -> Result<rmcp::transport::TokioChildProcess, String> {
-    let mut command = tokio::process::Command::new(&spec.command);
+fn spawn_stdio_transport(spec: &ServerSpec) -> Result<rmcp::transport::TokioChildProcess, String> {
+    // 校验已经保证 stdio 有 command；这里仍给一条能照做的中文错误，而不是
+    // 让 `Command::new("")` 去撞一个 "No such file or directory"。
+    let Some(program) = spec
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+    else {
+        return Err(format!(
+            "server「{}」没有 command（transport = \"stdio\" 要拉起本地子进程）",
+            spec.name
+        ));
+    };
+    let mut command = tokio::process::Command::new(program);
     command.args(&spec.args);
     for (key, value) in &spec.env {
         command.env(key, value);
@@ -207,11 +279,59 @@ fn spawn_transport(
         .map_err(|error| format!("拉起子进程失败（{}）：{error}", describe_command(spec)))
 }
 
-/// 命令行的人话形式（错误消息里要能直接复制去 shell 里跑）。
+/// 组装 streamable HTTP 传输的配置（地址 + 自定义头）。
+///
+/// 单独抽出来是为了能被单测直接检查：`from_config` 之后拿到的是
+/// `WorkerTransport`，外面的壳看不见"地址有没有真的带进去"——而这正是最容易
+/// 写错、又最难在集成测试里定位的一环。
+fn http_transport_config(spec: &ServerSpec) -> Result<StreamableHttpClientTransportConfig, String> {
+    let url = spec
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "server「{}」没有 url（transport = \"http\" 要一个 streamable HTTP 端点）",
+                spec.name
+            )
+        })?;
+    let mut custom_headers = std::collections::HashMap::new();
+    for (name, value) in &spec.headers {
+        let header_name = name.trim().parse().map_err(|_| {
+            format!(
+                "server「{}」的 headers 里有不合法的头名：「{name}」",
+                spec.name
+            )
+        })?;
+        let header_value = value.trim().parse().map_err(|_| {
+            format!(
+                "server「{}」的 headers 里「{name}」的值不合法（不能带换行或控制字符）：{value}",
+                spec.name
+            )
+        })?;
+        custom_headers.insert(header_name, header_value);
+    }
+    // `StreamableHttpClientTransportConfig` 是 `#[non_exhaustive]`，只能用
+    // builder（升级 SDK 加字段时这里不会炸）。
+    Ok(StreamableHttpClientTransportConfig::with_uri(url).custom_headers(custom_headers))
+}
+
+/// 端点的人话形式（错误消息里直接可照做）。
+///
+/// - stdio：**命令行**，能原样复制去 shell 里跑一遍看报错；
+/// - http：**URL**，能 `curl -i` 看它到底返回什么。
+///
+/// 两种传输都能让人"自己动手复现一次"——这才是错误消息里带这个值的意义。
 pub fn describe_command(spec: &ServerSpec) -> String {
-    let mut parts = vec![spec.command.clone()];
-    parts.extend(spec.args.iter().cloned());
-    parts.join(" ")
+    match spec.transport {
+        TransportKind::Http => spec.url.clone().unwrap_or_default(),
+        TransportKind::Stdio => {
+            let mut parts = vec![spec.command.clone().unwrap_or_default()];
+            parts.extend(spec.args.iter().cloned());
+            parts.join(" ")
+        }
+    }
 }
 
 /// 工具表汇聚点：各 server 监督任务把最新工具表写进来，`contributions()` 读。
@@ -261,8 +381,26 @@ mod tests {
     fn spec(command: &str, args: &[&str]) -> ServerSpec {
         ServerSpec {
             name: "t".into(),
-            command: command.into(),
+            transport: TransportKind::Stdio,
+            command: Some(command.into()),
+            url: None,
+            headers: Default::default(),
             args: args.iter().map(|s| s.to_string()).collect(),
+            env: Default::default(),
+            cwd: None,
+            call_timeout_secs: 5,
+            enabled: true,
+        }
+    }
+
+    fn http_spec(url: &str) -> ServerSpec {
+        ServerSpec {
+            name: "t".into(),
+            transport: TransportKind::Http,
+            command: None,
+            url: Some(url.into()),
+            headers: Default::default(),
+            args: vec![],
             env: Default::default(),
             cwd: None,
             call_timeout_secs: 5,
@@ -278,14 +416,86 @@ mod tests {
         assert_eq!(text, "npx -y server-filesystem /tmp");
     }
 
-    /// 不存��的可执行文件 → 明确的启动错误（不是"握手超时"）。
+    /// http server 没有命令行，但错误消息里必须给出**地址**（能 `curl` 复现），
+    /// 不能是空串或"（无命令行）"。
+    #[test]
+    fn describe_command_is_url_for_http() {
+        let text = describe_command(&http_spec("https://mcp.example.com/mcp"));
+        assert_eq!(text, "https://mcp.example.com/mcp");
+    }
+
+    /// 不存在的可执行文件 → 明确的启动错误（不是"握手超时"）。
     #[tokio::test]
     async fn missing_binary_reports_spawn_error() {
         // 不用 `unwrap_err()`：`Ok` 侧是 `TokioChildProcess`，它没实现 Debug。
-        let Err(error) = spawn_transport(&spec("/nonexistent/mcp-server-xyz", &[])) else {
+        let Err(error) = spawn_stdio_transport(&spec("/nonexistent/mcp-server-xyz", &[])) else {
             panic!("不存在的可执行文件不该成功拉起");
         };
         assert!(error.contains("拉起子进程失败"), "{error}");
+    }
+
+    /// 配置层的传输构造：地址和自定义头必须真的进了 transport 的 config
+    /// （`from_config` 之后的壳看不见这些字段，只能在这一层验）。
+    #[test]
+    fn http_transport_config_carries_url_and_headers() {
+        let mut spec = http_spec("https://mcp.example.com/mcp");
+        spec.headers
+            .insert("Authorization".into(), "Bearer sk-1".into());
+        let config = http_transport_config(&spec).expect("合法 url");
+        assert_eq!(config.uri.as_ref(), "https://mcp.example.com/mcp");
+        // 头名按 http crate 的规矩归一化成小写；`HashMap<HeaderName, _>` 不能用
+        // `&str` 去 get（Hash 实现不一致，取不到但也不报错），所以只能遍历比。
+        let authorization = config
+            .custom_headers
+            .iter()
+            .find(|(name, _)| name.as_str() == "authorization")
+            .map(|(_, value)| value)
+            .expect("Authorization 头必须进 config");
+        assert_eq!(authorization.to_str().unwrap(), "Bearer sk-1");
+    }
+
+    /// 头名/头值非法要当场报（否则会拖到第一次请求才炸，错误里看不出是配置问题）。
+    #[test]
+    fn http_transport_config_rejects_bad_headers() {
+        let mut spec = http_spec("https://mcp.example.com/mcp");
+        spec.headers.insert("bad header".into(), "x".into());
+        let error = http_transport_config(&spec).unwrap_err();
+        assert!(error.contains("不合法的头名"), "{error}");
+
+        let mut spec = http_spec("https://mcp.example.com/mcp");
+        // 换行是 HeaderValue 明确拒绝的（CRLF 注入）。
+        spec.headers
+            .insert("Authorization".into(), "Bearer\nx".into());
+        let error = http_transport_config(&spec).unwrap_err();
+        assert!(error.contains("值不合法"), "{error}");
+    }
+
+    /// **真的走到 HTTP 客户端**：连一个必然拒绝连接的端口，错误里必须带 URL。
+    /// stdio 分支撞同样的输入只会报"没有 command"，所以这条也顺带证明了分流。
+    #[tokio::test]
+    async fn http_handshake_failure_mentions_url() {
+        let spec = http_spec("http://127.0.0.1:1/mcp");
+        let sink = ToolsSink::new(
+            crate::tools::ToolTable::new("mcp__"),
+            crate::tools::CacheBinding::new(None),
+        );
+        let handle = ServerHandle::new(spec, Arc::new(AtomicUsize::new(0)));
+        let task = tokio::spawn(Arc::clone(&handle).supervise(Arc::clone(&sink)));
+
+        let mut failure = None;
+        for _ in 0..100 {
+            if let ServerStatus::Failed { error } = handle.status().await {
+                failure = Some(error);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        task.abort();
+        let error = failure.expect("连不上的 http server 必须落到 Failed");
+        assert!(
+            error.contains("http://127.0.0.1:1/mcp"),
+            "错误消息里必须带地址：{error}"
+        );
     }
 
     #[test]

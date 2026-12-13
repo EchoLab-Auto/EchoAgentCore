@@ -36,7 +36,10 @@ fn has_node() -> bool {
 fn spec(extra: &[&str]) -> ServerSpec {
     ServerSpec {
         name: "fake".into(),
-        command: "node".into(),
+        transport: agent_module_mcp::config::TransportKind::Stdio,
+        command: Some("node".into()),
+        url: None,
+        headers: Default::default(),
         args: {
             let mut args = vec![fake_server().to_string_lossy().into_owned()];
             args.extend(extra.iter().map(|item| item.to_string()));
@@ -54,7 +57,8 @@ fn spec(extra: &[&str]) -> ServerSpec {
 async fn connect(
     spec: &ServerSpec,
 ) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
-    let mut command = tokio::process::Command::new(&spec.command);
+    let program = spec.command.as_deref().expect("stdio 配置必有 command");
+    let mut command = tokio::process::Command::new(program);
     command.args(&spec.args);
     let transport = TokioChildProcess::new(command).expect("拉起假 server");
     ().serve(transport).await.expect("MCP 握手")
