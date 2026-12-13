@@ -118,6 +118,7 @@ async fn host_with_external() -> (
             ModuleSpec {
                 module_id: MODULE_ID.to_string(),
                 config: json!({}),
+                handshake_timeout: None,
             },
             Box::new(InprocTransport::new(|_| Box::new(ProbeModule))),
         )

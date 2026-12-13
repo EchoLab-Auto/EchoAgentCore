@@ -821,6 +821,7 @@ mod tests {
         ModuleSpec {
             module_id: "adapter-module".to_string(),
             config: json!({}),
+            handshake_timeout: None,
         }
     }
 

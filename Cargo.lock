@@ -187,7 +187,7 @@ dependencies = [
 [[package]]
 name = "agent-module-panel"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=198789e#198789ed2d801910f2b8dd5af0bfce7763edc9fd"
+source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=1aadd1c#1aadd1c29beaf92208155e0dbeb85cfc9cfa68f3"
 dependencies = [
  "anyhow",
  "echo-context",
@@ -202,14 +202,17 @@ dependencies = [
 [[package]]
 name = "agent-module-prodoc"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/agent-module-prodoc?branch=main#66da0aeb1d39c1bb68ded74ddb98ab073fba8796"
+source = "git+https://github.com/EchoLab-Auto/agent-module-prodoc?branch=main#ea16dc37f23b8e1c55aa5f73de828cdc925454e1"
 dependencies = [
  "echo-defs",
  "echo-module",
+ "rmcp",
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -341,7 +344,7 @@ dependencies = [
 [[package]]
 name = "agent-module-subagent"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/agent-module-subagent?branch=main#71a5749a889d56f0155751312f018b34c6e9a696"
+source = "git+https://github.com/EchoLab-Auto/agent-module-subagent?branch=main#b8702cf52de15731325444e68353a2ff6d6c465c"
 dependencies = [
  "agent-module-federation",
  "agent-module-tools",
@@ -401,7 +404,7 @@ dependencies = [
 [[package]]
 name = "agent-module-workspace"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/agent-module-workspace?rev=109e89f#109e89f11c189c85555a8a5bc8845806a3987b78"
+source = "git+https://github.com/EchoLab-Auto/agent-module-workspace?rev=9ed6082#9ed6082915b1d79055c80079410a4547cd528d53"
 dependencies = [
  "echo-context",
  "echo-defs",
@@ -1289,8 +1292,8 @@ dependencies = [
 
 [[package]]
 name = "echo-context"
-version = "0.19.4"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.19.4#556a7206c6ab49ccd4b0ad28d0f42020aff2aec7"
+version = "0.20.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.20.0#a050107b577f032ebb5701d869dccd59118146c0"
 dependencies = [
  "dashmap",
  "thiserror 2.0.21",
@@ -1316,8 +1319,8 @@ dependencies = [
 
 [[package]]
 name = "echo-module"
-version = "0.19.4"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.19.4#556a7206c6ab49ccd4b0ad28d0f42020aff2aec7"
+version = "0.20.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.20.0#a050107b577f032ebb5701d869dccd59118146c0"
 dependencies = [
  "echo-context",
  "echo-module-api",
@@ -1330,8 +1333,8 @@ dependencies = [
 
 [[package]]
 name = "echo-module-api"
-version = "0.19.4"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.19.4#556a7206c6ab49ccd4b0ad28d0f42020aff2aec7"
+version = "0.20.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.20.0#a050107b577f032ebb5701d869dccd59118146c0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1339,8 +1342,8 @@ dependencies = [
 
 [[package]]
 name = "echo-module-host"
-version = "0.19.4"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.19.4#556a7206c6ab49ccd4b0ad28d0f42020aff2aec7"
+version = "0.20.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.20.0#a050107b577f032ebb5701d869dccd59118146c0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1356,8 +1359,8 @@ dependencies = [
 
 [[package]]
 name = "echo-module-loader"
-version = "0.19.4"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.19.4#556a7206c6ab49ccd4b0ad28d0f42020aff2aec7"
+version = "0.20.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.20.0#a050107b577f032ebb5701d869dccd59118146c0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1367,8 +1370,8 @@ dependencies = [
 
 [[package]]
 name = "echo-module-sdk"
-version = "0.19.4"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.19.4#556a7206c6ab49ccd4b0ad28d0f42020aff2aec7"
+version = "0.20.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.20.0#a050107b577f032ebb5701d869dccd59118146c0"
 dependencies = [
  "async-trait",
  "echo-module-api",
@@ -1419,7 +1422,7 @@ dependencies = [
 [[package]]
 name = "echo-web-server"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=198789e#198789ed2d801910f2b8dd5af0bfce7763edc9fd"
+source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=1aadd1c#1aadd1c29beaf92208155e0dbeb85cfc9cfa68f3"
 dependencies = [
  "anyhow",
  "axum",
@@ -3348,7 +3351,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

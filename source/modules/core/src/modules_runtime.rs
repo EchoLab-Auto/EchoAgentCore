@@ -112,10 +112,24 @@ pub struct StaticModuleEntry {
 /// - 两者皆空 → `None`（休眠，零行为变化）。
 ///
 /// [`LaunchSpec`]: echo_module_host::bootstrap::LaunchSpec
+#[allow(dead_code)] // 测试与"没有脱敏器"的极简宿主用；正式入口是下面那个。
 pub async fn start_with_specs(
     config_path: &Path,
     register_host_services: impl FnOnce(&HostServiceRegistry),
     extra_specs: Vec<echo_module_host::bootstrap::LaunchSpec>,
+) -> Option<ModuleRuntime> {
+    start_with_specs_and_secrets(config_path, register_host_services, extra_specs, None).await
+}
+
+/// [`start_with_specs`] 的完整版：额外拿到脱敏器，用于模块凭证的"写入即脱敏"。
+///
+/// 分成两个入口而不是加一个必填参数：测试与"没有脱敏器"的部署（极简宿主）
+/// 不该被迫构造一个 `Redactor` 才能启动模块。
+pub async fn start_with_specs_and_secrets(
+    config_path: &Path,
+    register_host_services: impl FnOnce(&HostServiceRegistry),
+    extra_specs: Vec<echo_module_host::bootstrap::LaunchSpec>,
+    redactor: Option<Arc<dyn echo_defs::sanitize::Redactor>>,
 ) -> Option<ModuleRuntime> {
     let path = config_path.with_file_name("modules.toml");
     let mut load_failed = false;
@@ -156,6 +170,25 @@ pub async fn start_with_specs(
     if specs.is_empty() && (!path.exists() || load_failed) {
         return None;
     }
+    // ── 模块配置的"运维基线"与"用户覆盖层" ──
+    //
+    // 两种来源的合并**在这里、握手之前**做掉：`Hello.config` 发出去的就是最终
+    // 结果，模块代码一行都不用改就能拿到用户在面板上改过的值。运维基线同时
+    // 留一份给 `config` 服务——`reset`（清空用户层）要能回到它。
+    let bases = std::sync::Arc::new(std::sync::RwLock::new(
+        specs
+            .iter()
+            .map(|spec| (spec.module_id.clone(), spec.config.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    ));
+    for spec in &mut specs {
+        spec.config = crate::module_config::effective_config(&spec.module_id, &spec.config);
+        // 数据目录：模块不再自己拼路径（三个模块三种约定、三种权限做法，
+        // 用户要备份时得知道每一处）。建不出来就明确告警、不注入。
+        if let Some((key, value)) = crate::module_config::data_dir_env(&spec.module_id) {
+            spec.env.insert(key, value);
+        }
+    }
     // 频率限额用 supervisor 的缺省策略（事件 2000/s、回呼 500/s、日志 200/s
     // ——合法模块远够不到，失控循环会被挡住）。目前不做 per-module 配置：
     // 这是宿主保护，不是模块特性。
@@ -165,6 +198,11 @@ pub async fn start_with_specs(
         .collect();
     let supervisor = ModuleSupervisor::new();
     register_host_services(&supervisor.host_services());
+    // 模块配置回写 + 凭证：一个实例服务全部模块，隔离靠 `CallContext::caller`
+    // （宿主填的模块 id，模块伪造不了）。
+    for (name, service) in crate::module_config::services_for(bases, redactor.clone()) {
+        supervisor.host_services().register_async(name, service);
+    }
     // P1：模块实例宿主服务先行注册——模块就绪后其 `submit_input` / `report_*`
     // 回呼即有接收面（否则实例模块启动即报 instance_not_found）。
     let core_api = Arc::new(CoreApiService::new());
@@ -331,14 +369,15 @@ impl agent_module_host::SubprocessModuleControl for SubprocessControl {
                     error: Some(error.clone()),
                 });
             }
-            return self.disabled.contains(id).then(|| {
-                agent_module_host::SubprocessStatus {
+            return self
+                .disabled
+                .contains(id)
+                .then(|| agent_module_host::SubprocessStatus {
                     state: "stopped".to_string(),
                     restarts: 0,
                     generation: 0,
                     error: None,
-                }
-            });
+                });
         };
         let state = handle.state();
         Some(agent_module_host::SubprocessStatus {
@@ -724,6 +763,8 @@ mod tests {
             env: Default::default(),
             config: serde_json::json!({"name": "qq-test"}),
             limits: None,
+            socket: None,
+            handshake_timeout: None,
         };
         let runtime = start_with_specs(&config_path, |_| {}, vec![spec])
             .await

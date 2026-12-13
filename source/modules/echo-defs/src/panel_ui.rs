@@ -169,7 +169,10 @@ mod tests {
     fn contribution_is_plain_data() {
         let contribution = valid();
         assert_eq!(contribution.id, "echo-agent.workspace");
-        assert_eq!(contribution.bundle, "panel-extensions/echo-agent.workspace/index.js");
+        assert_eq!(
+            contribution.bundle,
+            "panel-extensions/echo-agent.workspace/index.js"
+        );
     }
 
     /// SDK 版本是**跨仓契约**：面板与模块两侧都写死它，改名/改版本号等于

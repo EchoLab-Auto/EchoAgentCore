@@ -276,6 +276,7 @@ mod tests {
                 ModuleSpec {
                     module_id: "calc".into(),
                     config: json!({}),
+                    handshake_timeout: None,
                 },
                 Box::new(transport),
             )

@@ -36,11 +36,11 @@
 //!
 //! `config.set` 写盘后**不重启 Core**：模块下一次握手（`RestartModule` 或它自己
 //! 重读）就能拿到新值。返回里带 `restart_required`，让调用方知道该做什么——
-//! 不重启进程（面板/工具层本来就能触达 `RestartModule`），重启的是那个模块。
+//! 重启的是那个模块，不是整个进程。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use echo_defs::sanitize::Redactor;
 use serde_json::{json, Map, Value};
@@ -60,11 +60,6 @@ pub fn modules_data_root() -> PathBuf {
 }
 
 /// 某个模块的数据目录。
-///
-/// 目录名用模块 id 原文：id 在装载期已被校验过（非空、无空白），而这里**不再**
-/// 做路径清洗——把 `a/b` 之类的 id 变成嵌套目录反而让"哪里是它的"更难判断；
-/// id 里不该有 `/`，真有的话 `create_dir_all` 会把路径撑成不合预期的地方，
-/// 所以下面 `ensure_module_dir` 显式拒绝。
 pub fn module_data_dir(module_id: &str) -> PathBuf {
     modules_data_root().join(module_id)
 }
@@ -212,39 +207,65 @@ pub fn effective_config(module_id: &str, base: &Value) -> Value {
 /// 配置服务（`HostCall service = "config"`）。
 ///
 /// 方法契约：
-/// - `get` → `{config: {...}, overrides: {...}}`（前者是合并结果，后者是用户层原文）
+/// - `get` → `{config: {...}, overrides: {...}}`（合并结果 / 用户层原文）
 /// - `set {values: {...}}` → `{saved: true, restart_required: true}`
 /// - `reset` → `{cleared: true, restart_required: true}`（清空用户层 = 回到运维值）
+/// - `diagnose` → `{data_dir, overrides: [键名], secret_keys: n}`（**不含任何值**）
 ///
-/// 每个服务实例只服务**一个**模块（`module_id` 在构造时固定）：模块之间读不到
-/// 彼此的配置，这条隔离不靠调用方自觉。
+/// **一个服务实例服务全部模块**：`HostCall` 的 `service` 字段是模块自己写的
+/// 固定字符串（`"config"`），注册表按名字只放得下一份。隔离靠
+/// `CallContext::caller`——调用者的模块 id 由宿主填（模块伪造不了），用它去查
+/// 各自的覆盖层。
 pub struct ModuleConfigService {
-    module_id: String,
-    /// 运维基线（`modules.toml` 的 `[module.config]`）。
-    base: Value,
+    /// 运维基线：模块 id → `modules.toml` 里那一行的 `[module.config]`。
+    ///
+    /// 由组合根在启动前填一次；模块挂了又起也不会变（`modules.toml` 的改动
+    /// 本来就要重启 Core）。
+    bases: Arc<RwLock<BTreeMap<String, Value>>>,
 }
 
 impl ModuleConfigService {
-    pub fn new(module_id: impl Into<String>, base: Value) -> Self {
-        Self {
-            module_id: module_id.into(),
-            base,
-        }
+    pub fn new(bases: Arc<RwLock<BTreeMap<String, Value>>>) -> Self {
+        Self { bases }
     }
 
-    fn data_dir(&self) -> PathBuf {
-        module_data_dir(&self.module_id)
+    /// 便捷构造：直接给一份基线表（测试用）。
+    #[cfg(test)]
+    pub fn with_bases(entries: impl IntoIterator<Item = (String, Value)>) -> Self {
+        let mut bases = BTreeMap::new();
+        for (id, config) in entries {
+            bases.insert(id, config);
+        }
+        Self::new(Arc::new(RwLock::new(bases)))
+    }
+
+    fn base_of(&self, module_id: &str) -> Value {
+        self.bases
+            .read()
+            .map(|bases| {
+                bases
+                    .get(module_id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({}))
+            })
+            .unwrap_or_else(|_| json!({}))
     }
 }
 
-impl echo_module_host::HostService for ModuleConfigService {
-    fn call(&self, method: &str, payload: Value) -> Result<Value, (String, String)> {
-        let data_dir = self.data_dir();
-        let path = config_override_path(&data_dir);
+#[async_trait::async_trait]
+impl echo_module_host::AsyncHostService for ModuleConfigService {
+    async fn call(
+        &self,
+        cx: echo_module_host::CallContext,
+        method: &str,
+        payload: Value,
+    ) -> Result<Value, (String, String)> {
+        let module_id = cx.caller;
+        let path = config_override_path(&module_data_dir(&module_id));
         let overrides = read_json_object(&path)?;
         match method {
             "get" => Ok(json!({
-                "config": merge_config(self.base.clone(), &overrides),
+                "config": merge_config(self.base_of(&module_id), &overrides),
                 "overrides": Value::Object(overrides),
             })),
             "set" => {
@@ -269,6 +290,15 @@ impl echo_module_host::HostService for ModuleConfigService {
                     "restart_required": true,
                 }))
             }
+            // 诊断：这个模块有哪些用户覆盖键、数据目录在哪、存了几个凭证。
+            // **不含任何值**——面板上一次点开就能看，不必担心把凭证摊开。
+            "diagnose" => Ok(json!({
+                "data_dir": module_data_dir(&module_id).display().to_string(),
+                "overrides": override_keys(&module_id),
+                "secret_keys": read_json_object(&secrets_path(&module_data_dir(&module_id)))
+                    .map(|map| map.len())
+                    .unwrap_or(0),
+            })),
             "reset" => {
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
@@ -299,32 +329,33 @@ impl echo_module_host::HostService for ModuleConfigService {
 /// - `list` → `{keys: [...]}`（**只有键名，永不含值**）
 ///
 /// 三条纪律（这个服务存在的全部理由）：
-/// 1. **按模块隔离**：文件在模块自己的数据目录，服务实例也只认那一个目录；
+/// 1. **按模块隔离**：文件在模块自己的数据目录，`caller` 决定是哪一个；
 /// 2. **永不进配置**：`config.json` / `modules.toml` / 模块清单接口都不含它；
 /// 3. **写入即脱敏**：`set` 的值立刻进 `Redactor`，此后出现在工具结果、LLM
 ///    请求、平台外发里都会被替换成占位符。撤销只删存储，**不**从脱敏器里
 ///    删除（已散出去的旧值不会因为撤销而变安全）。
 pub struct ModuleSecretsService {
-    module_id: String,
     redactor: Option<Arc<dyn Redactor>>,
 }
 
 impl ModuleSecretsService {
-    pub fn new(module_id: impl Into<String>, redactor: Option<Arc<dyn Redactor>>) -> Self {
-        Self {
-            module_id: module_id.into(),
-            redactor,
-        }
-    }
-
-    fn path(&self) -> PathBuf {
-        secrets_path(&module_data_dir(&self.module_id))
+    pub fn new(redactor: Option<Arc<dyn Redactor>>) -> Self {
+        Self { redactor }
     }
 }
 
-impl echo_module_host::HostService for ModuleSecretsService {
-    fn call(&self, method: &str, payload: Value) -> Result<Value, (String, String)> {
-        let path = self.path();
+#[async_trait::async_trait]
+impl echo_module_host::AsyncHostService for ModuleSecretsService {
+    async fn call(
+        &self,
+        cx: echo_module_host::CallContext,
+        method: &str,
+        payload: Value,
+    ) -> Result<Value, (String, String)> {
+        // 隔离靠宿主填的 `caller`（模块伪造不了）：它只可能读写自己数据目录下
+        // 的那一个文件。
+        let module_id = cx.caller;
+        let path = secrets_path(&module_data_dir(&module_id));
         let mut secrets = read_json_object(&path)?;
         match method {
             "get" => {
@@ -343,7 +374,7 @@ impl echo_module_host::HostService for ModuleSecretsService {
                 write_json_object(&path, &secrets)?;
                 // 立刻登记脱敏：「敢收凭证」的前提是它从这一刻起就不会被打印。
                 if let Some(redactor) = &self.redactor {
-                    redactor.register_secret(value, &format!("{}/{}", self.module_id, key));
+                    redactor.register_secret(value, &format!("{module_id}/{key}"));
                 }
                 Ok(json!({ "saved": true }))
             }
@@ -389,10 +420,7 @@ pub const DATA_DIR_ENV: &str = "ECHO_MODULE_DATA_DIR";
 /// 走——静默注入一个不存在的路径会让它第一次写文件时才失败，离原因更远。
 pub fn data_dir_env(module_id: &str) -> Option<(String, String)> {
     match ensure_module_dir(module_id) {
-        Ok(dir) => Some((
-            DATA_DIR_ENV.to_string(),
-            dir.to_string_lossy().to_string(),
-        )),
+        Ok(dir) => Some((DATA_DIR_ENV.to_string(), dir.to_string_lossy().to_string())),
         Err(error) => {
             tracing::warn!(
                 module = %module_id,
@@ -404,76 +432,35 @@ pub fn data_dir_env(module_id: &str) -> Option<(String, String)> {
     }
 }
 
-/// 把一个模块的配置 / 凭证服务注册进宿主服务表（按模块一个实例）。
-///
-/// 服务键带模块 id 后缀（`config` 对外仍叫 `config`，隔离靠**实例**而非键名）：
-/// `HostCall` 的 `service` 字段是模块自己写的固定字符串，所以键名必须统一为
-/// `"config"` / `"secrets"`，隔离只能由"每个模块一个实例"来保证——见
-/// [`ModuleConfigService`] 的 `module_id`。
+/// 把配置与凭证两个服务装进宿主服务表（**每个名字一个实例**，见上面的隔离说明）。
 pub fn services_for(
-    module_id: &str,
-    base_config: &Value,
+    bases: Arc<RwLock<BTreeMap<String, Value>>>,
     redactor: Option<Arc<dyn Redactor>>,
-) -> Vec<(&'static str, Arc<dyn echo_module_host::HostService>)> {
+) -> Vec<(&'static str, Arc<dyn echo_module_host::AsyncHostService>)> {
     vec![
         (
             "config",
-            Arc::new(ModuleConfigService::new(module_id, base_config.clone()))
-                as Arc<dyn echo_module_host::HostService>,
+            Arc::new(ModuleConfigService::new(bases)) as Arc<dyn echo_module_host::AsyncHostService>,
         ),
         (
             "secrets",
-            Arc::new(ModuleSecretsService::new(module_id, redactor))
-                as Arc<dyn echo_module_host::HostService>,
+            Arc::new(ModuleSecretsService::new(redactor))
+                as Arc<dyn echo_module_host::AsyncHostService>,
         ),
     ]
 }
 
-/// 一个模块在数据目录里已有哪些覆盖键（面板诊断用）。
+/// 一个模块在数据目录里已有哪些覆盖键。
 pub fn override_keys(module_id: &str) -> Vec<String> {
     read_json_object(&config_override_path(&module_data_dir(module_id)))
         .map(|map| map.keys().cloned().collect::<Vec<_>>())
         .unwrap_or_default()
 }
 
-/// 诊断快照：哪些模块有覆盖层 / 凭证文件（**不含任何值**）。
-pub fn diagnostics() -> Value {
-    let root = modules_data_root();
-    let mut modules = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return json!({ "root": root.display().to_string(), "modules": modules });
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let dir = entry.path();
-        let config_keys = override_keys(&name).len();
-        let secret_keys = read_json_object(&secrets_path(&dir))
-            .map(|map| map.len())
-            .unwrap_or(0);
-        if config_keys == 0 && secret_keys == 0 {
-            continue;
-        }
-        modules.insert(
-            name,
-            json!({ "config_keys": config_keys, "secret_keys": secret_keys }),
-        );
-    }
-    json!({ "root": root.display().to_string(), "modules": modules })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "echo-module-config-{}-{tag}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        dir
-    }
+    use echo_module_host::{AsyncHostService, CallContext};
 
     #[test]
     fn merge_is_shallow_and_user_wins() {
@@ -493,52 +480,72 @@ mod tests {
     }
 
     /// 覆盖层的增删改：写一个键不影响别的键；清空回到基线。
-    #[test]
-    fn set_and_reset_round_trip() {
-        use echo_module_host::HostService;
-
-        let root = temp_root("set-reset");
-        // 用 root 替身：把模块 id 指到临时目录下的一个"模块"
+    #[tokio::test]
+    async fn set_and_reset_round_trip() {
+        // 模块 id 带 pid：并发跑测试不互撞，也不需要伪造数据根。
         let module_id = format!("t{}", std::process::id());
-        let service = ModuleConfigService::new(&module_id, json!({"address": "ws://ops"}));
+        let service =
+            ModuleConfigService::with_bases([(module_id.clone(), json!({"address": "ws://ops"}))]);
+        let cx = || CallContext {
+            caller: module_id.clone(),
+        };
 
-        let _ = root;
         service
-            .call("set", json!({"values": {"address": "ws://user"}}))
+            .call(
+                cx(),
+                "set",
+                json!({"values": {"address": "ws://user"}}),
+            )
+            .await
             .expect("set");
-        let got = service.call("get", json!({})).expect("get");
+        let got = service.call(cx(), "get", json!({})).await.expect("get");
         assert_eq!(got["config"]["address"], "ws://user");
         assert_eq!(got["overrides"]["address"], "ws://user");
 
         service
-            .call("set", json!({"values": {"timeout": 9}}))
+            .call(cx(), "set", json!({"values": {"timeout": 9}}))
+            .await
             .expect("set 第二个键");
-        let got = service.call("get", json!({})).expect("get");
+        let got = service.call(cx(), "get", json!({})).await.expect("get");
         assert_eq!(got["config"]["address"], "ws://user", "之前的覆盖不该丢");
         assert_eq!(got["config"]["timeout"], 9);
 
-        service.call("reset", json!({})).expect("reset");
-        let got = service.call("get", json!({})).expect("get");
+        let diagnosed = service.call(cx(), "diagnose", json!({})).await.expect("diagnose");
+        assert_eq!(diagnosed["overrides"], json!(["address", "timeout"]));
+
+        service.call(cx(), "reset", json!({})).await.expect("reset");
+        let got = service.call(cx(), "get", json!({})).await.expect("get");
         assert_eq!(got["config"]["address"], "ws://ops", "清空覆盖 = 回到运维值");
 
         let _ = std::fs::remove_dir_all(module_data_dir(&module_id));
     }
 
     /// 凭证：值能读回、`list` 只有键名、文件是 0600。
-    #[test]
-    fn secrets_store_values_but_list_only_keys() {
-        use echo_module_host::HostService;
-
+    #[tokio::test]
+    async fn secrets_store_values_but_list_only_keys() {
         let module_id = format!("s{}", std::process::id());
-        let service = ModuleSecretsService::new(&module_id, None);
+        let service = ModuleSecretsService::new(None);
+        let cx = CallContext {
+            caller: module_id.clone(),
+        };
         service
-            .call("set", json!({"key": "token", "value": "abc123"}))
+            .call(cx, "set", json!({"key": "token", "value": "abc123"}))
+            .await
             .expect("set");
 
-        let got = service.call("get", json!({"key": "token"})).expect("get");
+        let cx = CallContext {
+            caller: module_id.clone(),
+        };
+        let got = service
+            .call(cx, "get", json!({"key": "token"}))
+            .await
+            .expect("get");
         assert_eq!(got["value"], "abc123");
 
-        let listed = service.call("list", json!({})).expect("list");
+        let cx = CallContext {
+            caller: module_id.clone(),
+        };
+        let listed = service.call(cx, "list", json!({})).await.expect("list");
         assert_eq!(listed["keys"], json!(["token"]));
         assert!(
             listed.get("value").is_none(),
@@ -557,6 +564,40 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(module_data_dir(&module_id));
+    }
+
+    /// 两个模块的凭证互不可见（隔离靠 `caller`，不是靠模块自觉）。
+    #[tokio::test]
+    async fn secrets_are_isolated_per_module() {
+        let first = format!("i1-{}", std::process::id());
+        let second = format!("i2-{}", std::process::id());
+        let service = ModuleSecretsService::new(None);
+
+        service
+            .call(
+                CallContext {
+                    caller: first.clone(),
+                },
+                "set",
+                json!({"key": "token", "value": "only-first"}),
+            )
+            .await
+            .expect("set");
+
+        let got = service
+            .call(
+                CallContext {
+                    caller: second.clone(),
+                },
+                "get",
+                json!({"key": "token"}),
+            )
+            .await
+            .expect("get");
+        assert_eq!(got["value"], Value::Null, "另一个模块读不到这条凭证");
+
+        let _ = std::fs::remove_dir_all(module_data_dir(&first));
+        let _ = std::fs::remove_dir_all(module_data_dir(&second));
     }
 
     /// 模块 id 里的 `/` 不许把目录撑到别处去。

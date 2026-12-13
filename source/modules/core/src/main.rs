@@ -989,8 +989,10 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // 传闭包，provider 每次请求自己去问，冷启动那个空窗期就不再影响结果。
     let proxy_lookup = agent_module_loop::agent::provider_host::proxy_lookup_from_ctx(&ctx);
 
-    let provider =
-        agent_module_loop::llm::create_provider_with_lookup(&provider_cfg, Some(proxy_lookup.clone()))?;
+    let provider = agent_module_loop::llm::create_provider_with_lookup(
+        &provider_cfg,
+        Some(proxy_lookup.clone()),
+    )?;
     info!(provider = %provider_cfg.provider, model = %provider_cfg.model, "llm provider ready");
     // LLM 出口装饰：先包计量（token 用量记录），再包脱敏（请求出口卡口），
     // 之后才分发给一切下游（runner / agent / subagent）。
@@ -1132,6 +1134,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                             &instance.overrides,
                         ),
                     }),
+                    // 实例模块不走 socket 形态，也不覆盖握手超时：两者都取默认。
+                    socket: None,
+                    handshake_timeout: None,
                 }
             })
             .collect()
@@ -1218,7 +1223,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // P2：模块启动前注册宿主服务——子进程模块经 HostCall 回呼
     // `"sanitizer"`（redact / scan / register_secret），与进程内模块
     // 共用同一脱敏器实例。
-    let module_runtime = modules_runtime::start_with_specs(
+    let module_runtime = modules_runtime::start_with_specs_and_secrets(
         &args.config_path(),
         |services| {
             if let Some(redactor) = &redactor {
@@ -1231,6 +1236,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             }
         },
         platform_module_specs,
+        // 同一台脱敏器：模块经 `secrets.set` 收下的凭证，从那一刻起在工具结果 /
+        // LLM 请求 / 平台外发里都会被替换成占位符。
+        redactor.clone(),
     )
     .await;
     // P1（2026-10 实例模块化）：把模块的模块实例贡献注册进
