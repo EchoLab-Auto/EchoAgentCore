@@ -160,6 +160,20 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
 握手中经 `Register.manifest` 自述，宿主据此生成描述符。搬家的来龙去脉见
 [工具系统](./tools.md)§任务清单。
 
+**`echo-agent.mcp` 也不在这张表里，但它在本仓**（`source/modules/agent-module-mcp`）。
+两者都是"宿主不认识、靠 `modules.toml` 的一行 stdio 启用"，区别只在**代码住在
+哪里**：
+
+| | `echo-agent.checklist` | `echo-agent.mcp` |
+|---|---|---|
+| 代码位置 | 独立仓 `agent-module-checklist` | **本仓** `source/modules/agent-module-mcp` |
+| 为什么 | 有自己的一套持久化真值（per-persona store）、提示词文本块、面板扩展 | 协议适配层（与 `agent-module-shell` 同类）：没有自己的状态模型，换一个 MCP server 就是换一批工具，代码不变 |
+| 装机 | 源码安装**不带**（`MODULE_BINARIES` 空时如此；二进制安装带） | 源码安装**带**（在 `MODULE_BINARIES` 里）——它从这份源码构建出来就该跟着装 |
+
+契约文档见 [agent-module-mcp 的 README](../../source/modules/agent-module-mcp/README.md)，
+工具面（`mcp__<server>__<tool>` 的命名、图片落媒体库、握手预算与缓存）见
+[工具系统](./tools.md)§MCP 客户端。
+
 ### 外部模块与宿主之间的两条通用通道（2026-11-21）
 
 外部模块不可能靠"在 `BackendCommand` / `BackendEvent` 里加具名变体"来对外

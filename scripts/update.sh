@@ -21,8 +21,9 @@ DEFAULT_BINARY="$PREFIX/libexec/echo-agent-core/echo-agent-core-bin"
 #
 # 模块安装根 `MODULES_DIR` 不在这里定：它由 `--binary` 反推（见下方），
 # 因为决定落点的是单元里那个绝对路径，不是 `$HOME`。
-MODULE_BINARIES=()
-MODULE_BINARIES=()
+MODULE_BINARIES=(
+  agent-module-mcp
+)
 DEFAULT_STATUS_FILE="$STATE_HOME/echo-agent-core/update-status"
 DEFAULT_SOURCE_DIR="$DATA_HOME/echo-agent-core/source"
 

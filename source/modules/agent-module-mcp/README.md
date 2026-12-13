@@ -1,0 +1,132 @@
+# agent-module-mcp — MCP 客户端模块
+
+宿主 id `echo-agent.mcp`。把外部 [Model Context Protocol](https://modelcontextprotocol.io)
+server 的工具接进宿主的工具表。
+
+模块**不实现任何 MCP 语义**——工具名、参数、返回内容全由 server 决定。换一个
+server 就是换一批工具，本模块代码不变。
+
+## 为什么在 Core 仓里，而不是独立仓
+
+它是**协议适配层**（跟 `agent-module-shell`、`agent-module-provider-llm` 同类），
+不是业务模块：没有自己的状态模型、持久化与面板 UI。所以不需要独立仓库与独立
+发布节奏——`install.sh` / `update.sh` 的 `MODULE_BINARIES` 已经支持"仓内但
+进程外"的模块，源码安装会顺带装它。
+
+对照：`agent-module-checklist` 是独立仓，因为它有自己的一套持久化真值。
+装上来之后仍要在 `modules.toml` 里写启用行才会真跑——那是部署方的选择，
+不是安装器的。
+
+## 配（`modules.toml`）
+
+```toml
+[[module]]
+id = "echo-agent.mcp"
+kind = "stdio"
+name = "MCP 客户端"
+enabled = true
+command = "/home/me/.local/libexec/echo-agent-core/modules/agent-module-mcp/agent-module-mcp"
+
+[module.config]
+data_dir = "/home/me/.config/echo-agent-core/mcp"
+startup_budget_ms = 3500
+max_result_bytes = 262144
+
+[[module.config.servers]]
+name = "memory"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-memory"]
+[module.config.servers.env]
+MEMORY_FILE_PATH = "/home/me/.config/echo-agent-core/mcp/memory.json"
+
+[[module.config.servers]]
+name = "playwright"
+command = "npx"
+args = ["-y", "@playwright/mcp@latest", "--headless", "--no-sandbox"]
+call_timeout_secs = 180
+```
+
+| 键 | 缺省 | 说明 |
+|---|---|---|
+| `servers[].name` | —— | 参与工具名（`mcp__<name>__<tool>`），必须唯一 |
+| `servers[].command` / `args` | —— | 怎么拉起这个 server |
+| `servers[].env` | `{}` | **附加**环境变量（宿主透传的 PATH 仍有效） |
+| `servers[].cwd` | 模块进程 cwd | 工作目录 |
+| `servers[].call_timeout_secs` | 120 | 单次 `tools/call` 超时 |
+| `servers[].enabled` | `true` | 临时停用一个 server 而不删配置 |
+| `startup_budget_ms` | 3500 | 握手阶段等 server 就绪的预算；**必须小于宿主的 5 秒握手超时** |
+| `data_dir` | `$ECHO_MCP_DATA_DIR` 或 `./mcp` | 工具清单缓存目录 |
+| `tool_prefix` | `mcp__` | 工具名前缀 |
+| `max_result_bytes` | 262144 | 单次结果文本上限，超出截断并注明 |
+
+**改 `servers` 之后要重启 Core**：模块自己会重连、会更新它的工具表，但宿主
+那份工具清单是启动时定下的快照（`main.rs` 把它抓成 `Arc<Vec<...>>` 分发给
+每个 persona）。
+
+## 工具长什么样
+
+- 宿主侧名字：`mcp__<server>__<tool>`，压成 `[A-Za-z0-9_-]` 且 ≤64 字符
+  （provider 的 function-calling 硬约束；不合规的名字在宿主注册表里不报错，
+  一路到 provider 才把整个请求拒掉）。
+- 描述里附一行 `（来自 MCP server「<name>」）`，让模型知道该优先用内置工具
+  还是外部工具。
+- 面板「工具」页里每个 server 是一个包（`mcp:<server>`），可以整组关掉。
+
+## 三个设计取舍
+
+### 一、进程外，不是进程内
+
+第三方 server 崩了不连累 Core，且**零 Core 改动**（工具走既有的
+`echo-agent.tool` 贡献通道）。代价是拿不到宿主的 `Ctx` 服务——最直接的影响
+是**代理要自己配**（见下）。
+
+### 二、代理自己配
+
+宿主只给子进程模块注册了 `sanitizer` 一个回呼服务；`echo-agent.host.proxy`
+是进程内的 `Ctx` 服务，模块够不着。远程 server 要走代理时：
+
+```toml
+[module.config.servers.env]
+HTTPS_PROXY = "http://127.0.0.1:17897"
+```
+
+（rmcp 底下的 reqwest 认这个变量。）为了拿一个地址把模块改成进程内并不划算：
+那会让"第三方进程崩溃"变成"宿主崩溃"。
+
+### 三、缓存兜底握手预算
+
+宿主握手总超时 5 秒，而 `npx -y` 冷启动常常十几秒。所以工具表缓存到
+`<data_dir>/tools-cache.json`：
+
+- **第一次**启动：预算内没连上的 server，它的工具缺席（日志里有原因）；
+- **之后**每次启动：先用缓存把工具表填满，慢的 server 在后台连——工具立刻
+  可见、可调用，调用时若还没连上会得到"正在连接，会自动重连"的明确错误。
+
+## 失败长什么样
+
+| 现象 | 原因 | 去处 |
+|---|---|---|
+| 面板看不到任何 `mcp__*` 工具 | server 没连上 | Core 日志里搜 `MCP server 连接失败`，带完整命令行 |
+| 调用返回「当前不可用（正在连接）」 | 连接断了或在重连 | 等几秒；反复出现就看日志里 server 的 stderr |
+| 调用返回「超过 N 秒没有返回」 | 工具本身慢 | 调大 `call_timeout_secs` |
+| 调用返回「server 报的工具级错误」 | server 回 `isError: true` | 那是它自己的业务失败，不是接线问题 |
+| 工具名带 `_2` 后缀 | 同 server 两个工具映射后同名 | 换 server，或改 `tool_prefix` |
+
+## 测
+
+```bash
+cargo test -p agent-module-mcp
+```
+
+三组：
+
+- **单测 37 条**：配置校验、名字映射（合规 / 长度 / 去重）、结果映射、
+  缓存失效、工具表确定性重建；
+- **`tests/stdio_e2e.rs`**：真拉起一个 MCP server 子进程，走握手 → 列表 →
+  调用 → 工具级失败 → 断线检测；
+- **`tests/host_protocol.rs`**：像宿主那样用帧协议驱动模块二进制（握手 /
+  贡献载荷 / Invoke / 结果编码），以及"起不来的 server 不拖死握手"。
+
+后两组需要 `node`（`test/fake-server.mjs` 是手写 JSON-RPC 的假 server，
+故意不用 SDK——两个独立实现能对上，才说明都遵守同一份规范）。没有 `node`
+时自动跳过。

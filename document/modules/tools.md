@@ -124,6 +124,28 @@ link: ["tool-catalog | 内置工具目录"]
   兜底下载（`MarkdownRenderer` 会拦下所有 `/` 开头链接，不兜底就是"点了没反应"）；
   工具卡出参是 `<pre>`，故额外把媒体链接渲染成下载项。
 
+## MCP 客户端（`echo-agent.mcp`）
+
+外部 [Model Context Protocol](https://modelcontextprotocol.io) server 的工具经
+一个进程外模块接进工具表。工具名 `mcp__<server>__<tool>`，压成
+`[A-Za-z0-9_-]` 且 ≤64（provider 的 function-calling 硬约束）；每个 server 一个
+包标签 `mcp:<server>`，面板可整组关掉。
+
+四条容易踩的：
+
+- **握手预算是硬约束。** 宿主握手总超时 5 秒，而 `npx -y` 冷启动十几秒。所以
+  工具表缓存到 `data_dir/tools-cache.json`：第二次启动立刻有全表，慢的 server
+  在后台连。第一次启动时没连上的 server，它的工具**缺席**（日志有原因），
+  不是静默消失。
+- **工具清单是启动快照。** 改 `servers`、或某个 server 升级了工具集，都要重启
+  Core ——`main.rs` 把模块工具抓成 `Arc<Vec<...>>` 分发给每个 persona。
+- **代理拿不到。** 进程外模块没有 `Ctx`，`echo-agent.host.proxy` 够不着；远程
+  server 要走代理只能在 `[module.config.servers.env]` 里写 `HTTPS_PROXY`。
+- **图片落媒体库。** MCP 返回的 base64 图片写进媒体库、正文里留 `/media/<id>`
+  ——与入站图片、`share_file` 同一个目录，链路上不传 base64。
+
+契约与配置参考见 [模块目录下的 README](../../source/modules/agent-module-mcp/README.md)。
+
 ## 调用治理
 
 模型可见的工具 schema 之外，调用落地前还有三道治理——参数能否执行、命令是否会

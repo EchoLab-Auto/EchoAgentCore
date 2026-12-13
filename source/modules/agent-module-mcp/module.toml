@@ -1,0 +1,23 @@
+# MCP 客户端 —— 模块声明（**单一真值**：身份 + 描述）
+#
+# 代码用 `include_str!` 读这个文件构造 manifest（见 `src/manifest.rs`），
+# 改标题 / id / 描述都不必改 Rust。
+#
+# 本模块**不实现任何 MCP 语义**，它只是客户端：把外部 server 的 `tools/list`
+# 转成宿主的工具贡献，把 `tools/call` 转回去。工具名、参数、返回内容都由
+# 那个 server 决定——换一个 server 就等于换一批工具，模块代码不变。
+
+id = "echo-agent.mcp"
+name = "MCP 客户端"
+kind = "tool"
+description = "把外部 Model Context Protocol server 的工具接进工具表（stdio 传输；工具名 mcp__<server>__<tool>）"
+# `builtin` / `tag` 只对"随宿主发布"的进程内模块有意义。本模块以独立二进制
+# 交付，宿主会用 `ModuleRuntime::Subprocess` + `outside` 覆盖它们（面板分组读
+# 的就是后者），这里保留原值只为让同一份 module.toml 在两种读法下都合法。
+builtin = false
+tag = "outside"
+
+# 进程外形态没有 `Ctx` 服务表可查，因此不声明 `requires` / `provides`：
+# 那三个键描述的是"进程内 mount 时解析哪些服务"。本模块需要的唯一外部能力
+# 是出口代理（远程 server 用），而它拿不到——**代理由 `[module.config]` 显式
+# 配置**，这是刻意的（见文档「代理为什么得自己配」）。

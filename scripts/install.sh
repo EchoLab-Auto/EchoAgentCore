@@ -345,20 +345,22 @@ resolve_system_prefix() {
 #                     的 crate（`src/bin/*` 是测试夹具，不装）。它们是源码树
 #                     的一部分——从这份源码构建出来的东西就该跟着装。
 #
-# 外部仓的模块（当前只有 `agent-module-checklist`）**刻意不在这张表里**：
+# **外部仓**的模块（当前只有 `agent-module-checklist`）刻意不在这张表里：
 # 源码安装只带 Core 本体。理由是形态而非省事——外部模块一旦装成独立产物，
 # 就得在 `modules.toml` 里写启用行才会真的跑起来，而 `modules.toml` 是用户
 # 手写的计划文件（源码模式**从不创建或改写它**）。装了不写行 = 落一个永远
 # 不执行的二进制，白占几 MB，还让人误以为清单已经进程外运行。
 #
-# 清单功能在源码安装下**完整可用**：它作为 Core 的 git 依赖编进二进制，
-# 走内置形态（`main.rs` 的 `declares_external` 读不到启用行就返回 false）。
-# 想把清单切成独立产物，请用 `--mode binary`（产物里带二进制，并在
-# modules.toml 里留好注释示例），或自己往 `modules.toml` 加一行。
+# `agent-module-mcp` 在**本仓**（`source/modules/`），所以进这张表：它是协议
+# 适配层，不是业务模块，不需要独立仓库与独立发布节奏。装上来之后仍要在
+# `modules.toml` 里写启用行才会跑——那是用户的选择，不是安装器的。
 #
-# 守护测试 source/modules/core/tests/install_script_flag.rs 盯住"这里必须是
-# 空的"；新增/删除本仓模块时改本表即可。
-MODULE_BINARIES=()
+# 守护测试 source/modules/core/tests/install_script_flag.rs 盯住本表必须等于
+# 「本仓带 `[[bin]] path = "src/main.rs"` 的模块 crate」集合；新增/删除本仓
+# 模块时改本表 + `update.sh` 的同名表（两处必须一致）。
+MODULE_BINARIES=(
+  agent-module-mcp
+)
 
 # ── 参数状态 ──────────────────────────────────────────────────────────
 # 安装模式：binary（默认，预构建产物）/ source（源码构建）。
