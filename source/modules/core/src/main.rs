@@ -35,6 +35,7 @@ mod instance_deploy;
 mod instance_manifests;
 mod instance_tools;
 mod logging;
+mod module_config;
 mod module_tag;
 mod module_upgrade_cmd;
 mod modules_runtime;

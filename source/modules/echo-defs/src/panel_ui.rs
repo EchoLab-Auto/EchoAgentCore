@@ -62,6 +62,73 @@ pub struct PanelUiContribution {
 /// 在新面板上白屏。
 pub const PANEL_UI_SDK_VERSION: &str = "1";
 
+/// 进程外模块上报 Panel UI 时用的 `Contribution::Custom` 分类名。
+///
+/// 为什么需要这个常量、而不用"各写各的字面量"：
+///
+/// - 进程内模块拿得到 [`PanelUiRegistrar`]，直接登记；
+/// - **进程外**（`kind = "stdio"`）模块拿不到宿主服务，只能借框架的逃生口
+///   `Contribution::Custom { kind, name, payload }` 上报，由宿主解释。
+///
+/// 那个 `kind` 字符串是**两侧共同约定**的契约：模块写错 → 宿主不认 → 面板
+/// 上这个模块的入口**静默消失**，没有任何报错。以前两侧各写一份字面量
+/// （Core 一份 `pub(crate)`、每个模块一份自己的），改一边就断。现在共用这一个。
+pub const PANEL_UI_CONTRIBUTION_KIND: &str = "panel_ui";
+
+impl PanelUiContribution {
+    /// 转成 `Contribution::Custom` 的 payload（JSON 对象）。
+    ///
+    /// 模块侧只需要拼三件套，字段名由本方法产出，**写不出拼错的键**：
+    ///
+    /// ```ignore
+    /// use echo_defs::panel_ui::{PanelUiContribution, PANEL_UI_CONTRIBUTION_KIND, PANEL_UI_SDK_VERSION};
+    ///
+    /// let contribution = PanelUiContribution {
+    ///     id: "acme.widget".into(),
+    ///     name: "小部件".into(),
+    ///     bundle: "panel-extensions/acme.widget/index.js".into(),
+    ///     sdk_version: PANEL_UI_SDK_VERSION.into(),
+    /// };
+    /// let custom = echo_module_api::Contribution::Custom {
+    ///     kind: PANEL_UI_CONTRIBUTION_KIND.to_string(),
+    ///     name: contribution.id.clone(),
+    ///     payload: contribution.to_payload(),
+    /// };
+    /// ```
+    pub fn to_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "bundle": self.bundle,
+            "sdk_version": self.sdk_version,
+        })
+    }
+
+    /// 从 `Contribution::Custom` 的 payload 还原（宿主侧解析用）。
+    ///
+    /// `id` 来自 `Custom.name`（它本来就参与 `Invoke` 寻址，与扩展 id 同一个
+    /// 字符串），所以不在 payload 里重复一份。
+    ///
+    /// 缺字段时用**空串**而不是硬失败：宿主一侧的校验
+    /// （[`PanelUiRegistrar::register`] 的契约：id 非空、bundle 相对路径、
+    /// sdk_version 非空）会把它们变成可读原因送进面板诊断页——比在这里
+    /// 各自发明一套错误语义有用。
+    pub fn from_payload(id: &str, payload: &serde_json::Value) -> Self {
+        let text = |key: &str| {
+            payload
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Self {
+            id: id.to_string(),
+            name: text("name"),
+            bundle: text("bundle"),
+            sdk_version: text("sdk_version"),
+        }
+    }
+}
+
 /// 登记面：模块在自己的 `mount` 里交出 UI 贡献。
 pub trait PanelUiRegistrar: Send + Sync {
     /// 登记（或覆盖）一份 UI 贡献。
@@ -110,6 +177,44 @@ mod tests {
     #[test]
     fn sdk_version_is_frozen_contract() {
         assert_eq!(PANEL_UI_SDK_VERSION, "1");
+    }
+
+    /// payload 往返：模块写出去的形状与宿主读进来的形状必须是同一份。
+    ///
+    /// 这条测试锁的是"字段名"本身——它是跨进程契约，但没有编译期检查
+    /// （payload 是自由 JSON），只能靠两端共用同一对方法。
+    #[test]
+    fn payload_roundtrip_keeps_every_field() {
+        let contribution = valid();
+        let payload = contribution.to_payload();
+        assert_eq!(payload["name"], "工作区会话");
+        assert_eq!(
+            payload["bundle"],
+            "panel-extensions/echo-agent.workspace/index.js"
+        );
+        assert_eq!(payload["sdk_version"], PANEL_UI_SDK_VERSION);
+        // id 不在 payload 里：它走 Custom.name（Invoke 寻址名）。
+        assert!(payload.get("id").is_none());
+        assert_eq!(
+            PanelUiContribution::from_payload(&contribution.id, &payload),
+            contribution
+        );
+    }
+
+    /// 缺字段 → 空串，交给 `register` 的校验去报可读原因（不在这里炸）。
+    #[test]
+    fn missing_payload_fields_become_empty_strings() {
+        let parsed = PanelUiContribution::from_payload("acme.widget", &serde_json::json!({}));
+        assert_eq!(parsed.id, "acme.widget");
+        assert!(parsed.bundle.is_empty());
+        assert!(parsed.sdk_version.is_empty());
+    }
+
+    /// kind 字面量是跨仓契约（模块的 `Contribution::Custom.kind`）。改名等于
+    /// 所有进程外模块的 UI 入口同时消失。
+    #[test]
+    fn contribution_kind_is_frozen_contract() {
+        assert_eq!(PANEL_UI_CONTRIBUTION_KIND, "panel_ui");
     }
 
     #[test]

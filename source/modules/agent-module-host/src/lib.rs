@@ -559,6 +559,13 @@ pub struct ModuleHost {
     ///
     /// 空 = 没有外部模块（未配 `modules.toml`，或全部被禁用）。
     external: parking_lot::RwLock<Vec<echo_module_host::ModuleHandle>>,
+    /// 外部模块（子进程）声明的**事件订阅名**（`*` = 全收）。
+    ///
+    /// 与注册表各存一份的理由：框架注册表只管**进程内**模块（`Module` trait），
+    /// 外部模块的订阅躺在 `ModuleHandle::contributions()` 里，每次问都要过一把
+    /// 锁、分配一次 Vec。`Agent::emit` 是每 token 一次的热路径，所以在这里
+    /// 摊平成一张只读集合，只在挂/卸外部模块时重算。
+    external_subscriptions: parking_lot::RwLock<std::collections::HashSet<String>>,
 }
 
 /// 把外部模块**握手自述**里的服务键补进描述符。
@@ -689,6 +696,7 @@ impl ModuleHost {
             persona_scopes: parking_lot::RwLock::new(std::collections::HashMap::new()),
             persona_catalog: parking_lot::RwLock::new(None),
             external: parking_lot::RwLock::new(Vec::new()),
+            external_subscriptions: parking_lot::RwLock::new(std::collections::HashSet::new()),
         }
     }
 
@@ -1081,8 +1089,21 @@ impl ModuleHost {
                 return 0;
             }
         };
-        let module_event = echo_module::ModuleEvent::host(name, payload);
-        self.deliver_guarded(&module_event)
+        let module_event = echo_module::ModuleEvent::host(name, payload.clone());
+        let mut delivered = self.deliver_guarded(&module_event);
+        // 外部模块（子进程）：`try_send_event` 只把帧塞进队列，不 await 连接写，
+        // 所以可以在这条同步热路径里做。名字过滤在 handle 内部再过一次——
+        // 外面的 `wants_event` 只是"有没有人订阅这个名字"的粗筛。
+        let external = self.external.read();
+        for handle in external.iter() {
+            if handle.try_send_event(echo_module_host::api::EventNotification {
+                event: name.to_string(),
+                payload: payload.clone(),
+            }) {
+                delivered += 1;
+            }
+        }
+        delivered
     }
 
     /// 是否有任何已挂载模块订阅了事件（热路径的快速判定）。
@@ -1090,12 +1111,18 @@ impl ModuleHost {
     /// **委托给框架**（v0.10）：兴趣集由注册表在挂/卸/启停后自己刷新，宿主
     /// 不必记得调。
     pub fn has_event_subscribers(&self) -> bool {
-        self.registry.has_event_subscribers()
+        // 两处各一份（进程内模块在注册表，子进程在本宿主）。两次原子/读锁
+        // 判空，比"有人订阅才走第二条路径"贵不到哪去。
+        self.registry.has_event_subscribers() || !self.external_subscriptions.read().is_empty()
     }
 
     /// 该事件名当前是否有人订阅（不做序列化，供调用方提前分流）。
     pub fn wants_event(&self, name: &str) -> bool {
-        self.registry.wants_event(name)
+        if self.registry.wants_event(name) {
+            return true;
+        }
+        let subscriptions = self.external_subscriptions.read();
+        subscriptions.contains(name) || subscriptions.contains(echo_module::ALL_EVENTS)
     }
 
     /// 投递 + 重入保护 + 计数（**委托给框架**的
@@ -1372,6 +1399,18 @@ impl ModuleHost {
     /// 否则面板只能显示一行 `kind = "tool"` 的占位，作用域门控也永远按
     /// 那个占位算。没自述身份的模块（旧模块）保持合成身份，行为不变。
     pub fn set_external_modules(&self, handles: Vec<echo_module_host::ModuleHandle>) {
+        // 订阅集合先重算：清空也要清（否则卸掉模块后热路径还认为有人在听）。
+        {
+            let mut subscriptions = std::collections::HashSet::new();
+            for handle in &handles {
+                for contribution in handle.contributions() {
+                    if let echo_module_host::api::Contribution::Events(events) = contribution {
+                        subscriptions.extend(events.subscribe.into_iter());
+                    }
+                }
+            }
+            *self.external_subscriptions.write() = subscriptions;
+        }
         if handles.is_empty() {
             *self.external.write() = Vec::new();
             return;
@@ -1576,14 +1615,24 @@ impl ModuleHost {
         // 边因此凭空消失）。
         let external = self.external.read();
         for d in &mut ds {
-            let Some(claim) = external
-                .iter()
-                .find(|h| h.module_id() == d.id)
-                .and_then(|h| h.manifest_claim())
-            else {
+            let Some(handle) = external.iter().find(|h| h.module_id() == d.id) else {
                 continue;
             };
-            apply_claim_services(d, &claim);
+            // 事件订阅也只有在握手里（`Contribution::Events`），注册表那边
+            // 的外部模块占位永远是空表——不补这里，面板会把"这个模块在听
+            // 哪些事件"显示成一条都没有。
+            d.subscribed_events = handle
+                .contributions()
+                .into_iter()
+                .filter_map(|contribution| match contribution {
+                    echo_module_host::api::Contribution::Events(events) => Some(events.subscribe),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            if let Some(claim) = handle.manifest_claim() {
+                apply_claim_services(d, &claim);
+            }
         }
         ds
     }

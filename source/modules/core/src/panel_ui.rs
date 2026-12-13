@@ -235,24 +235,14 @@ pub(crate) fn register_external_contributions(
             if kind != PANEL_UI_CONTRIBUTION_KIND {
                 continue;
             }
-            let parsed = PanelUiContribution {
-                id: name.clone(),
-                name: payload
-                    .get("name")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or(name.as_str())
-                    .to_string(),
-                bundle: payload
-                    .get("bundle")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                sdk_version: payload
-                    .get("sdk_version")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-            };
+            // 解析归契约 crate 管（`echo_defs::panel_ui`）：模块侧的
+            // `to_payload` 与这里的 `from_payload` 是同一对方法，字段名不可能
+            // 两边各写一份。
+            let mut parsed = PanelUiContribution::from_payload(&name, &payload);
+            if parsed.name.is_empty() {
+                // 老模块可能不填展示名：回退到寻址名（改造前的行为）。
+                parsed.name = name.clone();
+            }
             match registrar.register(parsed.clone()) {
                 Ok(disposer) => {
                     tracing::debug!(
@@ -280,7 +270,8 @@ pub(crate) fn register_external_contributions(
 }
 
 /// `Contribution::Custom` 里本宿主认的分类名。
-pub(crate) const PANEL_UI_CONTRIBUTION_KIND: &str = "panel_ui";
+/// 与模块共用的契约常量（`echo_defs::panel_ui`）——Core 不再自己写一份字面量。
+pub(crate) use echo_defs::panel_ui::PANEL_UI_CONTRIBUTION_KIND;
 
 /// 面板服务 `echo-agent.panel-ui`：把当前贡献清单交给面板。
 ///
