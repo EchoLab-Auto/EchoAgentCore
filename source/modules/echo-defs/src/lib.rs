@@ -36,6 +36,7 @@
 
 pub mod api_profile;
 pub mod attachment_store;
+pub mod capability;
 pub mod chat;
 pub mod control_command;
 pub mod credential;
