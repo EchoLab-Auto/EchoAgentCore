@@ -842,6 +842,7 @@ mod tests {
             ui: None,
             session_labels: None,
             tools: Vec::new(),
+            skills: Vec::new(),
         }
     }
 

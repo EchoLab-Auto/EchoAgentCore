@@ -43,7 +43,7 @@ impl ModuleHandleSkills for ModuleHandle {
     /// [`ModuleHandleCapabilities`]: crate::adapter::capabilities::ModuleHandleCapabilities
     fn contributed_skills(&self) -> (String, Vec<Skill>) {
         use crate::adapter::capabilities::ModuleHandleCapabilities;
-        let skills: Vec<Skill> = self
+        let mut skills: Vec<Skill> = self
             .capabilities()
             .into_iter()
             .filter_map(|decl| match decl {
@@ -51,6 +51,27 @@ impl ModuleHandleSkills for ModuleHandle {
                 CapabilityDecl::Tool(_) => None,
             })
             .collect();
+        // 实例级技能（2026-12 能力统一）：平台实例能交工具、也能交技能了。
+        //
+        // 同一模块的多个实例是**各自独立的进程**，会各报一份同样的技能
+        // （QQ 跑 4 个实例就是 4 份）。按名字去重——否则提示词里同一段规则
+        // 出现 4 次，既浪费 token 又让"技能数量"这种面板数字失去意义。
+        // 归属沿用 `owner_of` 的既有规则（package 一致就归 package），所以
+        // 实例重启不会让技能表抖动。
+        let mut seen: std::collections::BTreeSet<String> =
+            skills.iter().map(|s| s.metadata.name.clone()).collect();
+        for contribution in self.contributions() {
+            let Some(instance) = crate::adapter::contract::instance_from_custom(&contribution)
+            else {
+                continue;
+            };
+            for decl in instance.skills {
+                let skill = into_skill(decl);
+                if seen.insert(skill.metadata.name.clone()) {
+                    skills.push(skill);
+                }
+            }
+        }
         (owner_of(self.module_id(), &skills), skills)
     }
 }

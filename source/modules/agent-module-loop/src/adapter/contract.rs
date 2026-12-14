@@ -139,6 +139,14 @@ pub struct InstanceContribution {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// 实例贡献给模型的工具声明。
     pub tools: Vec<ToolContribution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// 实例贡献给提示词的技能声明（2026-12 能力统一）。
+    ///
+    /// 此前实例模块能交工具、交不了技能：技能只有"模块级贡献"一条路。真实的
+    /// 缺口很具体——QQ 那类模块带的操作知识（发图/撤回/群管理的踩坑）是**平台
+    /// 语义**，而它只在实例里，于是那些知识只能写进模块仓的 README，进不了
+    /// 模型的提示词。
+    pub skills: Vec<SkillDecl>,
 }
 
 impl InstanceContribution {
@@ -455,6 +463,40 @@ mod tests {
         );
     }
 
+    /// 实例贡献可以交技能了，且**旧载荷（没有 skills 字段）照旧解出空表**。
+    ///
+    /// 兼容方向是单向的：新宿主必须能读旧模块的贡献（部署里外部模块不会
+    /// 跟宿主同时升级），反之不成立。
+    #[test]
+    fn instance_contribution_carries_skills_and_stays_backward_compatible() {
+        let legacy = Contribution::Custom {
+            kind: INSTANCE_KIND.into(),
+            name: "qq".into(),
+            payload: serde_json::json!({
+                "name": "qq",
+                "platform": "qq",
+                "display_name": "QQ",
+                "tools": []
+            }),
+        };
+        let decoded = instance_from_custom(&legacy).expect("旧载荷必须能解");
+        assert!(decoded.skills.is_empty(), "没有 skills 字段 = 没有实例技能");
+
+        let with_skill = InstanceContribution {
+            name: "qq".into(),
+            platform: "qq".into(),
+            display_name: "QQ".into(),
+            capabilities: InstanceCapabilities::default(),
+            config_schema: None,
+            ui: None,
+            session_labels: None,
+            tools: vec![],
+            skills: vec![SkillDecl::new("正文", "qq-transport")],
+        };
+        let round = instance_from_custom(&with_skill.clone().into_custom()).expect("往返");
+        assert_eq!(round, with_skill);
+    }
+
     /// 新旧 DTO 双向转换不掉字段（兼容窗口靠它）。
     #[test]
     fn dto_conversions_are_lossless() {
@@ -507,6 +549,7 @@ mod tests {
             ui: None,
             session_labels: None,
             tools: vec![],
+            skills: vec![],
         };
         let Contribution::Custom { payload, .. } = instance.clone().into_custom() else {
             unreachable!()

@@ -44,6 +44,7 @@ y: 2184
 | --- | --- | --- | --- |
 | **目录发现** | 拉 | `skills.dir` 扫 `skills_dir` / `skills_dirs` | 文件本身（无 owner） |
 | **模块注册** | 推 | 模块在自己的 `mount` 里 | 模块 id |
+| **实例注册** | 拉 | 实例模块的 `InstanceContribution.skills` | 模块 id（按 package 聚合，同名去重） |
 
 - **注册接缝**：`echo_defs::skill::SkillRegistrar`（键
   `echo-agent.host.skill_registrar`，由 `skills.dir` 提供）。
@@ -54,6 +55,10 @@ y: 2184
   （改造前是硬编码清单，关掉模块技能照样在，模型被教一个不存在的工具）。
 - **宿主不再持清单**：`builtin_modules::skill_contributions()` 已删除；新增
   带技能的模块不需要改 Core，只要在自己的 `mount` 里调 `register_markdown`。
+- **与工具同一份声明**（2026-12）：技能正文与工具声明同住
+  `echo-defs::capability`，进程外模块一条 `echo-agent.capability` 贡献能同时
+  交工具和技能；平台实例也能交技能了（`InstanceContribution.skills`）。写法见
+  [模块开发指南](./module-authoring.md)「交能力」。
 - **同 owner 以推为准**：进程外模块经 `Register` 帧（拉）与自己的登记（推）
   同名时，推的那份更晚、更具体，覆盖拉的那份。
 - **降级而非失败**：接缝缺席（宿主没挂 `skills.dir`）时模块只记 warn，

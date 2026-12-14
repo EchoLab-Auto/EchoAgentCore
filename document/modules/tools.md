@@ -29,9 +29,16 @@ link: ["tool-catalog | 内置工具目录"]
 
 | 来源 | 声明方式 | 归属包 | 例子 |
 | --- | --- | --- | --- |
-| 内置工具 | 模块 `BuiltinToolProvider::registry(&ToolsHostCtx)` 声明（`agent-module-tools`）；组合根只**递端口**（实例表 / 工作区根 / 联邦出口 / 配置存储 / 会话查询） | `echo-agent.tools.builtin` | `bash` / `read_file` / `write_file` / `calculator` / `web_search` |
-| 子进程模块工具 | 模块 `Contribution::Custom`（`custom_kind = "echo-agent.tool"`，payload 为工具声明）→ 宿主 `RemoteTool` 转 `Tool` | 模块自报 `package` | 任意外部模块声明的工具（如 `hpc` 包的 18 个） |
+| 内置工具 | 模块实现定义层契约 `ToolSet<ToolsHostCtx>`，在 `mount` 里 `provide_tool_set` 登记；组合根只**递端口**（实例表 / 工作区根 / 联邦出口 / 配置存储 / 会话查询） | `echo-agent.tools.builtin` | `bash` / `read_file` / `write_file` / `calculator` / `web_search` |
+| 子进程模块工具 | 模块 `Contribution::Custom`（`kind = "echo-agent.capability"`，payload 为能力数组）→ 宿主 `RemoteTool` 转 `Tool`。**旧分类 `echo-agent.tool` 照旧解码** | 模块自报 `package` | 任意外部模块声明的工具（如 `hpc` 包的 18 个） |
 | **模块实例声明的工具** | 实例模块 `InstanceContribution.tools` → `ModuleInstance::tool_specs()` → 宿主通用桥 | `ToolContribution.package` | QQ 的 11 个工具（见下） |
+
+三条来源的**声明形状**已经统一（`echo-defs::capability` 的 `ToolDecl` /
+`ToolSpec`）：名字、说明、参数 schema、包标签、超时提示、可见输出。差别只在
+**执行通道**——进程内是 `Arc<dyn Tool>`，进程外按名字 `invoke`，实例按
+`invoke_custom` 路由。为什么执行不统一：三种寻址语义本来就不同，压成一个通用
+invoker 只会让每个调用点多一层判断。写法与兼容窗口见
+[模块开发指南](./module-authoring.md)「交能力」。
 
 #### 实例工具：声明驱动 + 通用桥
 

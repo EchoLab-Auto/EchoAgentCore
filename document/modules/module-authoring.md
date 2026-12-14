@@ -12,7 +12,7 @@ y: 4032
 
 > **状态**：进程外——协议冻结、宿主（inproc/stdio）、模块 SDK、`modules.toml` 装载**全部可用**，工具与实例贡献端到端跑通，安全限额已落地（`[module.limits]` + 入站频率限额 + 可逆停止），**热替换仍在推进**。进程内——注册（`provide` / `require`）、命令域、文本块、事件订阅、**技能注册**（`SkillRegistrar`）均可用；停/再启对多数模块有真实运行效果。
 >
-> **技能贡献的两条路**：进程外模块在 `Register` 帧里上报（宿主拉取）；进程内模块在自己的 `mount` 里经 `SKILL_REGISTRAR` 登记（见「注册技能」）。
+> **能力（工具 / 技能）的两条路**：进程外模块在 `Register` 帧里上报 `echo-agent.capability`（宿主拉取）；进程内模块在自己的 `mount` 里交工具集与技能正文（见「交能力」）。两条路共用一份声明（`echo-defs::capability`）。
 
 > **框架在哪**：`echo-module` / `echo-module-api` / `echo-module-host` / `echo-module-loader` /
 > `echo-module-sdk` / `echo-context` 六件套住在**独立仓库**
@@ -311,6 +311,8 @@ pub fn module(version: &str) -> std::sync::Arc<dyn echo_module::Module> {
 | `with_text_blocks([ModuleTextBlock::new(key, label, order)])` + `with_text_block_content(...)` | 系统提示词文本块 | 提示词组装（按 `order` 排序） |
 | `with_subscriptions(["some.event"])` | 声明订阅的事件名 | 事件总线只投递订阅过的 |
 | `ctx.provide(&KEY, value)`（在 `mount` 里） | 服务键 → 能力 | 其他模块的 `require` |
+| `provide_tool_set::<Ctx, T>(ctx, key)` + `impl ToolSet<Ctx>`（在 `mount` 里） | 工具集（可调用工具） | 宿主的 persona 工具表 |
+| `registrar.register_markdown(owner, &[(正文, 兜底名)])`（在 `mount` 里） | 技能正文 | 提示词组装 |
 
 **文本块**注意两点：`key` 要带模块前缀（去重与覆盖按它算）；`order` 只影响块在提示词里的先后，小的在前。
 
@@ -325,35 +327,125 @@ pub fn module(version: &str) -> std::sync::Arc<dyn echo_module::Module> {
 
 软依赖**照样参与排序**是刻意设计：它表达"有则先于我"。只按硬依赖排会漏掉一大类真实顺序——例如业务模块要把技能交给 `skills.dir`，但"关掉技能目录"不该让业务模块起不来，于是它只能是软依赖；如果软依赖不参与排序，技能模块可能后挂，`mount` 时接缝还没就位，**技能静默丢失**。
 
-### 注册技能（`SkillRegistrar`）
+### 交能力：工具与技能（`echo-defs::capability`）
 
-技能正文跟着模块走，是 2026-11 起的推荐做法。改造前归属写在宿主的硬编码清单里，后果是：`modules.toml` 里 `enabled = false` 的模块，技能照样进提示词——模型被教一个本部署没有的工具。
+模块能给模型两样东西——**工具**（可以调用）和**技能**（可以读的正文）。2026-12
+之前它们是两套写法，现在共用一份声明与同一套生命周期。
+
+| 你要给模型 | 交什么 | 谁立刻收下 |
+| --- | --- | --- |
+| 工具（可调用） | 工具声明 + 执行体 | 进程内：宿主在 persona 装配期调你的 `registry(&cx)`；进程外：宿主按名字 `invoke` |
+| 技能（可读正文） | `SkillDecl`（正文 + 兜底名） | 技能模块立刻解析进提示词 |
+
+#### 进程内模块
+
+两件事各一处，都在 `mount` 里：
 
 ```rust
+// 1) 工具：实现定义层的契约（端口进、工具箱出）
+#[derive(Default)]
+struct MyTools;
+
+impl echo_defs::capability::ToolSet<MyHostCtx> for MyTools {
+    fn registry(&self, cx: &MyHostCtx) -> echo_defs::registry::ToolRegistry {
+        let mut registry = echo_defs::registry::ToolRegistry::new();
+        registry.register(std::sync::Arc::new(MyTool::new(cx.workspace.clone())));
+        // 包标签必须自己打：哪些工具属于这个包是模块的知识
+        for name in registry.names() {
+            registry.set_package(&name, MODULE_ID);
+        }
+        registry
+    }
+}
+
+// 2) 技能：交出正文
 fn mount(mctx: &echo_module::MountContext) -> echo_module::ModuleMountResult {
     let Some(ctx) = mctx.context() else { return Ok(Vec::new()) };
-    // 软依赖：没挂 skills.dir 时只少一段提示词，业务功能不受影响
-    let Some(registrar) = ctx.service(&echo_defs::skill::SKILL_REGISTRAR) else {
-        tracing::warn!(module = MODULE_ID, "技能注册接缝缺席");
-        return Ok(Vec::new());
-    };
-    registrar
-        .register_markdown(MODULE_ID, &[(SKILL_MARKDOWN, "my-skill")])
-        .map_err(|e| echo_module::ModuleMountError::Mount(e))?;
-    Ok(vec![echo_defs::Disposer::from_fn(move || {
-        registrar.unregister(MODULE_ID);
-    })])
+    let mut disposers = Vec::new();
+
+    // 工具集：键名约定 `echo-agent.toolset.<短名>`
+    disposers.push(echo_defs::capability::provide_tool_set::<MyHostCtx, MyTools>(
+        ctx, "echo-agent.toolset.my-module",
+    ).map_err(echo_module::ModuleMountError::Mount)?);
+
+    // 技能：软依赖（没挂 skills.dir 时只少一段提示词）
+    if let Some(registrar) = ctx.service(&echo_defs::skill::SKILL_REGISTRAR) {
+        registrar
+            .register_markdown(MODULE_ID, &[(SKILL_MARKDOWN, "my-skill")])
+            .map_err(echo_module::ModuleMountError::Mount)?;
+    }
+    Ok(disposers)
 }
 ```
 
-要点：
+`MyHostCtx` 是**你自己**定义端口结构体（`workspace` / `config_store` / 会话查询…
+宿主按需递）。定义层不认识它——这正是不把 `ToolSet` 做成"一个全局 ctx"的原因：
+每个模块需要的端口不一样，硬统一只会逼所有模块依赖最大的那个。
 
-- **只交正文，不交结构体**：`Skill ∈ echo-defs` 的 frontmatter 解析归技能模块，注册方不必依赖解析器，也不会出现两份格式规则；
-- **`owner` 用模块 id**：技能表按 `owner` 整体替换，卸载时整批撤销；
-- **反向成立**：模块被禁用/卸载时技能一起消失，这正是这条接缝存在的理由；
-- **降级而非失败**：接缝缺席只 warn（配 `optional_requires` 声明它），登记失败也不该让整个模块起不来——功能还在，缺的只是提示词里那段规则。
+#### 进程外模块
 
-同一份规则对**文本块**同样适用：文本块的 `with_text_block_content` 回调在模块未挂载时自然不产出内容，因此不需要额外的撤销逻辑。
+一条 `Contribution::Custom` 装**全部**能力，分类名 `echo-agent.capability`：
+
+```rust
+use echo_defs::capability::{CapabilityDecl, SkillDecl, ToolDecl};
+
+let contribution = Contribution::Custom {
+    kind: "echo-agent.capability".into(),   // echo_defs::capability::CAPABILITY_KIND
+    name: "my_first_tool".into(),
+    payload: echo_defs::capability::encode(&[
+        CapabilityDecl::Tool(
+            ToolDecl::new("my_first_tool", "示例工具")
+                .with_parameters(serde_json::json!({"type": "object"}))
+                .with_package("my-package")
+                .with_timeout_hint(30),
+        ),
+        CapabilityDecl::Skill(SkillDecl::new(SKILL_MARKDOWN, "my-skill")),
+    ]),
+};
+```
+
+执行按名字寻址：宿主调你的 `invoke("my_first_tool", args, ctx)`。**别自己定义
+一份 DTO**——DTO 与分类名都在定义层（`echo-defs`），模块只要依赖它就行。
+
+#### 兼容窗口（旧分类仍有效）
+
+| 分类 | 状态 |
+| --- | --- |
+| `echo-agent.capability` | 新代码用它（一个贡献装全部能力） |
+| `echo-agent.tool` | 过渡期保留：一条工具声明 |
+| `echo-agent.skill` | 过渡期保留：一条技能声明 |
+
+宿主侧只有一个解码入口（`decls_from_custom`），三种分类都认——所以已有模块
+不改也能继续工作。**坏载荷不会静默消失**：解析失败会带模块 id 记 warn 并跳过
+那一条贡献，其余能力照常生效。
+
+#### 实例模块
+
+实例能交工具，也能交技能（2026-12 起）：
+
+```rust
+InstanceContribution {
+    // …
+    tools: vec![/* ToolContribution */],
+    skills: vec![SkillDecl::new(QQ_SKILL_MARKDOWN, "qq-transport")],
+}
+```
+
+同一模块的多个实例是各自独立的进程，会各报一份同样的技能——宿主按**技能名
+去重**，归属仍按 package 聚合，所以实例重启不会让技能表抖动。
+
+#### 三条纪律
+
+- **只统一声明，不统一执行**：进程内是 `Arc<dyn Tool>`、进程外按名字 `invoke`、
+  实例按 `invoke_custom` 路由。三种寻址本来就不同，压成一个"通用 invoker"只会
+  让每个调用点多一层判断。
+- **`owner` 是生存期的单位**：技能按 `owner` 整体替换、工具集的键随卸载撤销。
+  模块被禁用，工具和技能一起消失——这正是这两条接缝存在的理由。
+- **降级而非失败**：技能接缝缺席只 warn（配 `optional_requires`）；工具集登记
+  失败才让挂载失败（那是模块的主功能，缺了它模块没有意义）。
+
+同一份规则对**文本块**同样适用：`with_text_block_content` 的回调在模块未挂载时
+自然不产出内容，因此不需要额外的撤销逻辑。
 
 ### 依赖方向纪律
 
