@@ -1,6 +1,6 @@
 //! # 远程工具适配（`echo-module-adapter`）
 //!
-//! 把模块的工具贡献（[`ToolContribution`]）桥接为宿主侧
+//! 把模块的工具声明（[`ToolDecl`]）桥接为宿主侧
 //! [`echo_defs::tool::Tool`]——无论模块是 inproc 还是子进程，经此适配后
 //! 的用法与内置工具完全一致（注册进 `ToolRegistry` 即可被模型调用）。
 //!
@@ -28,20 +28,19 @@ use serde_json::Value;
 
 use echo_defs::tool::{Tool, ToolError, ToolResult};
 
-use crate::adapter::contract::ToolContribution;
-use echo_defs::capability::CapabilityDecl;
+use echo_defs::capability::{CapabilityDecl, ToolDecl};
 use echo_module_host::api::{InvokeContext, InvokeOutcome};
 use echo_module_host::ModuleHandle;
 
 /// 模块工具在宿主侧的 `Tool` 模块实例。
 pub struct RemoteTool {
     handle: ModuleHandle,
-    contribution: ToolContribution,
+    contribution: ToolDecl,
 }
 
 impl RemoteTool {
     /// 以已启动的模块句柄 + 工具贡献构造模块实例。
-    pub fn new(handle: ModuleHandle, contribution: ToolContribution) -> Self {
+    pub fn new(handle: ModuleHandle, contribution: ToolDecl) -> Self {
         Self {
             handle,
             contribution,
@@ -189,10 +188,9 @@ impl ModuleHandleTools for ModuleHandle {
         self.capabilities()
             .into_iter()
             .filter_map(|decl| match decl {
-                CapabilityDecl::Tool(tool) => Some(Arc::new(RemoteTool::new(
-                    self.clone(),
-                    ToolContribution::from(tool),
-                ))),
+                CapabilityDecl::Tool(tool) => {
+                    Some(Arc::new(RemoteTool::new(self.clone(), tool)))
+                }
                 CapabilityDecl::Skill(_) => None,
             })
             .collect()
@@ -202,7 +200,6 @@ impl ModuleHandleTools for ModuleHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::contract::tool_from_custom;
     use echo_module_host::api::{ModuleToHost, Register, Welcome, PROTOCOL_NAME, PROTOCOL_VERSION};
     use echo_module_host::inproc::{InprocIo, InprocModule, InprocTransport};
     use echo_module_host::ModuleSpec;
@@ -233,16 +230,13 @@ mod tests {
                             let _ = io
                                 .send(ModuleToHost::Register(Register {
                                     manifest: None,
-                                    contributions: vec![ToolContribution {
-                                        name: "add".into(),
-                                        description: "两数之和".into(),
-                                        parameters: json!({"type": "object"}),
-                                        category: "module".into(),
-                                        timeout_hint_secs: Some(5),
-                                        package: None,
-                                        visible_reply: false,
-                                    }
-                                    .into_custom()],
+                                    contributions: vec![crate::adapter::contract::capability_contribution(&[
+                                        CapabilityDecl::Tool(
+                                            ToolDecl::new("add", "两数之和")
+                                                .with_parameters(json!({"type": "object"}))
+                                                .with_timeout_hint(5),
+                                        ),
+                                    ])],
                                 }))
                                 .await;
                             let _ = io.send(ModuleToHost::Ready).await;
@@ -279,6 +273,19 @@ mod tests {
                 }
             })
         }
+    }
+
+    /// 取句柄上报的第一个工具声明（测试里造变体用的基座）。
+    fn first_tool_decl(handle: &ModuleHandle) -> ToolDecl {
+        use crate::adapter::capabilities::ModuleHandleCapabilities;
+        handle
+            .capabilities()
+            .into_iter()
+            .find_map(|decl| match decl {
+                CapabilityDecl::Tool(tool) => Some(tool),
+                CapabilityDecl::Skill(_) => None,
+            })
+            .expect("expected tool capability")
     }
 
     async fn start_handle() -> ModuleHandle {
@@ -318,9 +325,7 @@ mod tests {
     async fn remote_tool_maps_module_error() {
         let handle = start_handle().await;
         // 直接造一个指向不存在贡献的模块实例：错误码应透传进 message。
-        let contributions = handle.contributions();
-        let mut tc = tool_from_custom(&contributions.into_iter().next().unwrap())
-            .expect("expected tool contribution");
+        let mut tc = first_tool_decl(&handle);
         tc.name = "missing".into();
         let tool = RemoteTool::new(handle.clone(), tc);
         let err = tool.execute(json!({})).await.expect_err("error");
@@ -332,9 +337,7 @@ mod tests {
     #[tokio::test]
     async fn context_keys_are_split_from_payload() {
         let handle = start_handle().await;
-        let tc = tool_from_custom(&handle.contributions().into_iter().next().unwrap())
-            .expect("expected tool contribution");
-        let mut tc = tc;
+        let mut tc = first_tool_decl(&handle);
         tc.name = "ctx".into();
         let tool = RemoteTool::new(handle.clone(), tc);
         // __session_id 应进 ctx 且不残留在 payload（模块将回显 session）。

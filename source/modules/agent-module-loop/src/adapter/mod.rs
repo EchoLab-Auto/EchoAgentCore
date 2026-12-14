@@ -8,7 +8,7 @@ pub mod tool;
 
 pub use contract::{
     capability_contribution, decls_from_custom, IncomingMessage, InstanceCapabilities,
-    InstanceContribution, SkillContribution, ToolContribution, CAPABILITY_KIND,
+    InstanceContribution, CAPABILITY_KIND,
 };
 pub use echo_defs::capability::{
     Capability, CapabilityDecl, CapabilityRegistrar, SkillDecl, ToolDecl, CAPABILITY_REGISTRAR,

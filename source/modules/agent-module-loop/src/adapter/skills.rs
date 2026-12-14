@@ -1,6 +1,6 @@
 //! # 模块技能贡献适配
 //!
-//! 把模块的 [`SkillContribution`]（`Custom{kind: "echo-agent.skill"}`）桥接
+//! 把模块的技能声明（[`SkillDecl`]）桥接
 //! 为宿主侧 [`echo_defs::skill::Skill`]，交给技能表按 `owner` 注册。
 //!
 //! ## 与工具适配的分工
@@ -14,13 +14,12 @@
 //!
 //! 技能表要能回答「这批技能是谁带来的」，才能在模块卸载 / 热替换 / 被禁用
 //! 时把对应的一批撤掉（`SkillRegistry::set_contributed` 的替换语义）。
-//! 模块 id 是唯一稳定的归属标识；`SkillContribution::package` 另作**门控**
+//! 模块 id 是唯一稳定的归属标识；`SkillDecl::package` 另作**门控**
 //! 标签用（跨类型的包聚合），两者不同层，别混。
 
 use echo_defs::skill::Skill;
 use echo_module_host::ModuleHandle;
 
-use crate::adapter::contract::SkillContribution;
 use echo_defs::capability::{CapabilityDecl, SkillDecl};
 
 /// 模块句柄的技能视图（扩展 trait，理由同 [`crate::adapter::ModuleHandleTools`]：
@@ -106,7 +105,7 @@ fn owner_of(module_id: &str, skills: &[Skill]) -> String {
     }
 }
 
-/// `SkillContribution` → 宿主技能。
+/// [`SkillDecl`] → 宿主技能。
 ///
 /// ## 谁是权威
 ///
@@ -150,7 +149,7 @@ mod tests {
 
     #[test]
     fn decodes_skill_contribution_and_parses_body() {
-        let contribution = SkillContribution {
+        let decl = SkillDecl {
             name: "qq-transport".into(),
             description: "QQ 消息收发".into(),
             keywords: vec!["qq".into()],
@@ -159,11 +158,9 @@ mod tests {
             category: "qq".into(),
             package: Some("echo-agent.instance.qq".into()),
             body: "---\nname: qq-transport\ndescription: 从正文覆盖\nkeywords: [qq, 消息]\n---\n# 正文\n".into(),
-        }
-        .into_custom();
+        };
 
-        let decoded = crate::adapter::contract::skill_from_custom(&contribution).expect("skill kind");
-        let skill = into_skill(decoded.into());
+        let skill = into_skill(decl);
         // 正文里的 frontmatter 是权威：DTO 上的 name 只做兜底
         assert_eq!(skill.metadata.name, "qq-transport");
         assert_eq!(skill.metadata.description, "从正文覆盖");
@@ -176,7 +173,7 @@ mod tests {
 
     #[test]
     fn bare_body_without_frontmatter_uses_dto_fields() {
-        let dto = SkillContribution {
+        let decl = SkillDecl {
             name: "plain".into(),
             description: "无 frontmatter".into(),
             keywords: vec!["k".into()],
@@ -186,7 +183,7 @@ mod tests {
             package: None,
             body: "只有正文。".into(),
         };
-        let skill = into_skill(dto.into());
+        let skill = into_skill(decl);
         assert_eq!(skill.metadata.name, "plain");
         assert_eq!(skill.instructions, "只有正文。");
     }

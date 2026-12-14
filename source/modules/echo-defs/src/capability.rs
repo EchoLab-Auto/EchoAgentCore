@@ -31,11 +31,16 @@
 //! 已经拿到全部收益：面板按包启停、persona 门控、模型可见的工具表，读的都是
 //! 声明。
 //!
-//! ## 兼容
+//! ## 旧分类已删除（2026-12）
 //!
-//! 旧分类（[`TOOL_KIND`] / [`SKILL_KIND`]）在过渡期照旧解码，见
-//! [`decode_legacy`]。新模块请发 [`CAPABILITY_KIND`]——一次登记同时给出工具与
-//! 技能，且不必自己造 DTO。
+//! 过渡期曾并行支持 `echo-agent.tool` / `echo-agent.skill` 两条旧分类。它们与
+//! 本文的声明**字段完全相同**，只是"一条贡献装一个工具"，于是同一件事有两套
+//! 线上形状——这正是本模块要消灭的东西。
+//!
+//! 现在只剩 [`CAPABILITY_KIND`]。仍在发旧分类的模块，其能力会被**忽略**，
+//! 但不会静默：宿主侧用 [`deprecated_kind_hint`] 认得出这两个字面量并记 warn
+//! 点名模块——"工具突然不见了"是这类版本错配唯一的外部表现，必须让它出现在
+//! 日志里。
 
 use std::sync::Arc;
 
@@ -51,16 +56,33 @@ use crate::tool::Tool;
 /// 载荷形状见 [`encode`]：`{"capabilities": [ {"capability": "tool", …}, … ]}`。
 pub const CAPABILITY_KIND: &str = "echo-agent.capability";
 
-/// 旧分类：一条工具声明。
-///
-/// **过渡期保留**：已有外部模块（MCP 客户端模块、QQ 适配器等）仍按它上报。
-/// 新代码用 [`CAPABILITY_KIND`]，一个贡献装全部能力。
-pub const TOOL_KIND: &str = "echo-agent.tool";
+/// 已删除的旧分类字面量：一条贡献装一个工具（见 [`deprecated_kind_hint`]）。
+const LEGACY_TOOL_KIND: &str = "echo-agent.tool";
 
-/// 旧分类：一条技能声明。
+/// 已删除的旧分类字面量：一条贡献装一个技能（见 [`deprecated_kind_hint`]）。
+const LEGACY_SKILL_KIND: &str = "echo-agent.skill";
+
+/// 认出**已删除**的旧分类，返回给运维看的一句话。
 ///
-/// 同 [`TOOL_KIND`]：过渡期保留，新代码用 [`CAPABILITY_KIND`]。
-pub const SKILL_KIND: &str = "echo-agent.skill";
+/// 保留这两个字面量、却不解析它们，是刻意的取舍：删掉解码逻辑是"不再支持"，
+/// 而连字面量都删掉会让版本错配变成**完全静默**的故障——旧模块照常握手成功、
+/// 贡献被当作无关载荷丢掉、工具表里少几条，没有任何一条日志指向原因。
+///
+/// 调用方（宿主的能力读取面）在遇到不是能力分类的贡献时问一句这里，命中就记
+/// warn 并点名模块。这是这类故障唯一可观测的出口。
+pub fn deprecated_kind_hint(kind: &str) -> Option<&'static str> {
+    match kind {
+        LEGACY_TOOL_KIND => Some(
+            "模块仍在用已删除的旧分类 `echo-agent.tool`，它的工具不会被注册。\
+             请把该模块升级到 `echo-agent.capability`（一个贡献装全部能力）。",
+        ),
+        LEGACY_SKILL_KIND => Some(
+            "模块仍在用已删除的旧分类 `echo-agent.skill`，它的技能不会进提示词。\
+             请把该模块升级到 `echo-agent.capability`（一个贡献装全部能力）。",
+        ),
+        _ => None,
+    }
+}
 
 /// 工具展示分类的缺省值（面板「模块」分组）。
 ///
@@ -480,30 +502,6 @@ pub fn decode(payload: &Value) -> Result<Vec<CapabilityDecl>, String> {
         .collect()
 }
 
-/// 解一条**旧分类**载荷（[`TOOL_KIND`] / [`SKILL_KIND`]）。
-///
-/// 旧载荷是"一条声明 = 一个贡献"，形状与 [`CapabilityDecl`] 的内层一致，只是
-/// 没有 `capability` 判别键——所以这里按 `kind` 补上再交给 [`decode`]。
-///
-/// 过渡期用。旧分类不受 [`CAPABILITY_KIND`] 的"一贡献多能力"影响：一个贡献
-/// 只解一条。
-pub fn decode_legacy(kind: &str, payload: &Value) -> Option<CapabilityDecl> {
-    let item = match kind {
-        TOOL_KIND => {
-            let mut object = payload.as_object()?.clone();
-            object.insert("capability".into(), Value::String("tool".into()));
-            Value::Object(object)
-        }
-        SKILL_KIND => {
-            let mut object = payload.as_object()?.clone();
-            object.insert("capability".into(), Value::String("skill".into()));
-            Value::Object(object)
-        }
-        _ => return None,
-    };
-    serde_json::from_value(item).ok()
-}
-
 /// 错误信息里引用载荷时的截断（避免把整个 schema 塞进日志）。
 fn truncate(value: &Value) -> String {
     let text = value.to_string();
@@ -533,6 +531,7 @@ impl CapabilityDecl {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -551,56 +550,38 @@ mod tests {
         assert_eq!(decode(&payload).unwrap(), decls);
     }
 
-    /// 旧工具载荷必须能被新 DTO 直接吃下——这是兼容窗口的地基。
+    /// 旧分类的字面量仍被**认得**（虽然不再解析）——版本错配必须留一条日志。
+    ///
+    /// 这条守的是可观测性，不是兼容性：删掉解码是"不再支持"，而连字面量都
+    /// 删掉会让旧模块的工具静默消失，日志里一个字都没有。
     #[test]
-    fn tool_decl_matches_legacy_payload_shape() {
+    fn deleted_kinds_are_still_recognisable_for_the_warning_path() {
+        let tool_hint = deprecated_kind_hint("echo-agent.tool").expect("旧工具分类必须认得");
+        assert!(tool_hint.contains("echo-agent.capability"), "{tool_hint}");
+        assert!(tool_hint.contains("工具"), "{tool_hint}");
+
+        let skill_hint = deprecated_kind_hint("echo-agent.skill").expect("旧技能分类必须认得");
+        assert!(skill_hint.contains("echo-agent.capability"), "{skill_hint}");
+        assert!(skill_hint.contains("技能"), "{skill_hint}");
+
+        assert!(deprecated_kind_hint(CAPABILITY_KIND).is_none());
+        assert!(deprecated_kind_hint("echo-agent.instance").is_none());
+    }
+
+    /// 旧分类的载荷**不再**被解出能力——这是"删除"的含义。
+    ///
+    /// 旧载荷的字段与 `ToolDecl` 完全相同，只差 `capability` 判别键。这条不是在
+    /// 测解析失败，而是在钉死决策：不再有第二条解码路径。
+    #[test]
+    fn deleted_kinds_are_not_decoded_as_capabilities() {
         let legacy = serde_json::json!({
             "name": "send_private_msg",
             "description": "发私聊",
-            "parameters": {"type": "object"},
-            "category": "module",
-            "package": "qq",
-            "timeout_hint_secs": 20,
-            "visible_reply": true
+            "parameters": {"type": "object"}
         });
-        assert_eq!(
-            decode_legacy(TOOL_KIND, &legacy),
-            Some(CapabilityDecl::Tool(ToolDecl {
-                name: "send_private_msg".into(),
-                description: "发私聊".into(),
-                parameters: serde_json::json!({"type": "object"}),
-                category: "module".into(),
-                package: Some("qq".into()),
-                timeout_hint_secs: Some(20),
-                visible_reply: true,
-            }))
-        );
-    }
-
-    /// 旧技能载荷逐字段落进新声明（含冗余镜像字段——它们在正文没写
-    /// frontmatter 时补位，丢了就是行为回退）。
-    #[test]
-    fn skill_decl_matches_legacy_payload_shape() {
-        let legacy = serde_json::json!({
-            "name": "prodoc-format",
-            "description": "文档格式",
-            "keywords": ["prodoc", "文档"],
-            "always": true,
-            "system": false,
-            "category": "doc",
-            "package": "echo-agent.prodoc",
-            "body": "正文"
-        });
-        assert_eq!(
-            decode_legacy(SKILL_KIND, &legacy),
-            Some(CapabilityDecl::Skill(
-                SkillDecl::new("正文", "prodoc-format")
-                    .with_description("文档格式")
-                    .with_keywords(["prodoc", "文档"])
-                    .with_category("doc")
-                    .with_package("echo-agent.prodoc")
-                    .always()
-            ))
+        assert!(
+            decode(&legacy).is_err(),
+            "旧载荷不能经由统一入口变成能力声明"
         );
     }
 
@@ -623,15 +604,13 @@ mod tests {
         assert!(!tool.visible_reply);
     }
 
-    #[test]
-    fn unknown_kind_is_not_claimed() {
-        assert!(decode_legacy("echo-agent.instance", &serde_json::json!({})).is_none());
-    }
-
     /// 空能力集是合法的（模块声明了分类但这一轮没有能力）。
     #[test]
     fn empty_capability_list_is_valid() {
-        assert_eq!(decode(&serde_json::json!({"capabilities": []})).unwrap(), vec![]);
+        assert_eq!(
+            decode(&serde_json::json!({"capabilities": []})).unwrap(),
+            vec![]
+        );
     }
 
     /// 坏声明要报错，但错误文本不能把整个 schema 抖出来。
@@ -641,6 +620,13 @@ mod tests {
         let error = decode(&payload).unwrap_err();
         assert!(error.contains("能力声明不合法"), "{error}");
         assert!(error.chars().count() < 400, "错误信息过长：{error}");
+    }
+
+    /// 未知判别键是错误，不是"跳过"——跳过会让拼错的模块静默失去能力。
+    #[test]
+    fn unknown_capability_tag_is_an_error() {
+        let payload = serde_json::json!({"capabilities": [{"capability": "sill"}]});
+        assert!(decode(&payload).is_err());
     }
 
     /// 实现型工具的伴生声明与 trait 自己的回答一致（消费侧只读声明）。

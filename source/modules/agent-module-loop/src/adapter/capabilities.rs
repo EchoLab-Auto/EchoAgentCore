@@ -4,23 +4,27 @@
 //! 独立的路：
 //!
 //! ```text
-//! tools_of()            → tool_from_custom()  → RemoteTool
-//! skills_of()           → skill_from_custom() → Skill
+//! tools_of()   → filter(Tool)  → RemoteTool
+//! skills_of()  → filter(Skill) → Skill
 //! ```
 //!
-//! 两条路各自认一个分类，于是「一个模块同时给工具和技能」必须发两条贡献，
-//! 且新增能力种类就得再加一条路。现在两者都是 [`capabilities`] 的投影：
-//! 模块发一条 [`CAPABILITY_KIND`] 贡献（内含任意条工具与技能声明），两条路
-//! 各自筛自己要的那一半。
+//! 两者都是 [`capabilities`] 的投影：模块发一条 [`CAPABILITY_KIND`] 贡献
+//! （内含任意条工具与技能声明），两条路各自筛自己要的那一半。此前它们各认
+//! 一个分类、各有一条解码函数——新增一类能力就要再加一条路。
 //!
 //! [`capabilities`]: ModuleHandleCapabilities::capabilities
 //! [`CAPABILITY_KIND`]: echo_defs::capability::CAPABILITY_KIND
 //!
-//! ## 坏载荷的处置
+//! ## 坏载荷与旧分类的处置
 //!
 //! 解析失败的贡献**跳过并 warn**，不让一个模块的坏声明把整张能力表清空；
 //! 但也不静默——`module` 与原始错误都进日志，因为"某个模块的工具突然消失"
 //! 是这类故障唯一的外部表现。
+//!
+//! **已删除的旧分类**（`echo-agent.tool` / `echo-agent.skill`）走同一条 warn：
+//! 删除解码是"不再支持"，但如果连认都认不出来，版本错配就会变成完全静默的
+//! 故障——旧模块握手成功、贡献被当成无关载荷丢掉、工具表少几条，日志里没有
+//! 一个字指向原因。这里的 [`deprecated_kind_hint`] 就是为了让它开口说话。
 
 use echo_defs::capability::CapabilityDecl;
 use echo_module_host::ModuleHandle;
@@ -41,8 +45,22 @@ impl ModuleHandleCapabilities for ModuleHandle {
         let mut out = Vec::new();
         for contribution in self.contributions() {
             match decls_from_custom(&contribution) {
-                // 不是能力贡献：实例 / 命令 / 文本块都走这条，静默跳过。
-                None => {}
+                // 不是能力贡献：实例 / 命令 / 文本块都走这条，静默跳过——
+                // **但已删除的旧分类例外**：它不是"无关载荷"，是版本错配。
+                None => {
+                    if let echo_module_host::api::Contribution::Custom { kind, name, .. } =
+                        &contribution
+                    {
+                        if let Some(hint) = echo_defs::capability::deprecated_kind_hint(kind) {
+                            tracing::warn!(
+                                module = %self.module_id(),
+                                %kind,
+                                capability = %name,
+                                "{hint}"
+                            );
+                        }
+                    }
+                }
                 Some(Ok(decls)) => out.extend(decls),
                 Some(Err(error)) => {
                     tracing::warn!(
@@ -156,24 +174,27 @@ mod tests {
         );
     }
 
-    /// 旧分类仍然被认（兼容窗口在这一层生效于两条投影）。
+    /// **删除的验收**：发旧分类的模块不再产出任何能力。
+    ///
+    /// 这正是升级前必须先把模块升级过来的原因——宿主看到的是"能力凭空消失"，
+    /// 唯一的提示是那条 warn（由 `deprecated_kind_hint` 给出）。
     #[tokio::test]
-    async fn legacy_tool_contribution_is_still_a_capability() {
-        use crate::adapter::contract::ToolContribution;
-        let handle = start_handle(vec![ToolContribution {
+    async fn deleted_legacy_kind_no_longer_yields_capabilities() {
+        let handle = start_handle(vec![Contribution::Custom {
+            kind: "echo-agent.tool".into(),
             name: "sum".into(),
-            description: "求和".into(),
-            parameters: json!({"type": "object"}),
-            category: "module".into(),
-            timeout_hint_secs: None,
-            package: None,
-            visible_reply: false,
-        }
-        .into_custom()])
+            payload: json!({
+                "name": "sum",
+                "description": "求和",
+                "parameters": {"type": "object"}
+            }),
+        }])
         .await;
-        let capabilities = handle.capabilities();
-        assert_eq!(capabilities.len(), 1);
-        assert_eq!(capabilities[0].as_tool().map(|t| t.name.as_str()), Some("sum"));
+        assert!(
+            handle.capabilities().is_empty(),
+            "旧分类必须已停止产出能力：{:?}",
+            handle.capabilities()
+        );
     }
 
     /// 非能力贡献（实例）不产出任何声明——不能把它们的载荷当工具解。
