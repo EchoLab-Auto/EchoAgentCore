@@ -43,6 +43,7 @@ use echo_context::ServiceKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::registry::ToolRegistry;
 use crate::tool::Tool;
 
 /// 统一能力分类：一个 `Contribution::Custom` 装该模块的**全部**能力。
@@ -370,6 +371,77 @@ pub trait CapabilityRegistrar: Send + Sync {
 /// 与 [`CapabilityRegistrar`] 同住定义层：两侧都引用这一个常量。
 pub static CAPABILITY_REGISTRAR: ServiceKey<Arc<dyn CapabilityRegistrar>> =
     ServiceKey::new("echo-agent.host.capability_registrar");
+
+// ── 进程内工具集：同一套"交出来"的纪律 ──────────────────────────────────
+
+/// 进程内工具集：端口进，配好的工具箱出。
+///
+/// ## 为什么还需要它（已经有了 registrar）
+///
+/// 进程外模块的工具执行在**它自己的进程**里，宿主只需要一份声明（按名字
+/// `invoke` 就行）。进程内模块不一样：工具的执行体就在同一地址空间，宿主必须
+/// 真的拿到 `Arc<dyn Tool>`。
+///
+/// 而内置工具集的构造依赖 **persona 级端口**（实例表 / 工作区根 / 配置存储 /
+/// 联邦出口 / Shell 句柄），这些端口在模块 `mount` 期还不存在——`mount` 是
+/// 进程级，persona 是运行期。所以进程内模块交出的是**构造契约**（本 trait），
+/// 宿主在 persona 装配期调用它并递上端口。
+///
+/// ## 与技能侧的关系
+///
+/// | 进程内模块交出 | 形态 | 谁调用 |
+/// | --- | --- | --- |
+/// | 技能正文 | 数据（`SkillDecl`） | registrar 立即收下 |
+/// | 工具集 | 契约（`ToolSet<Ctx>`） | 宿主人格装配时 `registry(&cx)` |
+///
+/// 两者都在**模块的 `mount`** 里交出去，都由 `owner` 归属、都随卸载撤销——
+/// 这是"统一"的实际含义。形状不同是因为一个能立刻收下、一个必须等到有端口。
+pub trait ToolSet<Ctx>: Send + Sync {
+    /// 用宿主递来的端口造一份工具注册表。
+    ///
+    /// 实现方**自己**给工具打包标签（`ToolRegistry::set_package`）：哪些工具
+    /// 属于这个包是模块的知识，宿主不该持清单。
+    fn registry(&self, cx: &Ctx) -> ToolRegistry;
+}
+
+/// 工具集的服务键。`name` 用完整键名（约定 `echo-agent.toolset.<短名>`）。
+///
+/// 键必须由**模块和宿主编译期共享的同一个常量**生成，所以 `name` 是
+/// `&'static str`：接口名属于静态契约，不属于运行期数据。
+pub fn tool_set_key<Ctx>(name: &'static str) -> ServiceKey<Arc<dyn ToolSet<Ctx>>> {
+    ServiceKey::new(name)
+}
+
+/// 登记一份工具集（模块 `mount` 里一行）。
+///
+/// 返回的 [`Disposer`](crate::Disposer) 交给 mounts 的清理列表：模块卸载时
+/// 键被撤掉，宿主的解析随之返回 `None`——与技能侧 `unregister` 同一个生存期
+/// 纪律。
+pub fn provide_tool_set<Ctx, T>(
+    ctx: &Arc<echo_context::Ctx>,
+    name: &'static str,
+) -> Result<crate::Disposer, String>
+where
+    Ctx: 'static,
+    T: ToolSet<Ctx> + Default + 'static,
+{
+    ctx.provide(
+        &tool_set_key::<Ctx>(name),
+        Arc::new(T::default()) as Arc<dyn ToolSet<Ctx>>,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// 解析一份工具集；`None` = 模块未挂载（禁用了 / 还没挂上）。
+///
+/// 调用方的降级口径由它自己决定：宿主当前的做法是**直接构造同一实现**
+/// （`make_agent` 早于模块挂载，这条路径必须能用）。
+pub fn resolve_tool_set<Ctx: 'static>(
+    ctx: &echo_context::Ctx,
+    name: &'static str,
+) -> Option<Arc<dyn ToolSet<Ctx>>> {
+    ctx.service(&tool_set_key::<Ctx>(name))
+}
 
 /// `Custom.payload` 的键：能力数组。
 pub const PAYLOAD_CAPABILITIES: &str = "capabilities";

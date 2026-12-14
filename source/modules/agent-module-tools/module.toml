@@ -32,4 +32,4 @@ requires = [
 ]
 
 # shell 模块的 requires 引用这个键：工具集是 shell 工具的前提。
-provides = ["tools.builtin"]
+provides = ["echo-agent.toolset.tools"]

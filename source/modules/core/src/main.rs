@@ -898,6 +898,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         if let Some(first) = provider_cfg.api_profiles.first() {
             provider_cfg.provider = first.provider.clone();
             provider_cfg.model = first.model.clone();
+            // 清单也一起抄：顶层默认与这条 profile 从此是同一份配置的两种
+            // 视角，设置页在"默认配置"一档也要看得到模型下拉。
+            provider_cfg.models = first.models.clone();
             provider_cfg.base_url = first.base_url.clone();
             provider_cfg.api_key = first.api_key.clone();
             base_profile_key = first.name.clone();
@@ -1426,7 +1429,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 // 每个 persona 独立的工具注册表（启动期一次性组装）。
                 //
                 // 工具表：**实现全在模块里**（`agent-module-tools` 的
-                // `BuiltinToolProvider`）。服务表里有 provider 就用它（模块已
+                // `ToolSet<ToolsHostCtx>`）。服务表里有它就解析出来用它（模块已
                 // 挂载），否则直接构造同一实现（`core_agent` 早于模块挂载——
                 // 唯一无服务表路径，见 `tools_builtin` 模块文档）。
                 //
@@ -1444,10 +1447,15 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                     factory_federation.invoker.clone(),
                     factory_shell_handle.clone(),
                     Some(factory_session_queries.clone()),
-                    agent_module_loop::tool::builtin::resolve_provider(&tool_ctx),
-                    // Shell 工具由 shell 模块造（2026-11 拆出的独立模块）：
-                    // 未挂载 = 这个 persona 没有 `bash-*` 工具，正是想要的效果。
-                    agent_module_loop::tool::builtin::resolve_shell_provider(&tool_ctx),
+                    // 两处解析走同一套键（2026-12 能力统一）：定义层的
+                    // `ToolSet<Ctx>` 契约 + `echo-agent.toolset.<短名>` 键。
+                    // 未挂载 = 这个 persona 没有对应工具，正是想要的效果。
+                    echo_defs::capability::resolve_tool_set::<
+                        agent_module_tools::ToolsHostCtx,
+                    >(&tool_ctx, agent_module_tools::SERVICE_KEY),
+                    echo_defs::capability::resolve_tool_set::<
+                        agent_module_shell::ShellHostCtx,
+                    >(&tool_ctx, agent_module_shell::SERVICE_KEY),
                     // 外发文件闸门（`share_file`）：与模块实例的 `send_file`
                     // 同一份名单——配置目录与常见凭据目录禁止整文件外发。
                     sensitive_dirs2.clone(),

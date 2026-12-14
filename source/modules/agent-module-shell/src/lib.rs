@@ -18,7 +18,8 @@
 //!
 //! ## 服务键与端口
 //!
-//! `mount` 时把 [`ShellToolProvider`] provide 到 [`SERVICE_KEY`]，组合根在
+//! `mount` 时把 [`ShellTools`]（实现定义层 `ToolSet<ShellHostCtx>`）登记到
+//! [`SERVICE_KEY`]，组合根在
 //! 建每个 agent 的工具表时解析它（与 `tools.builtin` 同款：**模块的工具由
 //! 模块自己造**，宿主只给端口——这里是 [`ShellHostCtx`] 的两个字段）。
 //!
@@ -47,9 +48,6 @@ pub mod tools;
 /// 模块 id（`modules.toml` / Panel 模块清单同一口径）。
 pub const MODULE_ID: &str = "echo-agent.shell";
 
-/// 服务键：Shell 工具集的构造器（`Arc<dyn ShellToolProvider>`）。
-pub const SERVICE_KEY: &str = "shell";
-
 /// 宿主要塞给工具箱的**端口**（都是"运行时才知道"的东西）。
 pub struct ShellHostCtx {
     /// Shell 会话管理器句柄（`agent-module-shell`）。
@@ -58,20 +56,18 @@ pub struct ShellHostCtx {
     pub guard: Option<CommandGuard>,
 }
 
-/// Shell 工具集的构造契约：端口进，配好的工具箱出。
+/// Shell 工具集的服务键（`echo-defs::capability::tool_set_key` 的同一份字面量）。
 ///
-/// 与 `agent-module-tools::BuiltinToolProvider` 同款：**工具由模块造**，
-/// 宿主只传端口。返回的注册表已按本项目打上包标签（`echo-agent.shell`），
-/// 于是面板按包启停与 persona 门控都作用于正确的模块。
-pub trait ShellToolProvider: Send + Sync {
-    fn registry(&self, cx: &ShellHostCtx) -> ToolRegistry;
-}
+/// 2026-12 能力统一：契约本身是定义层的
+/// [`echo_defs::capability::ToolSet`]，本模块只实现它——不再自建 trait、
+/// 强类型键、解析函数与 standalone 四件套（那四件套此前与 tools 模块逐字重复）。
+pub const SERVICE_KEY: &str = "echo-agent.toolset.shell";
 
 /// 唯一实现（保留成类型而不是闭包：`ctx.provide` 需要 `'static + Any`）。
 #[derive(Default)]
 pub struct ShellTools;
 
-impl ShellToolProvider for ShellTools {
+impl echo_defs::capability::ToolSet<ShellHostCtx> for ShellTools {
     fn registry(&self, cx: &ShellHostCtx) -> ToolRegistry {
         let mut registry = ToolRegistry::new();
         tools::register_shell_tools(&mut registry, cx.guard.clone(), cx.shell.clone());
@@ -108,10 +104,13 @@ pub fn module(version: &str) -> Arc<dyn Module> {
             // 服务表可能不存在（裸注册表 / 单测）：此时只做门控式挂载，
             // 不 provide 键——与 loop / tools 模块同样的降级口径。
             if let Some(ctx) = mctx.context() {
-                let provider: Arc<dyn ShellToolProvider> = Arc::new(ShellTools);
+                // 一行交出工具集（契约与键都在定义层，见 `capability` 模块文档）。
                 disposers.push(
-                    ctx.provide(&service_key(), provider)
-                        .map_err(|e| echo_module::ModuleMountError::Mount(e.to_string()))?,
+                    echo_defs::capability::provide_tool_set::<ShellHostCtx, ShellTools>(
+                        ctx,
+                        SERVICE_KEY,
+                    )
+                    .map_err(echo_module::ModuleMountError::Mount)?,
                 );
             }
             disposers.push(bind.bind(mctx, &host_keys::SHELL_HOST)?);
@@ -142,21 +141,8 @@ pub fn module(version: &str) -> Arc<dyn Module> {
     )
 }
 
-/// `SERVICE_KEY` 的强类型键（与 [`SERVICE_KEY`] 同源）。
-pub fn service_key() -> echo_context::ServiceKey<Arc<dyn ShellToolProvider>> {
-    echo_context::ServiceKey::new(SERVICE_KEY)
-}
-
-/// 从服务表解析 provider；模块未挂载 / 未接线时 `None`。
-///
-/// 组合根用它构造每个 agent 的 shell 工具——未挂载 = 没有 `bash-*` 工具
-/// （而不是"有工具但执行时报错"）。
-pub fn resolve_provider(ctx: &Arc<echo_context::Ctx>) -> Option<Arc<dyn ShellToolProvider>> {
-    ctx.service(&service_key())
-}
-
 /// 不依赖服务表的实现（单测 / 嵌入式装配 / 文档生成用）。
-pub fn standalone_provider() -> Arc<dyn ShellToolProvider> {
+pub fn standalone_tool_set() -> Arc<dyn echo_defs::capability::ToolSet<ShellHostCtx>> {
     Arc::new(ShellTools)
 }
 
@@ -189,7 +175,8 @@ mod tests {
     /// 之后工具仍然可见可调（2026-10 那类静默失效的形状）。
     #[tokio::test]
     async fn tools_are_registered_and_tagged_with_this_module() {
-        let provider = standalone_provider();
+        use echo_defs::capability::ToolSet as _;
+        let provider = standalone_tool_set();
         let registry = provider.registry(&ShellHostCtx {
             shell: ShellHandle::new(),
             guard: None,
@@ -216,7 +203,8 @@ mod tests {
     /// 同时看到两个等价工具，选择退化成掷骰子。
     #[tokio::test]
     async fn legacy_shell_exec_name_is_gone() {
-        let registry = standalone_provider().registry(&ShellHostCtx {
+        use echo_defs::capability::ToolSet as _;
+        let registry = standalone_tool_set().registry(&ShellHostCtx {
             shell: ShellHandle::new(),
             guard: None,
         });

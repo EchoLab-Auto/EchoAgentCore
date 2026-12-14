@@ -12,12 +12,13 @@ builtin = true
 # 决定面板的分组，与 `kind`（决定门控作用域）正交。
 tag = "inner"
 
-# tools.builtin：shell 工具挂在工具集那份注册表上（跨模块依赖，显式可见）。
+# echo-agent.toolset.tools：shell 工具与内置工具并进同一份工具表
+# （跨模块依赖，显式可见——键名在 2026-12 能力统一时从 `tools.builtin` 改来）。
 # echo-agent.host.shell：命令域宿主接缝，宿主注册。
 requires = [
-    "tools.builtin",
+    "echo-agent.toolset.tools",
     "echo-agent.host.shell",
 ]
 
 # 本模块 provide 的工具 provider 键。
-provides = ["shell"]
+provides = ["echo-agent.toolset.shell"]

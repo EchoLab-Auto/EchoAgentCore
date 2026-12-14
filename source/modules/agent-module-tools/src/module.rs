@@ -8,7 +8,7 @@
 //! 已经外迁，从**所有权**看没有：宿主仍然知道每一个工具的名字与装配细节，
 //! 模块只是被调用的一批库函数。
 //!
-//! 现在反过来：本模块实现 [`BuiltinToolProvider`]——"给一组端口，产出一个
+//! 现在反过来：本模块实现定义层的 `ToolSet<ToolsHostCtx>`——"给一组端口，产出一个
 //! 配好的 [`ToolRegistry`]"是模块的职责；宿主
 //! （`packages/tools_builtin` → 组合根）只负责**提供端口**（实例注册表 /
 //! 工作区根 / 联邦出口 / Shell 句柄）与注入脱敏器。宿主侧不再出现任何
@@ -35,8 +35,12 @@ use echo_module::{BuiltinModule, Module, ModuleManifest, MountContext};
 /// 模块 id（宿主 `modules::TOOLS_BUILTIN_MODULE_ID` 与本常量同源字面量）。
 pub const MODULE_ID: &str = "echo-agent.tools.builtin";
 
-/// 服务键：内置工具集的构造器（`Arc<dyn BuiltinToolProvider>`）。
-pub const SERVICE_KEY: &str = "tools.builtin";
+/// 服务键：内置工具集的构造契约（`Arc<dyn ToolSet<ToolsHostCtx>>`）。
+///
+/// 2026-12 能力统一：键名带 `toolset.` 前缀，与定义层
+/// [`echo_defs::capability::tool_set_key`] 的约定一致——"这个键装的是一个
+/// 工具集"从此可从名字看出来。`module.toml` 的 `provides` 同步改过。
+pub const SERVICE_KEY: &str = "echo-agent.toolset.tools";
 
 /// 本模块消费的循环服务键。
 pub const LOOP_SERVICE_KEY: &str = "loop";
@@ -69,17 +73,16 @@ pub struct ToolsHostCtx {
     pub protected_paths: Vec<std::path::PathBuf>,
 }
 
-/// 内置工具集的构造契约：端口进，配好的工具箱出。
-pub trait BuiltinToolProvider: Send + Sync {
-    fn registry(&self, cx: &ToolsHostCtx) -> ToolRegistry;
-}
-
+/// 本模块工具集的服务键（`echo-defs::capability::tool_set_key` 的同一份字面量）。
 /// 唯一实现（保留成类型而不是闭包：`ctx.provide` 需要 `'static + Any`，
 /// 而且将来要按 persona 分支时这是自然的扩展点）。
+///
+/// 契约本身在定义层（[`echo_defs::capability::ToolSet`]）：本模块只实现它，
+/// 不再自己定义 trait + 服务键 + 解析函数 + standalone 四件套。
 #[derive(Default)]
 pub struct BuiltinTools;
 
-impl BuiltinToolProvider for BuiltinTools {
+impl echo_defs::capability::ToolSet<ToolsHostCtx> for BuiltinTools {
     fn registry(&self, cx: &ToolsHostCtx) -> ToolRegistry {
         let guard = core_self_stop_guard();
         let mut registry = ToolRegistry::new();
@@ -194,10 +197,14 @@ pub fn module(version: &str) -> Arc<dyn Module> {
             // 服务表可能不存在（裸注册表 / 单测）：此时只做门控式挂载，
             // 不提供键——与 loop 模块同样的降级口径（缺服务表不是错误）。
             if let Some(ctx) = mctx.context() {
-                let provider: Arc<dyn BuiltinToolProvider> = Arc::new(BuiltinTools);
+                // 一行交出工具集：契约与键都在定义层，模块不再自建 trait /
+                // 服务键 / resolve / standalone 四件套（2026-12 能力统一）。
                 disposers.push(
-                    ctx.provide(&service_key(), provider)
-                        .map_err(|e| echo_module::ModuleMountError::Mount(e.to_string()))?,
+                    echo_defs::capability::provide_tool_set::<ToolsHostCtx, BuiltinTools>(
+                        ctx,
+                        SERVICE_KEY,
+                    )
+                    .map_err(echo_module::ModuleMountError::Mount)?,
                 );
             }
             disposers.push(bind_instance.bind(mctx, &crate::host_keys::INSTANCE_HOST)?);
@@ -250,21 +257,11 @@ pub fn module(version: &str) -> Arc<dyn Module> {
     )
 }
 
-/// `tools.builtin` 的强类型键（与 [`SERVICE_KEY`] 同源）。
-pub fn service_key() -> echo_context::ServiceKey<Arc<dyn BuiltinToolProvider>> {
-    echo_context::ServiceKey::new(SERVICE_KEY)
-}
-
-/// 便捷解析：宿主在工具装配点问一句"内置工具集在不在"。
-///
-/// 返回 `None` 表示模块未挂载（禁用了 / 还没挂上）——调用方据此降级
-/// （宿主当前的口径是**直接构造**同一实现，见组合根注释）。
-pub fn resolve_provider(ctx: &echo_context::Ctx) -> Option<Arc<dyn BuiltinToolProvider>> {
-    ctx.service(&service_key())
-}
-
 /// 不依赖服务表直接构造（组合根的"模块尚未挂载"路径与单测用）。
-pub fn standalone_provider() -> Arc<dyn BuiltinToolProvider> {
+///
+/// 仍然是 `Arc<BuiltinTools>` 而不是裸值：装配点要一个 `Arc<dyn …>`，
+/// 让调用方自己 `Arc::new` 只是把同一行挪个地方。
+pub fn standalone_tool_set() -> Arc<dyn echo_defs::capability::ToolSet<ToolsHostCtx>> {
     Arc::new(BuiltinTools)
 }
 
@@ -352,6 +349,7 @@ mod tests {
     /// provider 产出的工具箱必须带上本包标签：包级启停靠它。
     #[test]
     fn provider_tags_every_tool_with_the_package_id() {
+        use echo_defs::capability::ToolSet as _;
         let registry = BuiltinTools.registry(&ports());
         assert!(!registry.is_empty(), "内置工具集不该是空的");
         for name in registry.names() {
@@ -381,6 +379,7 @@ mod tests {
             "restart 必须放行（systemd 持有重启作业）"
         );
         // 工具箱里仍有编码类工具（护栏的挂载点）。
+        use echo_defs::capability::ToolSet as _;
         let registry = BuiltinTools.registry(&ports());
         assert!(
             registry.contains_tool("bash"),
@@ -405,13 +404,16 @@ mod tests {
             .mount(&MountContext::new().with_ctx(ctx.clone()))
             .expect("mount ok");
         assert!(
-            resolve_provider(&ctx).is_some(),
-            "挂载后应能解析到 provider"
+            echo_defs::capability::resolve_tool_set::<ToolsHostCtx>(&ctx, SERVICE_KEY).is_some(),
+            "挂载后应能解析到工具集"
         );
         for d in mounted {
             d.dispose();
         }
-        assert!(resolve_provider(&ctx).is_none(), "卸载后服务键必须消失");
+        assert!(
+            echo_defs::capability::resolve_tool_set::<ToolsHostCtx>(&ctx, SERVICE_KEY).is_none(),
+            "卸载后服务键必须消失"
+        );
     }
 }
 

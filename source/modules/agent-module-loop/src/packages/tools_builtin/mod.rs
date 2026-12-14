@@ -22,22 +22,20 @@ pub use agent_module_shell::commands::{
 };
 /// Shell 工具集的构造契约（模块提供、宿主调用）。
 pub use agent_module_shell::{
-    resolve_provider as resolve_shell_provider, standalone_provider as standalone_shell_provider,
-    ShellHostCtx, ShellToolProvider,
+    standalone_tool_set as standalone_shell_tool_set, ShellHostCtx, ShellTools, SERVICE_KEY as SHELL_TOOL_SET_KEY,
 };
 /// 实例命令域的宿主接缝。
 pub use agent_module_tools::instance_commands::{
     InstanceCommandHandler, InstanceCommandHost as InstanceCommandHostAlias,
 };
-/// 服务表解析（`tools.builtin`）：模块挂上了就有，没挂上返回 `None`。
-pub use agent_module_tools::module::{resolve_provider, standalone_provider};
+/// 服务表解析（工具集）：模块挂上了就有，没挂上返回 `None`。
+pub use agent_module_tools::module::standalone_tool_set as standalone_builtin_tool_set;
 /// 工具管理面命令域的宿主接缝。
 pub use agent_module_tools::tool_commands::{
     ToolsCommandHandler, ToolsCommandHost as ToolsCommandHostAlias,
 };
 pub use agent_module_tools::{
-    coding, module as builtin_module, BuiltinToolProvider, BuiltinTools, ListApiProfilesTool,
-    ToolsHostCtx,
+    coding, module as builtin_module, BuiltinTools, ListApiProfilesTool, ToolsHostCtx, SERVICE_KEY,
 };
 
 /// 组装一个 persona 的内置工具集：**实现全在模块里**，这里只传端口。
@@ -55,11 +53,11 @@ pub fn build_registry(
     invoker: Option<agent_module_tools::RemoteInvoker>,
     shell: agent_module_shell::ShellHandle,
     session_query: Option<std::sync::Arc<dyn echo_defs::session_query::SessionQuery>>,
-    provider: Option<std::sync::Arc<dyn BuiltinToolProvider>>,
-    shell_provider: Option<std::sync::Arc<dyn ShellToolProvider>>,
+    provider: Option<std::sync::Arc<dyn echo_defs::capability::ToolSet<ToolsHostCtx>>>,
+    shell_provider: Option<std::sync::Arc<dyn echo_defs::capability::ToolSet<ShellHostCtx>>>,
     protected_paths: Vec<std::path::PathBuf>,
 ) -> crate::tool::ToolRegistry {
-    let provider = provider.unwrap_or_else(agent_module_tools::module::standalone_provider);
+    let provider = provider.unwrap_or_else(agent_module_tools::module::standalone_tool_set);
     let cx = ToolsHostCtx {
         instances,
         workspace,
@@ -80,7 +78,7 @@ pub fn build_registry(
     // 早于 `mount_plan`），此时回退到模块的 standalone 实现；"这个使用者看不
     // 看得到"由 persona 门控（`kind` 定作用域：`tool` 属 Persona 级）与
     // 包级启停负责——那是运行期的事，不该在构造工具表时表达。
-    let shell_provider = shell_provider.unwrap_or_else(agent_module_shell::standalone_provider);
+    let shell_provider = shell_provider.unwrap_or_else(agent_module_shell::standalone_tool_set);
     let shell_registry = shell_provider.registry(&ShellHostCtx {
         shell: shell.clone(),
         guard: Some(agent_module_shell::self_stop_guard()),
@@ -128,7 +126,7 @@ mod tests {
             None,
             // 带上 shell 模块造的工具一起查重名：两个模块产出的名字同处一张
             // 注册表，撞名会被静默覆盖（这正是本测试要抓的）。
-            Some(crate::tool::builtin::standalone_shell_provider()),
+            Some(crate::tool::builtin::standalone_shell_tool_set()),
             Vec::new(),
         );
         let conflicts = registry.name_conflicts();

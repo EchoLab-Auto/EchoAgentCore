@@ -71,7 +71,7 @@ pub use instance_ops::{
 };
 pub use list_api_profiles::ListApiProfilesTool;
 pub use share::ShareFileTool;
-pub use module::{BuiltinToolProvider, BuiltinTools, ToolsHostCtx, MODULE_ID, SERVICE_KEY};
+pub use module::{BuiltinTools, ToolsHostCtx, MODULE_ID, SERVICE_KEY};
 pub use tool_commands::{ToolsCommandHandler, ToolsCommandHost, COMMANDS as TOOL_COMMANDS};
 pub use websearch::WebSearchTool;
 
