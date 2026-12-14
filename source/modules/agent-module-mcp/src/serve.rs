@@ -23,9 +23,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use echo_defs::capability::{CapabilityDecl, ToolDecl};
 use echo_module_sdk::echo_module_api::{Contribution, ModuleManifestClaim};
 use echo_module_sdk::{async_trait, HostClient, InvokeOutcome, InvokeRequest, ModuleHandler};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::task::JoinHandle;
 
 use crate::cache::{self, ToolCache};
@@ -34,8 +35,11 @@ use crate::config::ModuleConfig;
 use crate::invoke;
 use crate::tools::{CacheBinding, ToolTable};
 
-/// 宿主侧的贡献分类（`echo-agent.tool`，见 `agent-module-loop::adapter::contract`）。
-pub const TOOL_KIND: &str = "echo-agent.tool";
+/// 宿主侧的贡献分类（定义层常量，2026-12 能力统一后由 `echo-defs` 提供）。
+///
+/// 从 `echo-agent.tool` 改成 `echo-agent.capability`：一条贡献可以装该 server
+/// 的**全部**工具，不必每工具一条。旧分类宿主仍然认，但新代码不该再用。
+pub use echo_defs::capability::CAPABILITY_KIND as TOOL_KIND;
 
 /// 进程外形态的来源标签（面板据此把工具归到"外部"）。
 pub const EXTERNAL_TAG: &str = "outside";
@@ -249,19 +253,25 @@ impl ModuleHandler for McpModule {
         table
             .entries()
             .iter()
-            .map(|entry| Contribution::Custom {
-                kind: TOOL_KIND.to_string(),
-                name: entry.exposed.clone(),
-                payload: json!({
-                    "name": entry.exposed,
-                    "description": invoke::describe_tool(entry),
-                    "parameters": entry.input_schema,
-                    "category": "module",
-                    "package": format!("mcp:{}", entry.server),
+            .map(|entry| {
+                let decl = ToolDecl {
+                    name: entry.exposed.clone(),
+                    description: invoke::describe_tool(entry),
+                    parameters: entry.input_schema.clone(),
+                    category: "module".into(),
+                    package: Some(format!("mcp:{}", entry.server)),
                     // 声明的超时就是模块自己的超时：宿主的外圈守卫据此放宽到
                     // hint + 15s，模块才能在超时后给出"哪个 server 超时了"。
-                    "timeout_hint_secs": timeout_secs.get(&entry.server).copied(),
-                }),
+                    timeout_hint_secs: timeout_secs.get(&entry.server).copied(),
+                    visible_reply: false,
+                };
+                // 一个工具一条贡献：宿主按名字寻址 `invoke`，名字即地址。
+                let payload = echo_defs::capability::encode(&[CapabilityDecl::Tool(decl)]);
+                Contribution::Custom {
+                    kind: TOOL_KIND.to_string(),
+                    name: entry.exposed.clone(),
+                    payload,
+                }
             })
             .collect()
     }
@@ -365,6 +375,7 @@ impl ModuleHandler for McpModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// 无配置 = 无工具 = 合法部署（模块挂着，什么都不贡献）。
     #[tokio::test]
@@ -444,8 +455,14 @@ mod tests {
             panic!("必须是 Custom 贡献");
         };
         assert_eq!(name, "mcp__fs__read");
-        assert_eq!(payload["package"], "mcp:fs");
-        assert!(payload["timeout_hint_secs"].as_u64() == Some(5));
+        // 2026-12 能力统一：载荷是 `{"capabilities": [ <tool decl> ]}`，
+        // 不再是"一个平面对象 = 一个工具"。
+        let decls = echo_defs::capability::decode(payload).expect("载荷必须是能力数组");
+        assert_eq!(decls.len(), 1);
+        let tool = decls[0].as_tool().expect("必须是工具声明");
+        assert_eq!(tool.name, "mcp__fs__read");
+        assert_eq!(tool.package.as_deref(), Some("mcp:fs"));
+        assert_eq!(tool.timeout_hint_secs, Some(5));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -155,16 +155,17 @@ async fn module_handshake_registers_tools_from_a_real_server() {
         .find(|item| item.get("name").and_then(Value::as_str) == Some("mcp__fake__echo"))
         .expect("echo 工具");
     let payload = echo.get("payload").expect("payload");
-    assert_eq!(payload["package"], "mcp:fake");
-    assert_eq!(payload["timeout_hint_secs"], 10);
+    // 2026-12 能力统一：载荷是能力数组，不再是"一个平面对象 = 一个工具"。
+    let decls = echo_defs::capability::decode(payload).expect("载荷必须是能力数组");
+    assert_eq!(decls.len(), 1);
+    let decl = decls[0].as_tool().expect("必须是工具声明");
+    assert_eq!(decl.package.as_deref(), Some("mcp:fake"));
+    assert_eq!(decl.timeout_hint_secs, Some(10));
     assert!(
-        payload["description"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("MCP server「fake」"),
-        "描述里必须标出来源：{payload:?}"
+        decl.description.contains("MCP server「fake」"),
+        "描述里必须标出来源：{decl:?}"
     );
-    assert_eq!(payload["parameters"]["required"][0], "text");
+    assert_eq!(decl.parameters["required"][0], "text");
 
     // 3) Invoke 真的打到 server 并回结果。
     host.send(&HostToModule::Invoke(echo_module_api::Invoke {
