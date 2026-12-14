@@ -20,7 +20,8 @@
 use echo_defs::skill::Skill;
 use echo_module_host::ModuleHandle;
 
-use crate::adapter::contract::{skill_from_custom, SkillContribution};
+use crate::adapter::contract::SkillContribution;
+use echo_defs::capability::{CapabilityDecl, SkillDecl};
 
 /// 模块句柄的技能视图（扩展 trait，理由同 [`crate::adapter::ModuleHandleTools`]：
 /// `ModuleHandle` 定义在领域中立的框架 crate 里，加不了 inherent 方法）。
@@ -34,11 +35,21 @@ pub trait ModuleHandleSkills {
 }
 
 impl ModuleHandleSkills for ModuleHandle {
+    /// 技能声明是**能力表的一个投影**（见 [`ModuleHandleCapabilities`]）。
+    ///
+    /// 与工具侧对称：模块发一条 `echo-agent.capability` 就能同时给工具和技能，
+    /// 旧的两条分类由同一条路兼容解出。
+    ///
+    /// [`ModuleHandleCapabilities`]: crate::adapter::capabilities::ModuleHandleCapabilities
     fn contributed_skills(&self) -> (String, Vec<Skill>) {
+        use crate::adapter::capabilities::ModuleHandleCapabilities;
         let skills: Vec<Skill> = self
-            .contributions()
+            .capabilities()
             .into_iter()
-            .filter_map(|contribution| skill_from_custom(&contribution).map(into_skill))
+            .filter_map(|decl| match decl {
+                CapabilityDecl::Skill(skill) => Some(into_skill(skill)),
+                CapabilityDecl::Tool(_) => None,
+            })
             .collect();
         (owner_of(self.module_id(), &skills), skills)
     }
@@ -87,7 +98,7 @@ fn owner_of(module_id: &str, skills: &[Skill]) -> String {
 /// | `name` | 正文 frontmatter 缺省时用 DTO（`parse_skill_text` 的兜底） |
 /// | `description` / `keywords` / `category` / `package` | 正文为空才用 DTO |
 /// | `always` / `system` | 逻辑或（`false` 既是"未声明"也是合法值，无法区分，取或最不会丢声明） |
-fn into_skill(contribution: SkillContribution) -> Skill {
+fn into_skill(contribution: SkillDecl) -> Skill {
     let Skill {
         mut metadata,
         instructions,
@@ -130,8 +141,8 @@ mod tests {
         }
         .into_custom();
 
-        let decoded = skill_from_custom(&contribution).expect("skill kind");
-        let skill = into_skill(decoded);
+        let decoded = crate::adapter::contract::skill_from_custom(&contribution).expect("skill kind");
+        let skill = into_skill(decoded.into());
         // 正文里的 frontmatter 是权威：DTO 上的 name 只做兜底
         assert_eq!(skill.metadata.name, "qq-transport");
         assert_eq!(skill.metadata.description, "从正文覆盖");
@@ -154,7 +165,7 @@ mod tests {
             package: None,
             body: "只有正文。".into(),
         };
-        let skill = into_skill(dto);
+        let skill = into_skill(dto.into());
         assert_eq!(skill.metadata.name, "plain");
         assert_eq!(skill.instructions, "只有正文。");
     }

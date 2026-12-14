@@ -1,5 +1,6 @@
 //! 外部模块贡献的领域适配（原 echo-module-adapter，并入统一 Agent 模块）。
 
+pub mod capabilities;
 pub mod contract;
 pub mod instance;
 pub mod skills;
@@ -17,6 +18,7 @@ pub use instance::{
     message_to_incoming, CoreApiService, InstanceStateChange, InstanceUiStateChange,
     RemoteInstance, RemoteInstanceManagement,
 };
+pub use capabilities::ModuleHandleCapabilities;
 pub use skills::ModuleHandleSkills;
 pub use tool::{ModuleHandleTools, RemoteTool};
 

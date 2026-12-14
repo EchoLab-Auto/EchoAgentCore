@@ -28,7 +28,8 @@ use serde_json::Value;
 
 use echo_defs::tool::{Tool, ToolError, ToolResult};
 
-use crate::adapter::contract::{tool_from_custom, ToolContribution};
+use crate::adapter::contract::ToolContribution;
+use echo_defs::capability::CapabilityDecl;
 use echo_module_host::api::{InvokeContext, InvokeOutcome};
 use echo_module_host::ModuleHandle;
 
@@ -176,11 +177,23 @@ pub trait ModuleHandleTools {
 }
 
 impl ModuleHandleTools for ModuleHandle {
+    /// 工具声明是**能力表的一个投影**（见 [`ModuleHandleCapabilities`]）。
+    ///
+    /// 此前这里直接遍历贡献、只认 `echo-agent.tool`；现在走统一能力读取面，
+    /// 于是发 [`CAPABILITY_KIND`](echo_defs::capability::CAPABILITY_KIND) 的
+    /// 模块也能提供工具，而旧分类由同一条路兼容解出。
+    ///
+    /// [`ModuleHandleCapabilities`]: crate::adapter::capabilities::ModuleHandleCapabilities
     fn remote_tools(&self) -> Vec<Arc<RemoteTool>> {
-        self.contributions()
+        use crate::adapter::capabilities::ModuleHandleCapabilities;
+        self.capabilities()
             .into_iter()
-            .filter_map(|c| {
-                tool_from_custom(&c).map(|tool| Arc::new(RemoteTool::new(self.clone(), tool)))
+            .filter_map(|decl| match decl {
+                CapabilityDecl::Tool(tool) => Some(Arc::new(RemoteTool::new(
+                    self.clone(),
+                    ToolContribution::from(tool),
+                ))),
+                CapabilityDecl::Skill(_) => None,
             })
             .collect()
     }
@@ -189,6 +202,7 @@ impl ModuleHandleTools for ModuleHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::contract::tool_from_custom;
     use echo_module_host::api::{ModuleToHost, Register, Welcome, PROTOCOL_NAME, PROTOCOL_VERSION};
     use echo_module_host::inproc::{InprocIo, InprocModule, InprocTransport};
     use echo_module_host::ModuleSpec;
