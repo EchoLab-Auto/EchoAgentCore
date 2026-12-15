@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::{Tool, ToolError};
-use echo_defs::api_profile::{parse_pool, PoolSnapshot};
+use echo_defs::api_profile::{parse_pool, parse_ref, PoolSnapshot};
 
 pub struct ListApiProfilesTool {
     store: echo_config::ConfigStore,
@@ -31,8 +31,9 @@ impl Tool for ListApiProfilesTool {
     }
 
     fn description(&self) -> &str {
-        "列出可用的模型供应商（API profile）：名称 / 服务商 / 模型 / 端点 / API Key 就绪状态。\
-         用于为 spawn_subagent 的 `profile` 参数挑选目标模型（模型选择规范见 model-profiles 技能）。无参数。"
+        "列出可用的模型供应商：名称 / 服务商 / 当前模型 / 可用模型清单 / 端点 / API Key 就绪状态。\
+         用于为 spawn_subagent 的 `profile` 参数挑选目标（可写 `供应商:模型` 临时指定模型；\
+         模型选择规范见 model-profiles 技能）。无参数。"
     }
 
     fn parameters(&self) -> Value {
@@ -67,27 +68,28 @@ fn dash(value: &str) -> &str {
 fn render(snapshot: &PoolSnapshot) -> String {
     let mut out = String::new();
     if snapshot.profiles.is_empty() {
-        out.push_str("当前未配置任何 API profile（供应商池为空）——可在 Panel「API 设置」添加。\n");
+        out.push_str("当前未配置任何供应商（供应商池为空）——可在 Panel「API 设置」添加。\n");
     } else {
         out.push_str(&format!(
-            "可用模型供应商（API profile 共 {} 个）：\n",
+            "可用供应商（共 {} 个；每个供应商下可换模型）：\n",
             snapshot.profiles.len()
         ));
+        let (active_name, active_model) = parse_ref(&snapshot.active_api);
         for (i, p) in snapshot.profiles.iter().enumerate() {
-            let active = if !snapshot.active_api.is_empty() && snapshot.active_api == p.name {
+            // 全局激活按**供应商**判（`active_api` 可能带 `:模型` 段）。
+            let active = if !active_name.is_empty() && active_name == p.name {
                 "（全局激活）"
             } else {
                 ""
             };
             out.push_str(&format!(
-                "{}. {}{} — provider={}, model={}, 思考={}, 推理={}；API Key {}；端点 {}\n",
+                "{}. {}{} — provider={}, 当前模型={}, 可用模型 {} 个；API Key {}；端点 {}\n",
                 i + 1,
                 p.name,
                 active,
                 dash(&p.provider),
                 dash(&p.model),
-                p.thinking.as_str(),
-                p.reasoning_effort.as_str(),
+                p.models.len(),
                 if p.api_key.trim().is_empty() {
                     "⚠ 未配置"
                 } else {
@@ -95,10 +97,25 @@ fn render(snapshot: &PoolSnapshot) -> String {
                 },
                 dash(&p.base_url),
             ));
+            // 清单只在**不为空**时展开：几十个模型的供应商全列出来会把工具
+            // 输出撑成一张长表，而模型只在委派时需要挑（挑的时候按名字填就行）。
+            if !p.models.is_empty() {
+                let listed: Vec<&str> = p.models.iter().map(|m| m.as_str()).take(12).collect();
+                out.push_str(&format!("     模型：{}", listed.join(", ")));
+                if p.models.len() > listed.len() {
+                    out.push_str(&format!(" …（另有 {} 个）", p.models.len() - listed.len()));
+                }
+                out.push('\n');
+            }
+        }
+        // 全局激活若指定到了模型级，把这条**隐藏的第二段**说出来——否则用户
+        // 会以为"我的 model 配置没生效"。
+        if let Some(model) = active_model.filter(|m| !m.is_empty()) {
+            out.push_str(&format!("全局激活指定到模型级：{active_name}:{model}\n"));
         }
     }
     out.push_str(&format!(
-        "\n顶层默认（未选 profile 时生效）：provider={}, model={}, API Key {}\n",
+        "\n顶层默认（未选供应商时生效）：provider={}, model={}, API Key {}\n",
         dash(&snapshot.default_provider),
         dash(&snapshot.default_model),
         if snapshot.default_key_set {
@@ -108,7 +125,8 @@ fn render(snapshot: &PoolSnapshot) -> String {
         },
     ));
     out.push_str(
-        "用法：spawn_subagent 的 `profile` 参数可填上面任一名称（仅影响该子任务，不改变主 agent）；\
+        "用法：spawn_subagent 的 `profile` 参数可填上面任一**供应商名**；\
+         想让该子任务用别的模型就写成 `供应商:模型`（如 `kimi:k3`），不改变主 agent；\
          不填 = 继承当前 agent 模型。模型选择规范见 model-profiles 技能。\n",
     );
     out
@@ -142,7 +160,7 @@ mod tests {
         assert!(out.contains("共 2 个"), "{out}");
         assert!(out.contains("deepseek（全局激活）"), "{out}");
         assert!(out.contains("kimi"), "{out}");
-        assert!(out.contains("model=k3"), "{out}");
+        assert!(out.contains("当前模型=k3"), "{out}");
         assert!(out.contains("https://api.kimi.com/coding"), "{out}");
         // kimi 未配 key → 告警
         assert!(out.contains("⚠ 未配置"), "{out}");
@@ -156,8 +174,32 @@ mod tests {
     #[tokio::test]
     async fn empty_pool_is_reported_with_guidance() {
         let out = run("[agent]\nprovider = \"deepseek\"\nmodel = \"deepseek-flash\"\n").await;
-        assert!(out.contains("未配置任何 API profile"), "{out}");
+        assert!(out.contains("未配置任何供应商"), "{out}");
         assert!(out.contains("Panel「API 设置」"), "{out}");
+    }
+
+    /// 有清单时展开模型名（委派要挑模型的时候看得见）。
+    #[tokio::test]
+    async fn lists_model_names_when_known() {
+        let out = run("[agent]\nprovider = \"deepseek\"\nmodel = \"m\"\n\n\
+             [[agent.api_profiles]]\nname = \"kimi\"\nprovider = \"kimi\"\nmodel = \"k3\"\n\
+             models = [\"k3\", \"k3-turbo\"]\n")
+        .await;
+        assert!(out.contains("可用模型 2 个"), "{out}");
+        assert!(out.contains("模型：k3, k3-turbo"), "{out}");
+    }
+
+    /// 全局激活指定到模型级（`供应商:模型`）时，激活标记仍落在供应商上，
+    /// 并且那条覆盖要**显式说出来**（否则用户以为模型配置没生效）。
+    #[tokio::test]
+    async fn model_level_activation_keeps_provider_flag_and_is_explained() {
+        let out = run(
+            "[agent]\nprovider = \"deepseek\"\nmodel = \"m\"\nactive_api = \"kimi:k3-turbo\"\n\n\
+             [[agent.api_profiles]]\nname = \"kimi\"\nprovider = \"kimi\"\nmodel = \"k3\"\n",
+        )
+        .await;
+        assert!(out.contains("kimi（全局激活）"), "{out}");
+        assert!(out.contains("kimi:k3-turbo"), "{out}");
     }
 
     #[tokio::test]
