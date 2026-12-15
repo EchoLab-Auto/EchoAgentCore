@@ -778,10 +778,14 @@ pub(crate) fn build_request_body(
             body["tool_choice"] = json!("auto");
         }
     }
-    // 本仓的三档（Low/High/Max）映射到上游的 low/high/xhigh：
-    // `max` 是本仓"尽量深"的默认档，对应上游的最高档 xhigh。
+    // 本仓的统一档梯 → OpenAI Responses API 的 `reasoning.effort` 完整六档：
+    // none / minimal / low / medium / high / xhigh。`max` 是本仓"尽量深"的
+    // 默认档，对应上游的最高档 xhigh（上游没有叫 max 的档）。
     let level = match effort {
+        echo_defs::ReasoningEffort::None => "none",
+        echo_defs::ReasoningEffort::Minimal => "minimal",
         echo_defs::ReasoningEffort::Low => "low",
+        echo_defs::ReasoningEffort::Medium => "medium",
         echo_defs::ReasoningEffort::High => "high",
         echo_defs::ReasoningEffort::Max => "xhigh",
     };
@@ -919,6 +923,26 @@ mod tests {
         );
         assert_eq!(body["reasoning"]["effort"], "high");
         assert_eq!(body["reasoning"]["summary"], "auto");
+    }
+
+    /// 统一档梯的六档 → OpenAI Responses API 的完整 `reasoning.effort` 取值。
+    ///
+    /// 此前只有三档（low/high/max），`max` 直接映射到上游最高档 xhigh，中间
+    /// 的 `medium` / `minimal` 与最低档 `none` 用户根本选不到。
+    #[test]
+    fn reasoning_effort_covers_openai_full_range() {
+        use echo_defs::ReasoningEffort as E;
+        for (effort, expected) in [
+            (E::None, "none"),
+            (E::Minimal, "minimal"),
+            (E::Low, "low"),
+            (E::Medium, "medium"),
+            (E::High, "high"),
+            (E::Max, "xhigh"),
+        ] {
+            let body = build_request_body(&request(vec![ChatMessage::user("hi")]), "m", effort);
+            assert_eq!(body["reasoning"]["effort"], expected, "档位 {effort:?}");
+        }
     }
 
     /// 图片走 part 数组；纯文本退化成字符串（上游计数与缓存更稳）。

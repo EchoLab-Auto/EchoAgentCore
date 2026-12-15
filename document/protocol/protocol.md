@@ -163,7 +163,7 @@ Core → Panel 的每条事件帧带一个**顶层** `seq` 字段（`SequencedEv
 | 类型 | 取值（线格式，snake_case） |
 |---|---|
 | `ThinkingMode` | `"enabled"` / `"disabled"` |
-| `ReasoningEffort` | `"low"` / `"high"` / `"max"` |
+| `ReasoningEffort` | `"none"` / `"minimal"` / `"low"` / `"medium"` / `"high"` / `"max"`（统一档梯；各通道能吃哪几档由 `ApiChannelInfo.reasoning_options` 下发） |
 
 > **门控模式不是共享枚举**（泛化后）：历史上 `GateMode`（`none`/`allowlist`/`denylist`）是 `agent-module-management` 的强类型枚举，现已随 QQ 专属命令一并物理删除——门控取值改为 `InvokeInstanceOp{method:"set_gate_mode", payload:{mode}}` 的**参数字符串**，由实例模块自行解释，Core 与 Panel 均不校验取值集合。
 

@@ -88,6 +88,8 @@ struct Spec {
     base_url: &'static str,
     thinking: ThinkingMode,
     reasoning: ReasoningEffort,
+    /// 这条通道能接受的推理强度档位（`ApiChannelInfo::reasoning_options` 的真值）。
+    reasoning_options: &'static [ReasoningEffort],
     base_url_rule: RuleSpec,
     api_key_rule: RuleSpec,
     thinking_rule: RuleSpec,
@@ -98,6 +100,32 @@ struct Spec {
     model_placeholder: &'static str,
     base_url_placeholder: &'static str,
 }
+
+/// 推理强度档位清单的三份形状（对应三类上游词汇）。
+///
+/// - `THREE`：DeepSeek 自己的三档（low / high / max）——它没有 medium；
+/// - `FOUR`：Anthropic `output_config.effort` 的四档（low / medium / high / max）；
+/// - `SIX`：OpenAI `reasoning.effort` 的完整六档（none / minimal / low / medium /
+///   high / xhigh）。本仓统一档梯最高档叫 `Max`，发到 OpenAI 时映射为 `xhigh`。
+const REASONING_THREE: &[ReasoningEffort] = &[
+    ReasoningEffort::Low,
+    ReasoningEffort::High,
+    ReasoningEffort::Max,
+];
+const REASONING_FOUR: &[ReasoningEffort] = &[
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::Max,
+];
+const REASONING_SIX: &[ReasoningEffort] = &[
+    ReasoningEffort::None,
+    ReasoningEffort::Minimal,
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::Max,
+];
 
 /// ChatGPT 通道只有 `chatgpt.com` 一个入口——`base_url` 由 Core 固定。
 const CHATGPT_BASE_URL_NOTE: &str = "这条通道只有 chatgpt.com 一个入口，地址由 Core 固定。";
@@ -119,6 +147,7 @@ const SPECS: &[Spec] = &[
         base_url: "https://api.deepseek.com/anthropic",
         thinking: ThinkingMode::Enabled,
         reasoning: ReasoningEffort::Max,
+        reasoning_options: REASONING_THREE,
         base_url_rule: USED,
         api_key_rule: USED,
         thinking_rule: USED,
@@ -141,6 +170,7 @@ const SPECS: &[Spec] = &[
         base_url: "https://api.openai.com/v1",
         thinking: ThinkingMode::Disabled,
         reasoning: ReasoningEffort::Low,
+        reasoning_options: REASONING_SIX,
         base_url_rule: USED,
         api_key_rule: USED,
         // 实现：`thinking == Enabled` 时才发 `reasoning_effort`——这条通道上
@@ -163,6 +193,7 @@ const SPECS: &[Spec] = &[
         base_url: "https://api.anthropic.com",
         thinking: ThinkingMode::Enabled,
         reasoning: ReasoningEffort::Max,
+        reasoning_options: REASONING_FOUR,
         base_url_rule: USED,
         api_key_rule: USED,
         thinking_rule: USED,
@@ -184,6 +215,7 @@ const SPECS: &[Spec] = &[
         base_url: "https://api.kimi.com/coding",
         thinking: ThinkingMode::Enabled,
         reasoning: ReasoningEffort::High,
+        reasoning_options: REASONING_FOUR,
         base_url_rule: USED,
         api_key_rule: USED,
         thinking_rule: USED,
@@ -204,6 +236,7 @@ const SPECS: &[Spec] = &[
         base_url: "https://opencode.ai/inference/go/openai/v1",
         thinking: ThinkingMode::Enabled,
         reasoning: ReasoningEffort::Max,
+        reasoning_options: REASONING_SIX,
         base_url_rule: USED,
         api_key_rule: USED,
         thinking_rule: USED,
@@ -225,6 +258,7 @@ const SPECS: &[Spec] = &[
         base_url: "",
         thinking: ThinkingMode::Enabled,
         reasoning: ReasoningEffort::Max,
+        reasoning_options: REASONING_SIX,
         base_url_rule: unused(CHATGPT_BASE_URL_NOTE),
         api_key_rule: unused("凭据是 OAuth 登录态，不需要 API Key（留空即可）。"),
         // 实现只把 `reasoning_effort` 交给这条通道，`thinking` 完全不读。
@@ -247,6 +281,7 @@ const SPECS: &[Spec] = &[
         base_url: "",
         thinking: ThinkingMode::Enabled,
         reasoning: ReasoningEffort::Max,
+        reasoning_options: REASONING_SIX,
         // 网关既可能只提供 OpenAI 兼容接口、也可能给出 `/anthropic` 端点
         // （Core 按 URL 结尾自动切客户端）——这条知识属于 Core，面板只显示它。
         base_url_rule: used_with("需为 OpenAI 兼容接口；若网关提供 /anthropic 端点也会自动识别。"),
@@ -269,6 +304,7 @@ const SPECS: &[Spec] = &[
         base_url: "https://opencode.ai/inference/openai/v1",
         thinking: ThinkingMode::Enabled,
         reasoning: ReasoningEffort::Max,
+        reasoning_options: REASONING_SIX,
         base_url_rule: USED,
         api_key_rule: USED,
         thinking_rule: USED,
@@ -290,6 +326,7 @@ const SPECS: &[Spec] = &[
         base_url: "http://localhost:11434/v1",
         thinking: ThinkingMode::Disabled,
         reasoning: ReasoningEffort::Low,
+        reasoning_options: &[],
         base_url_rule: USED,
         api_key_rule: unused("本地服务不需要密钥（Core 不读该字段）。"),
         thinking_rule: unused("Ollama 通道不接受思考模式参数。"),
@@ -351,6 +388,7 @@ fn project(spec: &Spec) -> ApiChannelInfo {
         api_key: to_rule(&spec.api_key_rule),
         thinking: to_rule(&spec.thinking_rule),
         reasoning: to_rule(&spec.reasoning_rule),
+        reasoning_options: spec.reasoning_options.to_vec(),
         balance: spec.balance,
         balance_domains: spec
             .balance_domains
@@ -656,5 +694,49 @@ mod tests {
             ranks.windows(2).all(|pair| pair[0] <= pair[1]),
             "通道顺序必须与大类顺序一致，实际 {ranks:?}"
         );
+    }
+
+    /// 推理强度档位清单按通道的"上游词汇"来：GPT 系拿 OpenAI 的完整六档，
+    /// DeepSeek 三档、Anthropic 系四档；且默认值必须落在自家清单里
+    /// （否则下拉框会显示一个选项表里没有的当前值）。
+    #[test]
+    fn reasoning_options_follow_channel_vocabulary() {
+        let by_name = |provider: &str| -> ApiChannelInfo {
+            channels()
+                .into_iter()
+                .find(|c| c.provider == provider)
+                .unwrap_or_else(|| panic!("无此通道 {provider}"))
+        };
+
+        for gpt in [
+            "openai",
+            "openai-chatgpt",
+            "third-party",
+            "opencode-go",
+            "opencode",
+        ] {
+            assert_eq!(
+                by_name(gpt).reasoning_options.len(),
+                6,
+                "{gpt} 应为完整六档"
+            );
+        }
+        assert_eq!(by_name("deepseek").reasoning_options.len(), 3);
+        assert_eq!(by_name("anthropic").reasoning_options.len(), 4);
+        assert!(by_name("ollama").reasoning_options.is_empty());
+
+        for channel in channels() {
+            if !channel.reasoning.used {
+                continue;
+            }
+            assert!(
+                channel
+                    .reasoning_options
+                    .contains(&channel.defaults.reasoning_effort),
+                "通道 {} 的默认推理强度 {:?} 不在它的档位清单里",
+                channel.provider,
+                channel.defaults.reasoning_effort
+            );
+        }
     }
 }

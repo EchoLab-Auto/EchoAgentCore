@@ -625,10 +625,25 @@ fn build_request_body_with_options(
     if let Some(mode) = thinking {
         body["thinking"] = json!({"type": mode.as_str()});
         if mode == echo_defs::ThinkingMode::Enabled {
-            body["output_config"] = json!({"effort": reasoning_effort.as_str()});
+            body["output_config"] = json!({"effort": anthropic_effort(reasoning_effort)});
         }
     }
     body
+}
+
+/// 本仓的统一推理档梯 → Anthropic `output_config.effort` 的四档词汇。
+///
+/// Anthropic（含 Kimi / DeepSeek 的 `/anthropic` 端点）只认 `low` / `medium` /
+/// `high` / `max`：比 `low` 更低的两档（`none` / `minimal`）在这里落到 `low`。
+/// "完全不思考"不归 effort 管——那是 `thinking: {"type":"disabled"}` 的事。
+fn anthropic_effort(effort: echo_defs::ReasoningEffort) -> &'static str {
+    use echo_defs::ReasoningEffort::*;
+    match effort {
+        None | Minimal | Low => "low",
+        Medium => "medium",
+        High => "high",
+        Max => "max",
+    }
 }
 
 /// Build Anthropic content blocks for a message part.
@@ -911,6 +926,23 @@ mod tests {
             body["messages"][0]["content"][0]["thinking"],
             "先调用计算器"
         );
+    }
+
+    /// Anthropic 的 `output_config.effort` 只有四档（low/medium/high/max）：
+    /// 统一档梯里更低的 none/minimal 要落到 low（推理开关归 `thinking` 管）。
+    #[test]
+    fn anthropic_effort_clamps_lower_tiers_to_low() {
+        use echo_defs::ReasoningEffort as E;
+        for (effort, expected) in [
+            (E::None, "low"),
+            (E::Minimal, "low"),
+            (E::Low, "low"),
+            (E::Medium, "medium"),
+            (E::High, "high"),
+            (E::Max, "max"),
+        ] {
+            assert_eq!(anthropic_effort(effort), expected, "档位 {effort:?}");
+        }
     }
 
     #[test]

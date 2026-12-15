@@ -70,7 +70,7 @@ y: 4872
 - **OpenCode 的两种形态**：Go/Zen 同时提供 Chat Completions（`/openai/v1`，Kimi K3 / GLM-5.x / DeepSeek V4 等）与 Anthropic Messages（`/anthropic`，Claude Haiku / Qwen / MiniMax 等）两套端点——**把 base_url 写成 `/anthropic` 结尾即自动切 Messages 客户端**，provider 名不必改。注意 GPT-5.6/6、Grok、Muse Spark 只提供 OpenAI **Responses** API——本框架的 Responses 客户端目前只服务 ChatGPT 订阅通道（`provider = openai-chatgpt`），普通 API key 走 Responses 的端点仍未实现；Gemini 原生端点同理
 - **Provider 下拉**：**只列当前大类下的通道**（候选取自 Core 的通道表，含 `anthropic` / `ollama`）；选已知项按表里的默认值填充；当前值不在本大类时补一项「（当前）」以免显示与保存值不一致。**注意**：中转站不会附加 DeepSeek 专有请求字段（`thinking`/`reasoning_effort`），兼容性最好；若要保留思考模式且后端是 DeepSeek，选 DeepSeek 预设
 
-- Model / Base URL（手填）、**API Key**（密码框；标注 已设置/未设置，**留空保持不变**，不回显）、思考模式（启用/禁用）、推理强度（low/high/max）
+- Model / Base URL（手填）、**API Key**（密码框；标注 已设置/未设置，**留空保持不变**，不回显）、思考模式（启用/禁用）、推理强度（选项来自 Core 的 `ApiChannelInfo.reasoning_options`：OpenAI 系完整六档 none/minimal/low/medium/high/max，Anthropic 系四档，DeepSeek 三档）
 - 添加模式初始为空表单（Provider 默认取 Core 表里第一条网关通道，通常是「中转站（OpenAI 兼容）」；老 Core 无表时留空手填），快速模板可一键填充
 
 ## 状态转换与命令映射
