@@ -187,7 +187,7 @@ dependencies = [
 [[package]]
 name = "agent-module-panel"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=146d02a#146d02a0a433c7bb07c62ad5c6bf3d0801bb4036"
+source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=4d58a1e97861459e1990b5f54b4b92debd267c33#4d58a1e97861459e1990b5f54b4b92debd267c33"
 dependencies = [
  "anyhow",
  "echo-context",
@@ -1422,7 +1422,7 @@ dependencies = [
 [[package]]
 name = "echo-web-server"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=146d02a#146d02a0a433c7bb07c62ad5c6bf3d0801bb4036"
+source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=4d58a1e97861459e1990b5f54b4b92debd267c33#4d58a1e97861459e1990b5f54b4b92debd267c33"
 dependencies = [
  "anyhow",
  "axum",
