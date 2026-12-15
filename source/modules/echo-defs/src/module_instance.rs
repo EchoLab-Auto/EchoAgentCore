@@ -236,7 +236,12 @@ use std::sync::Arc;
 /// 注册 / 查询 / 删除安全进行（2026-10 实例模块化：运行期远程模块实例
 /// 注册需要 `Arc` 下可写）。
 pub struct InstanceRegistry {
-    instances: std::sync::RwLock<HashMap<String, Arc<dyn ModuleInstance>>>,
+    instances: std::sync::RwLock<HashMap<String, RegisteredInstance>>,
+}
+
+struct RegisteredInstance {
+    handle: Arc<dyn ModuleInstance>,
+    persona: Option<String>,
 }
 
 impl std::fmt::Debug for InstanceRegistry {
@@ -265,10 +270,21 @@ impl InstanceRegistry {
     /// 内部可变性（`RwLock`）：`Arc<InstanceRegistry>` 共享下经 `register` 追加
     /// （2026-10 实例模块化：运行期远程模块实例注册需要 `Arc` 下可写）。
     pub fn register(&self, instance: Arc<dyn ModuleInstance>) {
+        self.register_for(instance, None);
+    }
+
+    /// 配置归属跟随注册记录，不依赖模块启动后才出现的临时管理状态。
+    pub fn register_for(&self, instance: Arc<dyn ModuleInstance>, persona: Option<String>) {
         self.instances
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(instance.name().to_string(), instance);
+            .insert(
+                instance.name().to_string(),
+                RegisteredInstance {
+                    handle: instance,
+                    persona,
+                },
+            );
     }
 
     /// Get an instance by name.
@@ -279,7 +295,17 @@ impl InstanceRegistry {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(name)
-            .cloned()
+            .map(|row| row.handle.clone())
+    }
+
+    /// 一次取出句柄和归属，避免同名替换后串用两代信息。
+    pub fn registrations(&self) -> Vec<(Arc<dyn ModuleInstance>, Option<String>)> {
+        self.instances
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(|row| (row.handle.clone(), row.persona.clone()))
+            .collect()
     }
 
     /// List all registered instances.
@@ -288,7 +314,7 @@ impl InstanceRegistry {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .map(|a| a.status_info())
+            .map(|a| a.handle.status_info())
             .collect()
     }
 
@@ -298,8 +324,8 @@ impl InstanceRegistry {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .filter(|a| a.is_configured())
-            .cloned()
+            .filter(|a| a.handle.is_configured())
+            .map(|a| a.handle.clone())
             .collect()
     }
 
@@ -321,7 +347,7 @@ impl InstanceRegistry {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .cloned()
+            .map(|row| row.handle.clone())
             .collect();
         for a in instances {
             let _ = a.stop().await;
@@ -411,6 +437,15 @@ mod tests {
             self.started.store(false, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    #[test]
+    fn registry_persona_survives_stopped_state_but_not_replacement() {
+        let registry = InstanceRegistry::new();
+        registry.register_for(Arc::new(MockInstance::new("test", true)), Some("a".into()));
+        assert_eq!(registry.registrations()[0].1.as_deref(), Some("a"));
+        registry.register(Arc::new(MockInstance::new("test", true)));
+        assert!(registry.registrations()[0].1.is_none());
     }
 
     #[tokio::test]

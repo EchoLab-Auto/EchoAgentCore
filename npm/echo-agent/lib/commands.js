@@ -20,7 +20,6 @@ import {
 import { deployPaths, readTemplate } from './paths.js';
 
 const PANEL_URL = 'http://localhost:8080';
-const NAPCAT_URL = 'http://localhost:6099';
 
 function log(line = '') {
   console.log(line);
@@ -53,8 +52,8 @@ export function init({ dir, force = false }) {
   log('下一步：');
   log(`  1. 编辑 ${paths.coreConfig}`);
   log('     填入 LLM API Key（[agent] api_key，或改用 DEEPSEEK_API_KEY 环境变量）');
-  log('  2. echo-agent up          # 拉取镜像并启动 core + panel + napcat');
-  log(`  3. 打开面板 ${PANEL_URL}（首次登录 QQ 用 ${NAPCAT_URL} 扫码）`);
+  log('  2. echo-agent up          # 拉取镜像并启动 core + panel');
+  log(`  3. 打开面板 ${PANEL_URL}`);
   return 0;
 }
 
@@ -91,7 +90,6 @@ export async function up({ dir }) {
   log();
   log('[echo-agent] 已启动：');
   log(`  面板      ${PANEL_URL}`);
-  log(`  QQ 登录   ${NAPCAT_URL}（首次扫码；也可在面板 QQ 页获取登录二维码）`);
   log('  提示      修改 config/*.toml 后执行 `echo-agent restart` 生效');
   return 0;
 }
@@ -140,7 +138,7 @@ export async function status({ dir }) {
   }
   log(result.stdout.trimEnd());
   log();
-  log(`  面板 ${PANEL_URL} · QQ 登录 ${NAPCAT_URL}`);
+  log(`  面板 ${PANEL_URL}`);
   return 0;
 }
 
@@ -225,7 +223,6 @@ export async function doctor({ dir }) {
   // 端口
   for (const [port, what] of [
     [8080, '面板'],
-    [6099, 'NapCat WebUI'],
   ]) {
     if (await portOpen(port)) {
       checks.push(['warn', `端口 ${port}`, `已被占用（${what}；若为旧部署请先停止）`]);
@@ -236,7 +233,7 @@ export async function doctor({ dir }) {
 
   // 容器名冲突
   if (dockerAvailable()) {
-    const conflicts = await existingContainers(['napcat', 'echo-agent-core', 'echo-agent-panel']);
+    const conflicts = await existingContainers(['echo-agent-core', 'echo-agent-panel']);
     if (conflicts.length) {
       checks.push([
         'warn',

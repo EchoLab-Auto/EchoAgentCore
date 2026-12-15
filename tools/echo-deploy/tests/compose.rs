@@ -15,7 +15,6 @@ use std::path::PathBuf;
 
 const CORE_REPO: &str = "ghcr.io/echolab-auto/echo-agent-core";
 const PANEL_REPO: &str = "ghcr.io/echolab-auto/echo-agent-panel";
-const NAPCAT_REPO: &str = "ghcr.io/echolab-auto/echo-agent-napcat";
 const CONFIG_DIR: &str = "/srv/echo-agent/config";
 const DATA_DIR: &str = "/srv/echo-agent/data";
 
@@ -31,7 +30,6 @@ fn base_spec(topology: ComposeTopology) -> ComposeSpec {
         panel_image: topology
             .has_panel_service()
             .then(|| pinned(PANEL_REPO, 'b')),
-        napcat_image: None,
         config_dir: PathBuf::from(CONFIG_DIR),
         data_dir: PathBuf::from(DATA_DIR),
         topology,
@@ -82,10 +80,6 @@ fn images_must_be_digest_pinned_lowercase_sha256() {
 
     let mut spec = base_spec(ComposeTopology::CoreOnly);
     spec.core_image = format!("{CORE_REPO}:latest");
-    assert!(spec.validate().is_err());
-
-    let mut spec = base_spec(ComposeTopology::CoreOnly);
-    spec.napcat_image = Some(format!("{NAPCAT_REPO}:latest"));
     assert!(spec.validate().is_err());
 }
 
@@ -152,36 +146,16 @@ fn topology_controls_service_shape_and_stop_policy() {
 }
 
 #[test]
-fn napcat_is_optional_and_pinned_when_present() {
-    let mut spec = base_spec(ComposeTopology::Standalone);
-    spec.napcat_image = Some(pinned(NAPCAT_REPO, 'c'));
+fn standalone_is_platform_neutral_and_rejects_unknown_services() {
+    let spec = base_spec(ComposeTopology::Standalone);
     let (rendered, document) = rendered_document(&spec);
-    let services = document["services"].as_object().unwrap();
-    assert_eq!(services.len(), 3);
-    let napcat = &services["napcat"];
-    assert_eq!(napcat["image"], json!(pinned(NAPCAT_REPO, 'c')));
-    assert_eq!(napcat["ports"], json!(["6099:6099"]));
-    assert!(napcat.get("stop_grace_period").is_none());
-    assert!(napcat.get("environment").is_none());
-    let volumes = document["volumes"].as_object().unwrap();
-    assert_eq!(volumes.len(), 2);
-    assert!(volumes.contains_key("echo-agent-local-dev-napcat-data"));
-    assert!(volumes.contains_key("echo-agent-local-dev-napcat-config"));
-    assert_eq!(rendered.plan.services, vec!["core", "panel", "napcat"]);
-    assert_eq!(rendered.plan.images.len(), 3);
-    assert!(rendered
-        .plan
-        .images
-        .iter()
-        .all(|image| image.digest.starts_with("sha256:")));
-
-    let without_napcat = base_spec(ComposeTopology::Standalone);
-    let (_, document) = rendered_document(&without_napcat);
+    assert_eq!(document["services"].as_object().unwrap().len(), 2);
     assert!(document.get("volumes").is_none());
-    assert!(!document["services"]
-        .as_object()
-        .unwrap()
-        .contains_key("napcat"));
+    assert_eq!(rendered.plan.services, vec!["core", "panel"]);
+    assert_eq!(rendered.plan.images.len(), 2);
+    let mut input = serde_json::to_value(spec).unwrap();
+    input["extra_service_image"] = json!(pinned(CORE_REPO, 'c'));
+    assert!(serde_json::from_value::<ComposeSpec>(input).is_err());
 }
 
 #[test]
@@ -237,8 +211,7 @@ fn paths_must_be_absolute_nonroot_normal_and_disjoint() {
 
 #[test]
 fn rendered_compose_is_valid_json_yaml_and_contains_no_secrets() {
-    let mut spec = base_spec(ComposeTopology::Standalone);
-    spec.napcat_image = Some(pinned(NAPCAT_REPO, 'c'));
+    let spec = base_spec(ComposeTopology::Standalone);
     let rendered = render(&spec).unwrap();
     assert!(rendered.compose_yaml.starts_with('{'));
     assert!(rendered.compose_yaml.ends_with("}\n"));
@@ -302,10 +275,6 @@ fn stop_budget_is_bounded_by_service_stop_grace_periods() {
             );
         }
     }
-
-    let mut with_napcat = base_spec(ComposeTopology::Standalone);
-    with_napcat.napcat_image = Some(pinned(NAPCAT_REPO, 'c'));
-    assert_eq!(stop_budget_seconds(&with_napcat).unwrap(), 330);
 }
 
 #[test]

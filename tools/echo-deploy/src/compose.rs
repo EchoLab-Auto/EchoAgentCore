@@ -26,7 +26,6 @@ pub const COMPOSE_SCHEMA_VERSION: u32 = 1;
 pub const CORE_STOP_GRACE_SECONDS: u32 = 300;
 pub const PANEL_STOP_GRACE_SECONDS: u32 = 30;
 pub const PANEL_PORT: u16 = 8080;
-pub const NAPCAT_WEBUI_PORT: u16 = 6099;
 /// The activation/runtime gate is intentionally absent from this phase.
 pub const ACTIVATION_SUPPORTED: bool = false;
 
@@ -40,7 +39,7 @@ const NETWORK_KEY: &str = "echo-agent";
 const RESTART_POLICY: &str = "unless-stopped";
 
 /// Deployment shape. `embedded` has no separate Panel service; `standalone`
-/// requires one. The Compose service names stay `core`/`panel`/`napcat` so
+/// requires one. The Compose service names stay `core`/`panel` so
 /// in-container DNS matches the current npm Compose contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,8 +77,6 @@ pub struct ComposeSpec {
     pub core_image: String,
     #[serde(default)]
     pub panel_image: Option<String>,
-    #[serde(default)]
-    pub napcat_image: Option<String>,
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub topology: ComposeTopology,
@@ -106,9 +103,6 @@ impl ComposeSpec {
                 self.panel_image.is_none(),
                 "panel_image is only valid with standalone topology"
             ),
-        }
-        if let Some(napcat) = &self.napcat_image {
-            parse_image_pin(napcat).context("napcat_image")?;
         }
         validate_absolute_path(&self.config_dir, "config_dir")?;
         validate_absolute_path(&self.data_dir, "data_dir")?;
@@ -232,7 +226,7 @@ pub struct ComposePlan {
     pub preserved_mounts: Vec<PreservedMount>,
     pub config_preserved: bool,
     pub data_preserved: bool,
-    /// Core plus (when standalone) Panel. Optional NapCat is not included.
+    /// Core plus (when standalone) Panel.
     pub stop_budget_seconds: u32,
     pub fixed_uid_gid: Option<FixedUidGid>,
     pub compose_sha256: String,
@@ -269,12 +263,6 @@ pub fn render(spec: &ComposeSpec) -> Result<RenderedCompose> {
         .map(parse_image_pin)
         .transpose()
         .context("panel_image")?;
-    let napcat_pin = spec
-        .napcat_image
-        .as_deref()
-        .map(parse_image_pin)
-        .transpose()
-        .context("napcat_image")?;
 
     let mut service_names = vec!["core".to_string()];
     let mut images = vec![PinnedImage {
@@ -357,41 +345,10 @@ pub fn render(spec: &ComposeSpec) -> Result<RenderedCompose> {
         });
     }
 
-    let mut named_volumes: BTreeMap<String, EmptyVolume> = BTreeMap::new();
-    let mut napcat_service = None;
-    if let (Some(napcat_image), Some(napcat_pin)) = (&spec.napcat_image, &napcat_pin) {
-        service_names.push("napcat".to_string());
-        images.push(PinnedImage {
-            service: "napcat".to_string(),
-            image: napcat_image.clone(),
-            repository: napcat_pin.repository.clone(),
-            digest: napcat_pin.digest.clone(),
-        });
-        let data_volume = volume_name(spec, "napcat-data");
-        let config_volume = volume_name(spec, "napcat-config");
-        named_volumes.insert(data_volume.clone(), EmptyVolume {});
-        named_volumes.insert(config_volume.clone(), EmptyVolume {});
-        napcat_service = Some(ComposeService {
-            image: napcat_image.clone(),
-            container_name: container_name(spec, "napcat"),
-            restart: RESTART_POLICY.to_string(),
-            stop_grace_period: None,
-            depends_on: Vec::new(),
-            ports: vec![format!("{NAPCAT_WEBUI_PORT}:{NAPCAT_WEBUI_PORT}")],
-            volumes: vec![
-                format!("{data_volume}:/app/napcat/data"),
-                format!("{config_volume}:/app/napcat/config"),
-            ],
-            environment: BTreeMap::new(),
-            networks: vec![NETWORK_KEY.to_string()],
-        });
-    }
-
     let document = ComposeDocument {
         services: ComposeServices {
             core: core_service,
             panel: panel_service,
-            napcat: napcat_service,
         },
         networks: BTreeMap::from([(
             NETWORK_KEY,
@@ -399,7 +356,6 @@ pub fn render(spec: &ComposeSpec) -> Result<RenderedCompose> {
                 name: network_name(spec),
             },
         )]),
-        volumes: named_volumes,
     };
 
     let mut compose_yaml =
@@ -470,7 +426,7 @@ pub fn render(spec: &ComposeSpec) -> Result<RenderedCompose> {
                 .to_string(),
             "no secrets, credentials, config file contents or host environment are read or rendered"
                 .to_string(),
-            "the Docker socket is not mounted; Docker-API-dependent NapCat features are outside this plan"
+            "the Docker socket is not mounted; Docker-API-dependent features are outside this plan"
                 .to_string(),
             "fixed UID/GID is not configured; containers use image defaults".to_string(),
             "no whole-stack rollback is claimed or implemented".to_string(),
@@ -497,8 +453,7 @@ pub fn plan(spec: &ComposeSpec) -> Result<ComposePlan> {
     Ok(render(spec)?.plan)
 }
 
-/// Bounded stop budget: core 300 s plus panel 30 s when standalone. The
-/// optional NapCat service has no explicit stop budget in this phase.
+/// Bounded stop budget: core 300 s plus panel 30 s when standalone.
 pub fn stop_budget_seconds(spec: &ComposeSpec) -> Result<u32> {
     spec.validate()?;
     Ok(stop_budget(spec))
@@ -519,10 +474,6 @@ fn container_name(spec: &ComposeSpec, service: &str) -> String {
 
 fn network_name(spec: &ComposeSpec) -> String {
     format!("echo-agent-{}", spec.instance_id)
-}
-
-fn volume_name(spec: &ComposeSpec, suffix: &str) -> String {
-    format!("echo-agent-{}-{suffix}", spec.instance_id)
 }
 
 fn bind_mount(host: &Path, container: &str) -> Result<String> {
@@ -737,8 +688,6 @@ fn validate_repository(repository: &str) -> Result<()> {
 struct ComposeDocument {
     services: ComposeServices,
     networks: BTreeMap<&'static str, ComposeNetwork>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    volumes: BTreeMap<String, EmptyVolume>,
 }
 
 #[derive(Debug, Serialize)]
@@ -746,17 +695,12 @@ struct ComposeServices {
     core: ComposeService,
     #[serde(skip_serializing_if = "Option::is_none")]
     panel: Option<ComposeService>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    napcat: Option<ComposeService>,
 }
 
 #[derive(Debug, Serialize)]
 struct ComposeNetwork {
     name: String,
 }
-
-#[derive(Debug, Serialize)]
-struct EmptyVolume {}
 
 #[derive(Debug, Serialize)]
 struct ComposeService {

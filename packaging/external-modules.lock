@@ -1,6 +1,6 @@
 # 外置模块锁定表（**唯一真值**）—— native tarball 与正式镜像共用
 #
-# 为什么需要这张表：外置模块（QQ 适配器、任务清单）住在各自的仓里，Core 的
+# 为什么需要这张表：外置模块（任务清单等）住在各自的仓里，Core 的
 # Cargo.lock 管不到它们。若两边各自 `git clone ... main`，同一个 tag 会构建出
 # 不同内容，"v0.3.0 的产物"就不是一个确定的东西；若一边从 Cargo.lock 取、
 # 另一边从分支取，两个正式产物之间也对不上号。所以**正式路径只认这张表**，
@@ -19,11 +19,14 @@
 #   ./scripts/release/test-external-modules.sh --remote
 # 它会验证 SHA 公开可取、且该提交自带可锁定构建的 Cargo.lock。
 #
-# 为什么这些 SHA 是"公开可取"的：两个仓都是公开仓，SHA 都已在 origin/main 上，
+# 为什么这些 SHA 是"公开可取"的：这些仓都是公开仓，SHA 都已在 origin/main 上，
 # 匿名 `git fetch origin <sha>` 可取。本地未推送的提交**不能**写进来——CI 拉不到，
 # 正式入口会必然失败。
+#
+# 只列 Core 官方产物要携带的外置模块。平台适配器这类**按需安装**的模块不属于
+# Core 产物的一部分——由各自仓的安装脚本装进部署（Core 只保留平台中立的
+# `echo-adapter-<platform>` 派生约定，不认识任何具体平台）。
 
 schema=1
 
 module checklist  https://github.com/EchoLab-Auto/agent-module-checklist  9ec7aad6536512e2987134dbeb77cb15f18fa179  agent-module-checklist  image,tarball
-module adapter-qq https://github.com/EchoLab-Auto/agent-module-adapter-qq bf7733fbef3c40b59b469a1fb85223fe079658ae  agent-module-adapter-qq image

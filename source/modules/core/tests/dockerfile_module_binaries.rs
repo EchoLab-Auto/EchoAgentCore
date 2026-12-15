@@ -270,7 +270,7 @@ fn dockerfile_official_stage_is_locked_and_dev_is_isolated() {
     let dev = stage_named(&dockerfile, "modules-dev")
         .expect("Dockerfile 应保留 modules-dev（本地开发入口，旧行为）");
     assert!(
-        dev.contains("ADAPTER_REF") && dev.contains("CHECKLIST_REF"),
+        dev.contains("CHECKLIST_REF"),
         "开发入口保留旧的 ref 覆盖能力——但它与正式入口在**不同阶段**，互不执行"
     );
 }

@@ -17,11 +17,11 @@
 # | 仓 | 形态 | 要不要跟 |
 # |---|---|---|
 # | Core / Panel / subagent / workspace / prodoc | **进程内**（同一二进制） | **必须一致** |
-# | adapter-qq | **进程外**（独立二进制 + stdio JSON 帧） | 不需要 |
+# | 其他 `agent-module-*` | **进程外**（独立二进制 + stdio JSON 帧） | 不需要 |
 #
 # 进程外模块与宿主之间是**线协议**而不是 Rust trait：两边可以各自升级
-# fabric-arch，只要 `PROTOCOL_VERSION` 相同就能通。把 adapter-qq 也纳入门禁
-# 只会制造无意义的强制升级。
+# fabric-arch，只要 `PROTOCOL_VERSION` 相同就能通。把它们纳入门禁只会制造
+# 无意义的强制升级。
 #
 # ## 用法
 #
@@ -60,15 +60,27 @@ for candidate in \
     fi
 done
 
-# 进程外模块：只报版本，不参与判定。
+# 进程外模块：只报版本，不参与判定。不写死仓库名——扫常见位置下的
+# `agent-module-*`，已经纳入进程内判定的跳过。
+is_in_process() {
+    local needle=$1 item
+    for item in "${IN_PROCESS[@]}"; do
+        [[ "$item" == "$needle" ]] && return 0
+    done
+    return 1
+}
+declare -A out_seen=()
 OUT_OF_PROCESS=()
 for candidate in \
-    "$HOME_DIR/code_file/gitlab/echo-tech/agent-module-adapter-qq" \
-    "$PARENT/agent-module-adapter-qq"; do
-    if [[ -f "$candidate/Cargo.toml" ]]; then
-        OUT_OF_PROCESS+=("$candidate")
-    fi
+    "$HOME_DIR"/code_file/gitlab/echo-tech/agent-module-* \
+    "$PARENT"/agent-module-*; do
+    [[ -f "$candidate/Cargo.toml" ]] || continue
+    is_in_process "$candidate" && continue
+    [[ -n "${out_seen[$candidate]:-}" ]] && continue
+    out_seen[$candidate]=1
+    OUT_OF_PROCESS+=("$candidate")
 done
+unset out_seen
 
 # 该仓声明的 fabric-arch tag（可能多个，去重）。
 tags_of() {

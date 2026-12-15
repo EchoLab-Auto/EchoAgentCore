@@ -74,7 +74,7 @@ except ImportError:  # pragma: no cover - 老 Python 走正则回退
 
 
 def walk(node, path=""):
-    """递归扫描任意层级的 access_token（QQ 适配器新旧结构都覆盖）。"""
+    """递归扫描任意层级的 access_token（适配器 / 实例配置的新旧结构都覆盖）。"""
     if not isinstance(node, dict):
         return
     for key, value in node.items():

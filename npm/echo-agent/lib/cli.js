@@ -5,18 +5,18 @@
 import { doctor, down, init, logs, restart, status, up, update } from './commands.js';
 import { packageVersion, resolveDeployDir } from './paths.js';
 
-const HELP = `echo-agent — EchoAgentCore + Panel + NapCat 一键部署（Docker）
+const HELP = `echo-agent — EchoAgentCore + Panel 一键部署（Docker）
 
 用法：
   echo-agent <命令> [选项]
 
 命令：
   init        生成部署文件（compose + 配置模板 + .env）
-  up          拉取镜像并启动 core + panel + napcat（未初始化会自动初始化）
+  up          拉取镜像并启动 core + panel（未初始化会自动初始化）
   down        停止并移除容器（保留配置与数据）
   restart     重启所有容器（修改配置后用它生效）
   update      拉取最新镜像并重建容器
-  logs [服务] 查看日志（-f 跟随；服务名：core | panel | napcat）
+  logs [服务] 查看日志（-f 跟随；服务名：core | panel）
   status      查看容器状态
   doctor      环境自检（docker / 端口 / 容器名冲突）
   version     打印版本
@@ -33,7 +33,6 @@ const HELP = `echo-agent — EchoAgentCore + Panel + NapCat 一键部署（Docke
 
 部署完成后：
   面板      http://localhost:8080
-  QQ 登录   http://localhost:6099（首次扫码）
 `;
 
 /** 解析 argv（支持 `--dir x`、`--dir=x`、`-f`、`--tail N`、位置参数）。 */

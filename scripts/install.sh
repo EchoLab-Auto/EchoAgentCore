@@ -1610,7 +1610,7 @@ install -d -m 755 "$BUILTIN_SKILLS_DIR" "$USER_SKILLS_DIR"
 cp -a "$SKILLS_SOURCE/." "$BUILTIN_SKILLS_DIR/"
 # 反向清理（2026-11，与 update.sh 同一段逻辑）：`cp -a` 只会覆盖/新增，
 # **不会删**——重装到一个已存在的部署上，旧版本留下的技能目录会一直留着并
-# 继续被加载（实测：仓库已把 qq 等四个技能迁给模块，部署里它们仍存活）。
+# 继续被加载（实测：仓库已把一批旧技能迁给模块，部署里它们仍存活）。
 # 判据只看还含 SKILL.md 的目录：那是发现逻辑会加载的东西，其它残留不归这里管。
 for _skill_dst in "$BUILTIN_SKILLS_DIR"/*/; do
     [[ -d "$_skill_dst" ]] || continue

@@ -2,8 +2,7 @@
 //!
 //! 关键不变量（改模板时最容易漏掉的跨文件耦合）：
 //! - compose 注入的 `ECHO_MEDIA_DIR` == panel.toml 的 `media_dir`（否则图片 404）；
-//! - compose 的 NapCat 容器名 == core.toml 的 `napcat_container`；
-//! - 容器互访一律用 compose 服务名（core / napcat），不得出现 localhost；
+//! - 容器互访一律用 compose 服务名（core），不得出现 localhost；
 //! - compose 语法有效（有 docker compose 时实际校验）。
 
 import assert from 'node:assert/strict';
@@ -21,17 +20,16 @@ const panelToml = fs.readFileSync(path.join(templates, 'panel.toml'), 'utf8');
 const envFile = fs.readFileSync(path.join(templates, 'env'), 'utf8');
 
 describe('docker-compose 模板', () => {
-  it('包含 core / panel / napcat 三个服务与专用网络', () => {
-    for (const service of ['core:', 'panel:', 'napcat:']) {
+  it('包含 core / panel 两个服务与专用网络', () => {
+    for (const service of ['core:', 'panel:']) {
       assert.match(compose, new RegExp(`^\\s{2}${service}`, 'm'), `缺少服务 ${service}`);
     }
     assert.match(compose, /name: echo-agent/);
     assert.match(compose, /network/);
   });
 
-  it('面板端口 8080 与 NapCat WebUI 6099 暴露到宿主', () => {
+  it('面板端口 8080 暴露到宿主', () => {
     assert.match(compose, /"8080:8080"/);
-    assert.match(compose, /"6099:6099"/);
   });
 
   it('core 挂载 /config 与 /data，并注入 ECHO_MEDIA_DIR=/data/media', () => {
@@ -73,23 +71,13 @@ describe('core.toml 容器模式模板', () => {
     assert.match(coreToml, /skills_dir = "\/app\/skills"/);
   });
 
-  it('QQ 寻址全走 compose 服务名（NapCat 容器由 compose 管理）', () => {
-    assert.match(coreToml, /napcat_auto_start = false/);
-    assert.match(coreToml, /napcat_container = "napcat"/);
-    assert.match(coreToml, /napcat_host = "core"/);
-    assert.match(coreToml, /napcat_onebot_url = "http:\/\/napcat:3000"/);
-    assert.match(coreToml, /napcat_webui_url = "http:\/\/napcat:6099"/);
-    // 只检查生效配置行（注释里允许解释性提及 localhost）
-    const effective = coreToml
-      .split('\n')
-      .filter((line) => !line.trim().startsWith('#'))
-      .join('\n');
-    assert.doesNotMatch(effective, /localhost|host\.docker\.internal/);
+  it('出厂配置不绑定具体平台', () => {
+    assert.doesNotMatch(coreToml, /^\[(adapters|instances)\./m);
+    assert.doesNotMatch(compose, /docker\.sock/);
   });
 
-  it('管理面监听容器全网卡；下载目录在持久卷内', () => {
+  it('管理面监听容器全网卡', () => {
     assert.match(coreToml, /management_address = "0\.0\.0\.0:3132"/);
-    assert.match(coreToml, /dir = "\/data\/downloads"/);
   });
 
   it('默认人格启用管理面模块（否则面板连不上会话）', () => {
@@ -120,12 +108,6 @@ describe('panel.toml 容器模式模板', () => {
 });
 
 describe('跨模板一致性', () => {
-  it('compose 的 napcat 容器名 == core.toml 的 napcat_container', () => {
-    const containerName = compose.match(/container_name: (\S+)/g).map((line) => line.split(' ')[1]);
-    assert.ok(containerName.includes('napcat'));
-    assert.match(coreToml, /napcat_container = "napcat"/);
-  });
-
   it('core 与 panel 共享同一份 config / data 挂载（媒体与配置同源）', () => {
     const mounts = compose.match(/\.\/data:\/data/g) ?? [];
     assert.equal(mounts.length, 2, 'core 与 panel 都应挂载 ./data:/data');

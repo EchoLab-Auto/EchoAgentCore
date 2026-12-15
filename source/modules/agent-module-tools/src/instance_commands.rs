@@ -193,27 +193,25 @@ impl InstanceCommandHandler {
 /// （`RequestState` 启动快照里带上实例状态），那处不必为此造一个 handler。
 pub fn instance_list(instances: &Arc<InstanceRegistry>) -> Vec<InstanceStatus> {
     instances
-        .list_info()
+        .registrations()
         .into_iter()
-        .map(|info| {
-            let handle = instances.get(&info.name);
-            // 实例附加信息（persona / 容器 / URL / 绑定地址）经管理面
-            // `cached_state` 取（W3.4 单源化：与 `InstanceState` 同一份
-            // 状态文档；缺管理面 / 无状态时留空，线上字段本就 Option）。
+        .map(|(handle, persona)| {
+            let info = handle.status_info();
+            // 配置中的归属优先；仅未绑定实例使用模块上报的归属。
             let instance = handle
-                .as_ref()
-                .and_then(|a| a.management().and_then(|m| m.cached_state()))
+                .management()
+                .and_then(|m| m.cached_state())
                 .map(|state| state["instance"].clone())
                 .unwrap_or_default();
             InstanceStatus {
                 bind_address: instance["bind_address"].as_str().unwrap_or("").to_string(),
-                persona: instance["persona"].as_str().map(str::to_string),
+                persona: persona.or_else(|| instance["persona"].as_str().map(str::to_string)),
                 connected: matches!(info.status, InstanceConnectionState::Connected),
                 running: !matches!(info.status, InstanceConnectionState::Stopped),
                 self_id: info.self_id,
                 started_at: info.started_at,
-                ui: handle.as_ref().and_then(|a| a.ui_descriptor()),
-                session_labels: handle.as_ref().and_then(|a| a.session_labels()),
+                ui: handle.ui_descriptor(),
+                session_labels: handle.session_labels(),
                 metadata: Vec::<InstanceMetadataEntry>::new(),
                 display_name: info.display_name,
                 name: info.name,

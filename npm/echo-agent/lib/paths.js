@@ -5,12 +5,12 @@
 //!
 //! ```text
 //! ~/.echo-agent/
-//! ├── docker-compose.yml   # core + panel + napcat
+//! ├── docker-compose.yml   # core + panel
 //! ├── .env                 # 镜像引用（可切换本地构建镜像）
 //! ├── config/
-//! │   ├── core.toml        # Core 配置（LLM key、QQ 适配器…）
+//! │   ├── core.toml        # Core 配置（LLM key…）
 //! │   └── panel.toml       # Panel 配置（监听地址 / Core 地址 / 媒体目录）
-//! └── data/                # 持久数据：媒体库、下载、NapCat 编排（容器 /data）
+//! └── data/                # 持久数据：媒体库、下载（容器 /data）
 //! ```
 
 import fs from 'node:fs';

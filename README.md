@@ -4,16 +4,11 @@
 通过 management WebSocket 向前端提供统一的命令/事件协议。
 
 本仓库是 **Core（后端）**；Web 面板在独立仓库
-[EchoAgentPanel](https://github.com/EchoLab-Auto/EchoAgentPanel)。平台接入（QQ / OneBot v11）
+[EchoAgentPanel](https://github.com/EchoLab-Auto/EchoAgentPanel)。平台接入
 由**独立进程模块**提供——模块崩溃不影响内核。
 
 ```
- NapCat (QQ)                 EchoAgentCore                 EchoAgentPanel (Web)
- ┌──────────┐  reverse WS   ┌──────────────────────┐   WS/JSON   ┌─────────────┐
- │ OneBot11 │ ◄──────────►  │ echo-agent-core :3131 │ ◄─────────► │ :3132 连接方 │
- └──────────┘   :3131       │  Agent · Tools ·      │   :3132     └─────────────┘
-                            │  Skills · Memory      │
-                            └──────────────────────┘
+平台模块 ← stdio → EchoAgentCore ← 管理 WebSocket :3132 → EchoAgentPanel
 ```
 
 **能力一览**：多 agent 人格与会话隔离 · 工具/技能热插拔 · 事件溯源记忆与压缩 ·
@@ -181,18 +176,16 @@ npx @echolab-auto/echo-agent up      # core + panel + napcat 三容器，面板�
 
 ```bash
 docker build -t echo-agent-core .
-docker run -v ./config:/config -v ./data:/data -p 3131:3131 -p 3132:3132 echo-agent-core
+docker run -v ./config:/config -v ./data:/data -p 3132:3132 echo-agent-core
 ```
 
-镜像内置 docker CLI（可选挂 `/var/run/docker.sock`：QR 取图 / 文件桥 / NapCat 管理），并
-**自带 QQ 适配器模块**（`echo-adapter-qq`，独立仓
-[`agent-module-adapter-qq`](https://github.com/EchoLab-Auto/agent-module-adapter-qq)）：适配器
-自 2026-10 起是进程外模块，Core 按平台名派生去 PATH 里找它，装成派生名后容器模板不需要写
-`module.command`。
+基础镜像不含平台适配器。升级前，请将所需模块装入派生镜像或挂载对应二进制，
+并按模块说明部署面板扩展和配套服务。Core 默认从 PATH 查找 `echo-adapter-<平台>`，
+也可配置 `module.command` 指定可执行文件。
 
 ### 外置模块的版本口径
 
-外置模块（QQ 适配器 + 任务清单）默认跟上游 `main`，那是**本地开发入口**——`--locked` 失败会
+外置模块（如任务清单）默认跟上游 `main`，那是**本地开发入口**——`--locked` 失败会
 退化为无锁构建，同一份源码重跑可能拿到不同模块。正式构建（版本 tag 的镜像）从唯一锁定表
 [`packaging/external-modules.lock`](packaging/external-modules.lock) 取**完整提交 SHA**，
 `--locked` 且无兜底，实际 SHA 写进 OCI 标签与镜像内文件：
@@ -320,7 +313,6 @@ cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 | [modules/tools.md](document/modules/tools.md) | 工具系统：注册分发、路径约定、调用治理 |
 | [modules/skills.md](document/modules/skills.md) | 技能系统：分层、SKILL.md、热重载、Git 安装 |
 | [modules/subagent.md](document/modules/subagent.md) | Subagent 模块 |
-| [agent-module-adapter-qq](https://github.com/EchoLab-Auto/agent-module-adapter-qq) | QQ 实例模块（独立仓：实现 + 门控文档） |
 
 **协议与联邦**
 

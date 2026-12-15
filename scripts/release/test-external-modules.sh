@@ -39,9 +39,8 @@ echo "1) lock structure"
 expect_ok "lock validates" bash "$HELPER" validate
 expect_ok "tarball target non-empty" bash -c "test -n \"\$($HELPER list-keys tarball)\""
 expect_ok "image target non-empty" bash -c "test -n \"\$($HELPER list-keys image)\""
-# 最终镜像按固定路径 COPY 这两个模块（见 Dockerfile 末段），表里少了谁都装不出来。
+# 最终镜像按固定路径 COPY 任务清单模块（见 Dockerfile 末段），表里少了它装不出来。
 expect_ok "image includes checklist" grep -qx checklist <<<"$(bash "$HELPER" list-keys image)"
-expect_ok "image includes adapter-qq" grep -qx adapter-qq <<<"$(bash "$HELPER" list-keys image)"
 
 # 每个模块都必须有 40 位 SHA（再独立核一遍，不只信 validate 的实现）。
 for key in $(bash "$HELPER" list-keys); do
@@ -70,7 +69,7 @@ expect_fail "short SHA rejected" env ECHO_EXTERNAL_MODULES_LOCK="$bad_lock" bash
 bad_lock="$(mutate "s|https://github.com/EchoLab-Auto|git@github.com:EchoLab-Auto|")"
 expect_fail "non-https repo rejected" env ECHO_EXTERNAL_MODULES_LOCK="$bad_lock" bash "$HELPER" validate
 
-bad_lock="$(mutate "s/ image,tarball/ image,napcat/")"
+bad_lock="$(mutate "s/ image,tarball/ image,bogus/")"
 expect_fail "unknown target rejected" env ECHO_EXTERNAL_MODULES_LOCK="$bad_lock" bash "$HELPER" validate
 
 # 重复 key：把第一条模块行原样再追加一次
@@ -86,8 +85,20 @@ expect_fail "unknown target rejected by metadata" bash "$HELPER" manifest-json i
 native_manifest="$(bash "$HELPER" manifest-json tarball)"
 image_summary="$(bash "$HELPER" oci-summary image)"
 expect_ok "native manifest records the packaged checklist" grep -q '"key": "checklist"' <<<"$native_manifest"
-expect_fail "native manifest omits the image-only adapter" grep -q '"key": "adapter-qq"' <<<"$native_manifest"
-expect_ok "image summary records the adapter" grep -q 'adapter-qq@' <<<"$image_summary"
+expect_ok "image summary records the checklist" grep -q 'checklist@' <<<"$image_summary"
+
+# 目标过滤（image-only 的模块不能进 tarball 清单）：用临时锁表演示，不依赖
+# 任何具体平台模块的名字。
+cat >"$tmp/targets.lock" <<'EOF'
+schema=1
+module checklist  https://github.com/EchoLab-Auto/agent-module-checklist  0000000000000000000000000000000000000000  agent-module-checklist  image,tarball
+module imageonly  https://github.com/EchoLab-Auto/example-image-only      1111111111111111111111111111111111111111  agent-module-imageonly  image
+EOF
+expect_ok "synthetic target lock validates" env ECHO_EXTERNAL_MODULES_LOCK="$tmp/targets.lock" bash "$HELPER" validate
+targets_manifest="$(ECHO_EXTERNAL_MODULES_LOCK="$tmp/targets.lock" bash "$HELPER" manifest-json tarball)"
+targets_summary="$(ECHO_EXTERNAL_MODULES_LOCK="$tmp/targets.lock" bash "$HELPER" oci-summary image)"
+expect_fail "native manifest omits the image-only module" grep -q '"key": "imageonly"' <<<"$targets_manifest"
+expect_ok "image summary includes the image-only module" grep -q 'imageonly@' <<<"$targets_summary"
 
 # ── 3. 接线：两个正式入口都从这张表取 ────────────────────────────────────
 echo "3) consumers wired to the lock"
@@ -95,7 +106,7 @@ expect_ok "Dockerfile references the lock" grep -q 'packaging/external-modules.l
 expect_ok "release.yml references the lock" grep -q 'packaging/external-modules.lock' "$RELEASE_YML"
 expect_ok "Dockerfile uses the helper" grep -q 'scripts/release/external-modules.sh' "$DOCKERFILE"
 expect_ok "release.yml uses the helper" grep -q 'scripts/release/external-modules.sh' "$RELEASE_YML"
-expect_ok "release.yml does not clone a floating ref" bash -c "! grep -qE 'git clone( --depth 1)? .*(agent-module-(checklist|adapter-qq))' '$RELEASE_YML'"
+expect_ok "release.yml does not clone a floating ref" bash -c "! grep -qE 'git clone( --depth 1)? .*agent-module-' '$RELEASE_YML'"
 
 # 正式阶段不许有 `--locked ... || 无锁重试`；开发阶段允许（明确隔离）。
 official_stage="$(awk '/FROM .* AS modules-official/{f=1} /^FROM /{if(f && $0 !~ /modules-official/) exit} f' "$DOCKERFILE")"
@@ -117,7 +128,7 @@ if [[ -n "$dev_stage" ]]; then ok "dev entry isolated in its own stage"; else ba
 
 # OCI 摘要必须是 SHA，不许把 tag 当身份。
 summary="$(bash "$HELPER" oci-summary)"
-if [[ "$summary" =~ @[0-9a-f]{40}(,|\$) ]]; then ok "oci summary carries full SHAs"; else bad "oci summary carries full SHAs ($summary)"; fi
+if [[ "$summary" =~ @[0-9a-f]{40}(,|$) ]]; then ok "oci summary carries full SHAs"; else bad "oci summary carries full SHAs ($summary)"; fi
 
 # docker.yml 必须记录 digest（不是 tag）。
 expect_ok "docker.yml records image digest" grep -q 'outputs.digest' "$DOCKER_YML"

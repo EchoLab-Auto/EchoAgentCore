@@ -1,18 +1,19 @@
 # EchoAgentCore — agent core service image.
 #
 # 容器化部署（2026-09-24）：
-# - 典型用法见 `npm/echo-agent`（npm 编排）或仓库根目录的 `docker-compose.yml`；
+# - 典型用法见 `npm/echo-agent`（npm 编排）；
 # - 关键挂载：
 #     /config  宿主目录绑定：core.toml + 会话/工作区 JSON（Core 会写这里）
 #     /data    持久数据：媒体库（ECHO_MEDIA_DIR）、下载文件、实例模块的容器编排文件
-# - **镜像自带实例适配器模块二进制**（`echo-adapter-qq`，见下方 modules-* 阶段）：
-#   适配器自 2026-10 起是**进程外模块**，不再是 Core 的一部分——宿主按平台名
-#   派生 `echo-adapter-<平台>` 去 PATH 里找它。镜像不装它，容器里该平台就起不来
-#   （`failed to spawn module process "echo-adapter-<platform>"`）。本仓的 compose
-#   编排模板默认启用 QQ + 起 NapCat 服务，所以官方镜像把它一起装上。
+# - **镜像不带任何平台适配器**：平台实例由进程外实例模块提供——宿主按平台名
+#   派生 `echo-adapter-<平台>` 去 PATH 里找它。镜像里只有
+#   `packaging/external-modules.lock` 的 `image` 目标列出的外置模块（当前是
+#   任务清单）；要跑某个平台实例，按该模块自己的安装说明把对应二进制放上
+#   PATH（或写 `module.command` 指绝对路径）。缺它时表现为
+#   `failed to spawn module process "echo-adapter-<platform>"`。
 # - 内置 docker CLI + compose 模块（可选挂 /var/run/docker.sock）：
 #     供实例模块使用：取登录二维码（docker exec 读容器内 PNG）、发文件时的
-#     docker cp 桥接、以及让模块自己管容器（如 napcat_auto_start=true）时使用。
+#     docker cp 桥接、以及让模块自己管容器时使用。
 #     不挂 socket 时自动降级：二维码走平台 WebUI、文件走本地 HTTP 桥。
 #
 # 构建（需在仓库根目录）——**两条入口，语义不同**：
@@ -64,18 +65,18 @@ COPY Cargo.toml Cargo.lock ./
 COPY source ./source
 # 只编 Core 本体。
 #
-# 任务清单（`echo-agent.checklist`）不在 Core 的依赖图里（根 `Cargo.toml`
-# 刻意没有它），所以 `-p` 不可用——它的二进制由后面独立的 checklist 阶段
-# 构建（同样是外部仓、独立 workspace）。镜像里装它但不启用：容器不写
-# `modules.toml`，要用就在配置里加一行。
+# 外部模块（如任务清单 `echo-agent.checklist`）不在 Core 的依赖图里（根
+# `Cargo.toml` 刻意没有它），所以 `-p` 不可用——它们的二进制由后面的
+# `modules-*` 阶段单独构建（外部仓、独立 workspace）。镜像里装它们但不
+# 默认启用：容器不写 `modules.toml`，要用就在配置里加一行。
 RUN cargo build --release --locked -p echo-agent-core
 
 # ── 外置模块（独立仓、独立 workspace、独立 Cargo.lock）────────────────
 #
-# 两个模块——实例适配器（`agent-module-adapter-qq`）与任务清单
-# （`agent-module-checklist`）——都不在 Core 的依赖图里（根 Cargo.toml 刻意
-# 没有它们），所以镜像必须在这里单独克隆 + 构建。它们通过 stdio 协议帧与
-# Core 通信（4 字节 LE 长度前缀 + JSON），镜像里只要有一个能跑的二进制即可。
+# 外置模块（如任务清单 `agent-module-checklist`）不在 Core 的依赖图里（根
+# Cargo.toml 刻意没有它们），所以镜像必须在这里单独克隆 + 构建。它们通过
+# stdio 协议帧与 Core 通信（4 字节 LE 长度前缀 + JSON），镜像里只要有一个
+# 能跑的二进制即可。
 #
 # **两条互斥入口**：
 #
@@ -86,20 +87,15 @@ RUN cargo build --release --locked -p echo-agent-core
 #                     标签 + 镜像内文件，事后能从 registry / 容器里追到
 #                     "这个镜像里是哪个模块提交"。
 #
-#   modules-dev       本地开发入口（旧行为）。`ADAPTER_REF` / `CHECKLIST_REF`
-#                     默认 main，`--locked` 失败退化为无锁。跟上游当前主线
-#                     联调很方便，但同一个 tag 重跑会得到不同内容，所以它
-#                     **不产出可追溯的模块摘要**，也不属于发布流程。
+#   modules-dev       本地开发入口（旧行为）。`CHECKLIST_REF` 默认 main，
+#                     `--locked` 失败退化为无锁。跟上游当前主线联调很方便，
+#                     但同一个 tag 重跑会得到不同内容，所以它**不产出可追溯
+#                     的模块摘要**，也不属于发布流程。
 #
 # 为什么是两个 stage 而不是一个 stage 里 if/else：未选中的 stage 根本不会
 # 执行，开发路径的"退回 main / 退回无锁"在正式构建里连跑的机会都没有——
 # 隔离是结构性的，不依赖构建者记得传参数。选择在文件末尾的 `modules` 别名
 # 阶段（`FROM modules-${MODULE_SOURCE}`）完成，非法值直接让 docker 报错。
-#
-# 装成 `echo-adapter-qq` 而不是原包名 `agent-module-adapter-qq`：组合根按
-# 平台名派生可执行名（见 `source/modules/core/src/config.rs` 的
-# `ModuleLaunchSection`），装成派生名后**容器模板一行配置都不用加**；想在
-# core.toml 里显式指定路径的，两条路径都指向同一个二进制。
 #
 # 任务清单模块落点与源码/二进制安装一致：`<libexec>/modules/<包名>/<包名>`，
 # 容器里 libexec 用 /usr/local/libexec（见 entrypoint 的 ECHO_PREFIX 约定）。
@@ -124,32 +120,23 @@ ENV HTTP_PROXY=${HTTP_PROXY} \
     ALL_PROXY=${ALL_PROXY} \
     NO_PROXY=${NO_PROXY} \
     CARGO_NET_GIT_FETCH_WITH_CLI=true
-ARG ADAPTER_REPO=https://github.com/EchoLab-Auto/agent-module-adapter-qq
-ARG ADAPTER_REF=main
 ARG CHECKLIST_REPO=https://github.com/EchoLab-Auto/agent-module-checklist
 ARG CHECKLIST_REF=main
-WORKDIR /adapter
-RUN git clone --depth 1 --branch "${ADAPTER_REF}" "${ADAPTER_REPO}" . \
-    || { git clone "${ADAPTER_REPO}" . && git checkout "${ADAPTER_REF}"; }
-# --locked 依赖对方自带的 Cargo.lock；缺失或过期时退化为不加锁构建
-# （开发镜像不该因为上游 lock 漂移而整体失败——正式镜像不适用，见下）。
-RUN cargo build --release --locked -p agent-module-adapter-qq \
-    || cargo build --release -p agent-module-adapter-qq
 WORKDIR /checklist
 RUN git clone --depth 1 --branch "${CHECKLIST_REF}" "${CHECKLIST_REPO}" . \
     || { git clone "${CHECKLIST_REPO}" . && git checkout "${CHECKLIST_REF}"; }
+# --locked 依赖对方自带的 Cargo.lock；缺失或过期时退化为不加锁构建
+# （开发镜像不该因为上游 lock 漂移而整体失败——正式镜像不适用，见下）。
 RUN cargo build --release --locked -p agent-module-checklist \
     || cargo build --release -p agent-module-checklist
 # 归一成正式阶段同样的落点，最终镜像只认这一组路径（两个阶段可互换）。
 RUN set -euo pipefail \
     && mkdir -p /out/bin \
-    && install -m 755 /adapter/target/release/agent-module-adapter-qq /out/bin/echo-adapter-qq \
     && install -m 755 /checklist/target/release/agent-module-checklist /out/bin/agent-module-checklist \
     && { echo "# 开发构建：外置模块跟随上游默认分支，**不是**锁定状态（无发布资格）"; \
-         for d in /adapter /checklist; do \
-           printf '%s %s@%s (UNLOCKED)\n' "$(basename "$d")" \
-             "$(git -C "$d" config --get remote.origin.url)" "$(git -C "$d" rev-parse HEAD)"; \
-         done; } > /out/revisions.txt
+         printf 'checklist %s@%s (UNLOCKED)\n' \
+           "$(git -C /checklist config --get remote.origin.url)" \
+           "$(git -C /checklist rev-parse HEAD)"; } > /out/revisions.txt
 
 # ── 正式入口：锁定表驱动（与 native tarball 同一份表）────────────────
 FROM rust:1.98-bookworm AS modules-official
@@ -200,7 +187,6 @@ RUN set -euo pipefail; \
       test -x "/modules/target-$key/release/$crate"; \
       install -m 755 "/modules/target-$key/release/$crate" "/out/bin/$crate"; \
     done; \
-    install -m 755 /out/bin/agent-module-adapter-qq /out/bin/echo-adapter-qq; \
     bash "$script" revisions image > /out/revisions.txt; \
     cat /out/revisions.txt
 
@@ -210,7 +196,8 @@ FROM modules-${MODULE_SOURCE} AS modules
 FROM debian:bookworm-slim
 
 # docker CLI + compose 模块：容器内需要调用宿主 Docker（socket 挂载）——
-# QR 取图、docker cp 文件桥、NapCat 容器生命周期管理都依赖它。
+# 实例模块的取图、文件桥、容器生命周期管理等能力都依赖它；不挂 socket 时
+# 这些能力由模块侧降级。
 ARG TARGETARCH
 ARG DOCKER_CLI_VERSION=27.3.1
 ARG COMPOSE_VERSION=v2.29.7
@@ -262,9 +249,6 @@ COPY --from=builder /app/target/release/echo-agent-core /usr/local/bin/echo-agen
 # 但落点固定——两个 stage 都归一成 /out/bin + /out/revisions.txt，所以下面的
 # COPY 对两条路径完全一样，正式镜像与开发镜像的目录结构不会漂移。
 #
-# QQ 适配器：默认派生名 + 原包名（两者同一份二进制，谁先被找到都一样）。
-COPY --from=modules /out/bin/echo-adapter-qq /usr/local/bin/echo-adapter-qq
-RUN ln -sf /usr/local/bin/echo-adapter-qq /usr/local/bin/agent-module-adapter-qq
 # 任务清单模块：**独立产物**（不是编进 echo-agent-core 的那份）。
 # 落点与源码/二进制安装一致：`<libexec>/modules/<包名>/<包名>`。
 # 容器里 libexec 用 /usr/local/libexec（见 entrypoint 的 ECHO_PREFIX 约定）。
@@ -289,13 +273,12 @@ LABEL io.echo.external-modules.lock="packaging/external-modules.lock" \
 
 # 运行期目录（宿主绑定；不挂载时数据留在容器内）：
 #   /config  配置与会话 JSON
-#   /data    媒体库 / 下载 / NapCat 编排
+#   /data    媒体库 / 下载 / 实例模块的容器编排文件
 RUN mkdir -p /config /data && chmod +x /usr/local/bin/echo-agent-entrypoint
 ENV ECHO_MEDIA_DIR=/data/media
 
-# 3131: OneBot reverse-WS (NapCat connects here)
 # 3132: management WS (Panels connect here)
-EXPOSE 3131 3132
+EXPOSE 3132
 
 # 配置解析顺序：$ECHO_CONFIG → /config/core.toml → 镜像内置默认。
 # 容器模式的完整配置模板见 npm/echo-agent/templates/core.toml。

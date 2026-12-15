@@ -100,7 +100,7 @@ describe('echo-agent CLI', () => {
     assert.match(fs.readFileSync(coreConfig, 'utf8'), /EchoAgentCore 容器模式配置/);
   });
 
-  it('up：自动初始化 + compose up -d + 打印面板/扫码地址', async () => {
+  it('up：自动初始化 + compose up -d + 打印面板地址', async () => {
     const fakeBin = writeFakeDocker();
     const result = await runCli(['up', '--dir', deployDir()], { fakeBin });
     assert.equal(result.status, 0, result.stderr);
@@ -110,7 +110,6 @@ describe('echo-agent CLI', () => {
       `compose --project-directory ${deployDir()} --file ${deployDir()}/docker-compose.yml up -d`;
     assert.ok(calls.includes(`docker ${expected}`), `实际调用：\n${calls.join('\n')}`);
     assert.match(result.stdout, /http:\/\/localhost:8080/);
-    assert.match(result.stdout, /http:\/\/localhost:6099/);
   });
 
   it('down / restart / update / status / logs 的参数拼装', async () => {

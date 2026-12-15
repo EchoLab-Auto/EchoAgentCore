@@ -252,33 +252,27 @@ ECHO_DOWNLOAD_MIRROR=https://ghfast.top/https://github.com ./scripts/install.sh
 
 - 形态：本包只生成 `docker-compose.yml` + 配置模板并代理 `docker compose`
   （`init / up / down / restart / update / logs / status / doctor`）；
-  运行全部在容器里（core + panel + napcat 三容器，专用网络 `echo-agent`）
-- 互访：容器间一律 compose 服务名——Panel `ws://core:3132`；
-  NapCat 反向 WS `ws://core:3131`、OneBot HTTP `http://napcat:3000`
-  （与宿主安装的 `localhost` / `host.docker.internal` 寻址不同，模板已写好）
+  运行全部在容器里（core + panel 两个容器，专用网络 `echo-agent`）
+- 互访：Panel 通过 compose 服务名连接 `ws://core:3132`
 - 数据：`~/.echo-agent/{config,data}` 绑定挂载——config 放 core.toml/panel.toml
   与会话 JSON，data 放媒体库（`ECHO_MEDIA_DIR=/data/media`，与 Panel 的
   `[server] media_dir` 必须一致）与文件下载
-- docker socket：compose 默认挂 `/var/run/docker.sock` 进 core 容器，供
-  QR 取图（`docker exec`）与发送文件桥接（`docker cp`）；不挂时自动降级
-  （QR 走 WebUI、文件走 HTTP 桥），NapCat 容器本身由 compose 管理
-  （`core.toml` 里 `napcat_auto_start=false`）
+- 默认不挂载 Docker socket。平台适配器、面板扩展和额外服务由模块独立提供。
 - 镜像：`ghcr.io/echolab-auto/echo-agent-{core,panel}:latest`（两个仓库根目录
   各有 `Dockerfile`，`.github/workflows/docker.yml` 在版本 tag 上发布）；
   无预发布镜像时按仓库 Dockerfile 本地构建，改 `.env` 指向 `:local`
-- 与宿主安装**不要同时跑**：容器名（`napcat`）与端口（8080/6099）冲突，
+- 与宿主安装**不要同时跑**：面板端口（8080）可能冲突，
   `echo-agent doctor` 会检测并提示
 
 ### 外置模块来源：`packaging/external-modules.lock`（唯一真值）
 
-QQ 适配器与任务清单是**外部仓**（各自独立 workspace + Cargo.lock），Core 的
+任务清单等模块来自**外部仓**（各自独立 workspace + Cargo.lock），Core 的
 `Cargo.lock` 管不到它们。两个正式产物——原生 tarball（`release.yml`）与版本
 tag 的容器镜像（`docker.yml` → Dockerfile 的 `modules-official` 阶段）——**共用
 同一张锁定表**，表里只写完整 40 位提交 SHA：
 
 ```
 module checklist  https://github.com/EchoLab-Auto/agent-module-checklist  9ec7aad…  agent-module-checklist  image,tarball
-module adapter-qq https://github.com/EchoLab-Auto/agent-module-adapter-qq bf7733f…  agent-module-adapter-qq image
 ```
 
 - **为什么不能写 tag / 分支名**：两者都会移动。`main` 的 HEAD 每天都在变，
@@ -332,12 +326,12 @@ docker build \
 - `--local`（默认）：构建当前源码树（含未提交改动，记为 `+dirty`）；`--remote`：先 fetch + fast-forward 再构建（工作树有改动/游离 HEAD/非快进则拒绝）
 - **变更分流（auto，默认）**：以上次安装 revision 为基线，只有 `MODULE_BINARIES` 对应的受管外部模块 crate 发生变化时，走模块热更新；Core、内置模块、共享定义、锁文件、技能或配置有任何变化，自动回退完整更新。`--full` 强制完整更新；`--modules-only` 要求纯模块变更，无法证明时直接失败，不偷偷扩大更新范围。
 - **模块热更新**：只构建变更模块，事务备份并原子替换其二进制，然后调用 `echo-agent-core module-upgrade --binary <path>`。该命令按 `modules.toml` 分层合成结果把二进制路径反查为运行时模块 id（crate 名与 id 可不同），经认证 management WS 发送 `RestartModule`。Core 使用 supervisor 先启动 replacement、完成协议握手并校验贡献集合不变，再原子切换流量、排空旧进程；**Core 不重启**。握手、协议或贡献兼容性失败时旧实例继续服务，updater 恢复旧二进制，并热回滚已经切换的模块。
-- 热更新只覆盖**已装载的静态外部模块**。新增/删除模块、修改装载配置或工具/schema/实例等贡献集合仍需完整 Core 更新与重装配；QQ 动态实例不在静态 `SubprocessControl` 内，不能借这条命令热更新。
+- 热更新只覆盖**已装载的静态外部模块**。新增/删除模块、修改装载配置或工具/schema/实例等贡献集合仍需完整 Core 更新与重装配；动态实例不在静态 `SubprocessControl` 内，不能借这条命令热更新。
 - **原子替换**：先备份现有二进制/静态目录到 rollback 文件，替换后重启服务并健康检查（15s 内 3 次活跃确认）；替换完成即按保留策略修剪历史副本（见下「备份留存」）
 - 失败自动回滚（恢复备份 + 重启）；状态写入 `~/.local/state/echo-agent-*/update-status`
 - 更新器非阻塞文件锁拒绝并发运行；拉取/构建失败时旧二进制不动、不重启
 - Panel 更新包含 `npm run build`（前端产物从 `web/dist` 拷贝到静态目录，需 PATH 中有 npm——nvm 路径）
-- **NapCat 恢复门控**：Core 重启后仅当 `[instances.qq]`（或等价的 `[adapters.qq]`——`update.sh` 的 awk 两个段名都认）`enabled = true` 且存在 `napcat` / `echo-napcat-*` 容器时，才等待反向 WS（默认实例 3131；多实例由模块在 3140-3190 内分配、持久化在实例 state 的 `[deploy.ports]`——Core 不感知具体端口，故按「全部 NapCat 容器」而非端口清单判定）自动重连（40s 窗口），超时才 `docker restart` 兜底（遍历所有 NapCat 容器）；QQ 未启用时整段跳过——不再无谓重启容器
+- **平台恢复**：Core 更新只检查宿主健康。平台重连与运行检查由各模块提供。
 - **Core 模块感知校验**（`verifying_modules` 阶段）：安装后对二进制核对内置模块 manifest id——框架 **18 项**（= `BUILTIN_MODULE_IDS` 长度：`echo-agent.tools.builtin` / `echo-agent.checklist` / `echo-agent.shell` / `echo-agent.skills.dir` / `echo-agent.subagent` / `echo-agent.federation` / `echo-agent.provider.llm` / `echo-agent.selfupdate` / `echo-agent.loop.single` / `echo-agent.management.panel` / `echo-agent.session` / `echo-agent.transcript` / `echo-agent.security.sanitize` / `echo-agent.prodoc` + 四项 `echo-agent.kernel.*` 运行地基：`defs` / `config` / `protocol` / `session`；`workspace` 随外部仓编译，不在本行）**加上实例模块前缀** `echo-agent.instance.`（`strings` 里能搜到前缀即视为齐备，不逐个枚举平台）。清单是 `scripts/update.sh` 的 `expected_ids` 一行，必须与 `echo_agent::modules::BUILTIN_MODULE_IDS` + `core::instance_manifests::MODULE_ID_PREFIX` 一致，由 `source/modules/core/src/instance_manifests.rs` 的单测守护（修复背景：`echo-agent.orchestration` 在编排模块删除后残留于清单，每次更新都误报「缺少内置模块 manifest」）；`echo-agent.menu`/旧驱动 `echo-agent.loop.runner` 等 id 已移除（present_menu 已废弃移除）；`echo-agent.checklist` 2026-11 重新成为独立模块 id（清单从内置工具集拆出，实现见 `agent-module-checklist`）。实现先 `strings > 临时文件` 再 `grep -q`——管道直连 `strings | grep -q` 在 pipefail 下会因 grep 提前退出触发 SIGPIPE（141）误报全部 missing
 
 ### 出厂技能同步
@@ -397,14 +391,14 @@ release 产物设 `strip = "symbols"`（根 `Cargo.toml` 的 `[profile.release]`
 （失败时均停在 failed / rolled_back）
 ```
 
-- `state=restarting` 在 **systemctl restart 之前**写入（"构建完成、即将重启"）；`updated` 在重启 + QQ 恢复之后才写入（恢复段仅 QQ 启用时执行：自动重连窗口 40s + 兜底重启窗口 90s，最长约 2 分钟；未启用则直接跳过）
+- `state=restarting` 在 **systemctl restart 之前**写入；服务重启和更新检查完成后写入 `updated`。
 - **self-update 轮询契约**：agent 轮询到 `restarting` 就应立即收尾结束当前 turn（不要等 `updated`——等它的 turn 会被自己的重启杀死，时间线留下僵尸 running 工具条目）；重连后的新 turn 再验证 `updated`
 
 ### 自更新注意事项
 
 - **绝不** `systemctl --user stop echo-agent-core.service`：agent 本身运行在 core 进程内，stop 会杀死当前会话，后续 start 永远执行不到（已实际发生）
 - 安全替代：`systemctl --user restart echo-agent-core.service`（原子操作）；确需先停后启时用 `systemd-run --user` 脱离会话执行
-- **用瞬态单元启动 updater**：`update.sh` 自己会 `systemctl --user restart echo-agent-core.service`。若 updater 由 agent 在自己 shell 里直接 `bash update.sh` 起，它与 Core 同处 `echo-agent-core.service` 的 cgroup，restart 清理 cgroup 时被连带杀死（`setsid`/`nohup` 同 cgroup，救不了）——被杀的 updater 只剩「二进制替换 + 重启」，QQ 恢复、revision 写入、模块校验、收尾写 `state=updated` 全部跳过，需人工补写。改用瞬态单元（独立 cgroup，与主服务平级）：`systemd-run --user --collect --unit=echo-agent-update bash ~/.local/libexec/echo-agent-core/update.sh`，进度看 `journalctl --user -u echo-agent-update`；面板/命令触发的自更新（`RequestSelfUpdate` → `handle_self_update`）启动的是独立 oneshot 单元 `echo-agent-core-update.service`，本就不受 restart 牵连
+- **用瞬态单元启动 updater**：`update.sh` 自己会 `systemctl --user restart echo-agent-core.service`。若 updater 由 agent 在自己 shell 里直接 `bash update.sh` 起，它与 Core 同处 `echo-agent-core.service` 的 cgroup，restart 清理 cgroup 时被连带杀死（`setsid`/`nohup` 同 cgroup，救不了）——被杀的 updater 只剩「二进制替换 + 重启」，revision 写入、模块校验、收尾写 `state=updated` 全部跳过，需人工补写。改用瞬态单元（独立 cgroup，与主服务平级）：`systemd-run --user --collect --unit=echo-agent-update bash ~/.local/libexec/echo-agent-core/update.sh`，进度看 `journalctl --user -u echo-agent-update`；面板/命令触发的自更新（`RequestSelfUpdate` → `handle_self_update`）启动的是独立 oneshot 单元 `echo-agent-core-update.service`，本就不受 restart 牵连
 - **优雅排空（drain-then-exit）**：Core 收到 SIGTERM 后先进入排空模式——拒绝新消息（Panel 主动发送会收到"Core 正在重启"错误提示，重试即可）、等待进行中的回复完成（最多 `SHUTDOWN_DRAIN_SECS = 120s`，期间回复继续实时 emit 到 Panel）再退出；超时仍未完成才强制取消该 turn；`TimeoutStopSec=180s` 兜底保证 drain 窗口内不被 SIGKILL。停机顺序：`pump.abort()`（停命令泵）→ 首个模块实例句柄 `stop()`（停收；模块进程随后由 supervisor 排空）→ `agent.shutdown()`（drain）。异步子任务（`spawn_subagent`）不在 `active_inbound_turns` 计数内，drain 不等待它们；其注册表在内存中、完成回报以新 turn 注入——进程退出即终止，未完成子任务的结果不会补投递（重启后需重新委派）
 - Core 重启后恢复时间线时，进程被杀导致的悬空 running 工具条目会被标注为"已中断"，不再永远显示"运行中"
 
@@ -444,12 +438,12 @@ echo-agent-core dump-config                   # 每行带「来自哪一层」�
 - **`connect` 是"我要连上去"的唯一入口**：它把三件事一次给全——拨号用的 `ws://` 地址、令牌、可直接粘进 Panel `[core]` 段的片段。监听在通配地址（`0.0.0.0` / `[::]`）时 URL 用回环并另给一句"远端把 host 换成什么"，因为 `ws://0.0.0.0:3132` 多数客户端不接受；`--json` 给脚本（字段 `config` / `listen` / `url` / `token` / `remote_hint`）；`--rotate` 省掉"先 token --rotate 再 connect"两步。令牌为空时片段里带一行说明与生成命令，不会留下一个看起来能用的空值
 - `token` 只给裸值（`TOKEN=$(echo-agent-core token)` 可直取），提示走 stderr
 - `port` 目标键与配置键一一对应，**只有三个**：`management`→`[core].management_address`、`federation`→`[federation].listen`、`federation-advertise`→`[federation].advertise`
-- **QQ / NapCat 端口不在 CLI 管理范围内**（已移交模块）：`qq` 与 `qq-instance:<id>:<字段>` 两个目标已删除。实例的三端口（反向 WS / OneBot HTTP / WebUI）由模块分配并持久化到实例 state 文件 `[deploy.ports]`；改端口请改配置里的显式值（`[instances.qq.server].bind_address` 或 `[...instances.<id>]` 的对应键），模块会沿用配置值而非重新探测
+- 平台实例的端口由模块分配和管理，具体配置见各模块的安装说明。
 - 缺省值与显式值语义区分（如 `listen` 缺省 = 跟随管理地址合并、显式空串 = 仅连出）
 - 编辑后做 TOML 合法性与**目标值类型复读**自检；`tmp + rename` 原子写
 - **端口合并（缺省）**：联邦监听**缺省合并至管理端口**——NAT 场景**一条映射同时服务面板与联邦**（见 [联邦](../federation/federation.md#配置与管理面)）；管理地址回环 / 空令牌且非回环 / 令牌与 peer 冲突时自动回退独立监听（启动警告）；**显式**同址合并 + 空令牌 + 非回环仍 fail-closed **拒绝启动**
 - 端口变更重启 Core 生效；`port set` 的提示按**编辑后**的合并状态自适应——合并态下改 `management` 会同时提醒 Panel `[[cores]].url`、对端 `[federation.peers.*]` 的 url 与端口映射/`advertise` 三处同步（独立监听只提醒 Panel）
-- 相应配置解析与编辑逻辑见 [配置持久化](../core/config-persistence.md)；实例端口分配由实例模块自己负责（QQ 的例子见 [QQ 门控](https://github.com/EchoLab-Auto/agent-module-adapter-qq/blob/main/document/qq-gating.md)）
+- 相应配置解析与编辑逻辑见 [配置持久化](../core/config-persistence.md)。
 
 ### 日常体检
 

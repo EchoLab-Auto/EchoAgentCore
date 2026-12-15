@@ -571,10 +571,9 @@ if [[ "$UPDATE_SCOPE" != modules && -d "$BUILTIN_SKILLS_DIR" && -d "$SOURCE_DIR/
         rm -rf "$_skill_dst/.git"
     done
     # 反向清理（2026-11）：上面只同步「源里仍然存在」的技能——源里**删掉**的
-    # 技能根本不进循环，于是旧部署的只读层会永远留着它。实测后果：Core 已
-    # 把 qq-transport / qq-management / subagent-delegation / skill-echo-prodoc
-    # 迁给各自模块，部署里这四个目录在 skills-builtin/ 存活了 9 天，Panel 照旧
-    # 列出并触发它们（容器里连 QQ 模块都没装）。
+    # 技能根本不进循环，于是旧部署的只读层会永远留着它。实测后果：Core 先前
+    # 把几个旧技能迁给各自模块，部署里这些目录在 skills-builtin/ 存活了 9 天，
+    # Panel 照旧列出并触发它们（容器里连对应模块都没装）。
     #
     # 判据：只看**还含 SKILL.md 的目录**。那正是技能发现逻辑会加载的东西
     # （`SkillRegistry::discover` 递归找 SKILL.md）；其它残留（备份、临时文件）
@@ -696,19 +695,16 @@ elif ((core_was_active)); then
         false
     fi
 
-    # ── 平台实例的恢复不在本脚本 ──
+    # ── 平台侧连接的恢复不在本脚本 ──
     #
-    # 这里此前有一段 QQ 专属逻辑：等 NapCat 反向 WS 重连（40s 窗口）、
-    # 超时则 `docker restart` 兜底。2026-12 移交：容器编排与连接恢复是
-    # **实例模块自己的部署形状**，Core 的自更新脚本不该认识 NapCat 这个名字。
+    # 容器编排与连接恢复是**实例模块自己的部署形状**：Core 的自更新脚本不该
+    # 认识任何具体平台，也不该去等某个平台的连接恢复。
     #
-    # - NapCat 自带 `reconnectInterval`（≈5s）会自行重连，无需外部等待；
-    # - 需要「装完模块并确认恢复」的场景走实例模块自己的部署脚本
-    #   （QQ：`agent-module-adapter-qq/scripts/deploy.sh`，那边有同样的
-    #   40s 等待 + restart 兜底 + 回滚）。
+    # 需要「装完模块并确认平台已恢复」的场景，走对应实例模块自己的部署脚本
+    # （各模块仓的 scripts/ 下有各自的等待 + 兜底 + 回滚）。
     #
     # 因此 Core 自更新成功后只保证「Core 自己健康」，平台侧连接由平台模块
-    # 自负；真要等它恢复，请在那之后调用模块部署脚本的 `--check`。
+    # 自负；真要确认恢复，请在那之后调用该模块部署脚本的检查入口（--check）。
 fi
 
 if [[ "$UPDATE_SCOPE" != modules && -f "$SOURCE_DIR/scripts/update.sh" ]]; then

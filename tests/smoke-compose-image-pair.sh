@@ -40,11 +40,11 @@
 #      `node npm/echo-agent/bin/echo-agent.js init` 生成部署目录（模板原样：
 #      生成文件与模板逐字节相同），随后只做三类覆盖：
 #        - `.env`：ECHO_CORE_IMAGE / ECHO_PANEL_IMAGE → 两个 digest 引用；
-#        - `config/*.toml`：随机 management token、关闭 QQ 适配器
-#          （本测试不跑 NapCat）、Panel 指回 compose 服务名 `core`；
+#        - `config/*.toml`：随机 management token、不加载平台实例
+#          、Panel 指回 compose 服务名 `core`；
 #        - `docker-compose.override.yml`：专用项目名/容器名/网络名、
 #          panel 只绑 127.0.0.1 随机端口、core 不发布端口、**去掉
-#          docker.sock**、NapCat 服务挂到永不启用的 profile、restart=no。
+#          docker.sock**、restart=no。
 #      用 `docker compose config --format json` 静态断言：镜像就是那对
 #      digest、没有 :latest、没有 docker.sock、没有生产名字/端口。
 #
@@ -70,10 +70,10 @@
 #
 #   * 只写 mktemp 目录；配置/数据都在临时目录，不碰任何现役部署目录；
 #   * compose 项目名、容器名、网络名都带本次 run id；**不含** echo-agent /
-#     echo-agent-core / echo-agent-panel / napcat 这些生产名字；
-#   * 不发布 core 端口；panel 只绑 127.0.0.1 的随机端口；不碰 8080/6099；
-#   * **不挂 /var/run/docker.sock**（模板默认挂，override 里显式去掉）；
-#   * **不启动 NapCat**（服务被 profile 排除），不连 LLM、不连任何外部服务；
+#     echo-agent-core / echo-agent-panel 这些生产名字；
+#   * 不发布 core 端口；panel 只绑 127.0.0.1 的随机端口；不碰 8080；
+#   * **不挂 /var/run/docker.sock**；
+#   * **不启动平台服务**，不连 LLM、不连任何外部服务；
 #   * 不 push 公共 registry，不碰生产镜像 tag；临时 registry 只在 127.0.0.1；
 #   * 结束前后比对宿主机运行中容器 ID 集合，任何生产容器被影响即 FAIL；
 #   * 只新增 `tests/smoke-compose-image-pair.*`，不改任何既有文件、不提交。
@@ -120,7 +120,7 @@
 # ## 已知限制
 #
 #   * 这是**应用层**互通验收：只覆盖管理面 WS 的 TeamsList / 未知模块调用，
-#     不覆盖 QQ 适配器、NapCat、LLM、联邦、媒体、前端交互。
+#     不覆盖 平台适配器、LLM、联邦、媒体、前端交互。
 #   * Docker Hub 在本机不可直连时，基础镜像需事先用镜像站拉好并打上
 #     Dockerfile 里的名字（`rust:1.98-bookworm` / `node:22-bookworm-slim` /
 #     `debian:bookworm-slim` / `registry:2`）。脚本不负责改基础镜像来源。
@@ -213,7 +213,7 @@ usage() {
   -h, --help
 
 安全边界（脚本强制）：只写临时目录；专用项目/容器/网络名；panel 仅绑
-127.0.0.1 随机端口；不挂 docker.sock；不启动 NapCat；不连 LLM/外部服务；
+127.0.0.1 随机端口；不挂 docker.sock；不启动平台服务；不连 LLM/外部服务；
 不 push 公共 registry；结束核对生产容器 ID 集合未变。
 EOF
 }
@@ -632,14 +632,8 @@ verify_platform() {
 patch_core_toml() {
     local file=$1 token=$2
     awk -v token="$token" '
-        /^\[adapters\.qq\][[:space:]]*$/ { in_qq = 1 }
-        /^\[/ && !/^\[adapters\.qq\][[:space:]]*$/ { in_qq = 0 }
         /^management_access_token[[:space:]]*=/ {
             print "management_access_token = \"" token "\""
-            next
-        }
-        in_qq && /^enabled[[:space:]]*=[[:space:]]*true[[:space:]]*$/ {
-            print "enabled = false"
             next
         }
         { print }
@@ -688,8 +682,9 @@ EOF
     sed -i.bak -E "s|^access_token[[:space:]]*=.*$|access_token = \"$token\"|" "$PROJECT/config/panel.toml"
     rm -f "$PROJECT/config/panel.toml.bak"
 
-    grep -q '^enabled = false$' "$PROJECT/config/core.toml" \
-        || die project "未能关闭 core.toml 的 QQ 适配器"
+    if grep -Eq '^[[:space:]]*\[(instances|adapters)(\.|\])' "$PROJECT/config/core.toml"; then
+        die project "隔离配置不得预置平台实例"
+    fi
     grep -q "management_access_token = \"$token\"" "$PROJECT/config/core.toml" \
         || die project "未能写入 core management token"
     grep -q '^connect_url = "ws://core:3132"$' "$PROJECT/config/panel.toml" \
@@ -698,7 +693,7 @@ EOF
         || die project "未能写入 panel access_token"
     grep -q '^api_key = ""$' "$PROJECT/config/core.toml" \
         || die project "core.toml 意外带上了 LLM api_key（本测试不连 LLM）"
-    record PASS "project" "隔离配置就绪：随机 management token、QQ 关闭、Panel→ws://core:3132、无 LLM key"
+    record PASS "project" "隔离配置就绪：随机 management token、无平台实例、Panel→ws://core:3132、无 LLM key"
 
     cat >"$PROJECT/docker-compose.override.yml" <<EOF
 # 本文件由 tests/smoke-compose-image-pair.sh 生成：只做隔离覆盖，不改模板。
@@ -707,7 +702,7 @@ services:
   core:
     container_name: $UNIQ-core
     restart: "no"
-    # 模板默认挂 /var/run/docker.sock —— 本测试显式去掉，只留临时 config/data。
+    # 仅挂载测试用配置和数据目录。
     volumes: !override ["./config:/config", "./data:/data"]
     ports: !reset []
   panel:
@@ -715,9 +710,6 @@ services:
     restart: "no"
     # 模板默认 "8080:8080"（生产端口）——只绑回环随机端口。
     ports: !override ["127.0.0.1:$PANEL_PORT:8080"]
-  # 模板里的 NapCat：挂到永不启用的 profile，连 up 不带服务名也不会起。
-  napcat:
-    profiles: ["wave2-pair-never"]
 networks:
   echo-agent:
     name: $UNIQ-net
@@ -813,7 +805,7 @@ compose_pull_and_up() {
         die up "docker compose up 失败"
     fi
     COMPOSE_UP=1
-    record PASS "up" "隔离项目已启动：只起 core/panel（无 NapCat、无 docker.sock）"
+    record PASS "up" "隔离项目已启动：只起 core/panel（无 docker.sock）"
 
     local names
     names=$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT_NAME" --format '{{.Names}}' | sort | tr '\n' ' ')
@@ -822,12 +814,6 @@ compose_pull_and_up() {
     else
         die up "项目容器集合异常：$names"
     fi
-    local images
-    images=$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT_NAME" --format '{{.Image}}' | sort)
-    if printf '%s\n' "$images" | grep -qi 'napcat'; then
-        die up "项目里出现了 NapCat 容器：$images"
-    fi
-    record PASS "up" "项目内没有任何 NapCat 镜像/容器"
 }
 
 container_checks() {

@@ -97,7 +97,7 @@ const digestPattern = /^sha256:[0-9a-f]{64}$/;
 const serviceNames = sorted(Object.keys(compose.services ?? {}));
 
 // ── 1. compose 解析结果：这一对镜像就是被 digest 引用的那对 ──────────────
-check('compose 只启用 core/panel 两个服务（napcat 被 profile 排除）', () => {
+check('compose 只启用 core/panel 两个服务', () => {
   equal(serviceNames, ['core', 'panel'], 'services');
 });
 
@@ -130,7 +130,7 @@ check('容器名带本次专用前缀，且不等于生产容器名', () => {
   for (const name of names) {
     assert.ok(name, 'container_name 缺失');
     assert.ok(name.startsWith(`${project}-`), `${name} 不以 ${project}- 开头`);
-    assert.ok(!['echo-agent-core', 'echo-agent-panel', 'napcat'].includes(name), `${name} 是生产容器名`);
+    assert.ok(!['echo-agent-core', 'echo-agent-panel'].includes(name), `${name} 是生产容器名`);
   }
   assert.notEqual(names[0], names[1]);
 });
@@ -145,7 +145,6 @@ check('core 不发布宿主端口，panel 只绑 127.0.0.1:<本次端口>:8080',
   assert.equal(String(binding.published), panelPort, 'panel 宿主端口不是本次随机端口');
   assert.equal(binding.target, 8080);
   assert.notEqual(panelPort, '8080', '不允许占用生产面板端口 8080');
-  assert.notEqual(panelPort, '6099', '不允许占用 NapCat WebUI 端口 6099');
 });
 
 check('挂载只有临时目录的 config/data：没有 docker.sock、没有生产配置', () => {
@@ -179,7 +178,7 @@ check('没有 privileged / host 网络 / 外部服务凭据', () => {
   const text = JSON.stringify(compose);
   assert.doesNotMatch(text, /"privileged"\s*:\s*true/, 'privileged 容器');
   assert.doesNotMatch(text, /"network_mode"\s*:\s*"host"/, 'host 网络');
-  for (const key of ['DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'NAPCAT_']) {
+  for (const key of ['DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY']) {
     assert.ok(!text.includes(key), `compose 里出现 ${key}`);
   }
 });
@@ -279,7 +278,7 @@ if (containers) {
       for (const entry of meta.Config?.Env ?? []) {
         assert.doesNotMatch(
           entry,
-          /^(DEEPSEEK_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|NAPCAT_)/,
+          /^(DEEPSEEK_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)/,
           `${label} 环境里有 ${entry.split('=')[0]}`,
         );
       }

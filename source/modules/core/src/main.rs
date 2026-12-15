@@ -1258,7 +1258,6 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     for handle in module_instances {
         let name = handle.instance.name.clone();
         let platform = handle.instance.platform().to_string();
-        instances.register(handle.instance.clone());
         tracing::info!(
             instance = %name,
             platform = %platform,
@@ -1267,10 +1266,12 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         // 实例匹配放宽（泛化 S6 / 01b §D.4）：命中实例表 → 用其归属人格；
         // 未命中（其他平台的实例模块 / 未登记实例）→ 默认人格，仍注册
         // 入站 worker 与消息工具，不再跳过。
-        let persona = match platform_instances
-            .iter()
-            .find(|instance| instance.id == name)
-        {
+        let configured = platform_instances.iter().find(|instance| instance.id == name);
+        instances.register_for(
+            handle.instance.clone(),
+            configured.map(|instance| instance.persona.clone()),
+        );
+        let persona = match configured {
             Some(instance) => instance.persona.clone(),
             None => {
                 tracing::info!(
@@ -2938,10 +2939,7 @@ pub(crate) const DEFAULT_ENABLED_EXTERNAL_IDS: [&str; 1] = [agent_module_workspa
 ///
 /// 平台实例模块（`echo-agent.instance.<平台>`，由 `[instances.<平台>]` 派生）
 /// **不算**外部可选模块：没有那段配置就没有这个条目，"在目录里"本身就等于
-/// 部署方显式声明过。漏掉这条的实测症状：`echo-agent.instance.qq` 被默认禁用
-/// → 不在 `ModulesList` 里 → 面板入口行的「实例」按钮消失（`ChatView` 的
-/// `instanceAvailable` 要求 modules 里有 instance 类模块），同时 persona 门控
-/// 把 QQ 工具包（10 个 send_*/get_* 工具）一并关掉。
+/// 部署方显式声明过。否则模块清单会缺失该平台，连带隐藏入口和工具。
 fn needs_explicit_enable(module_id: &str) -> bool {
     !agent_module_host::BUILTIN_MODULE_IDS.contains(&module_id)
         && !DEFAULT_ENABLED_EXTERNAL_IDS.contains(&module_id)
@@ -3079,13 +3077,10 @@ mod tests {
     /// 平台实例模块**默认启用**：它由 `[instances.<平台>]` 配置派生，没有
     /// 那段配置就没有这个条目——"存在"本身就是部署方的显式声明。
     ///
-    /// 锁住实测症状：`echo-agent.instance.qq` 被当成外部可选模块默认禁用 →
-    /// 不在 `ModulesList` 里 → 面板入口行的「实例」按钮消失、QQ 工具包 10 个
-    /// 工具被门控关掉。
     #[test]
     fn instance_modules_do_not_need_explicit_enable() {
         assert!(!needs_explicit_enable(
-            &crate::instance_manifests::module_id_for("qq")
+            &crate::instance_manifests::module_id_for("example")
         ));
     }
 

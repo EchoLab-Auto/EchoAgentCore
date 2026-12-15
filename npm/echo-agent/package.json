@@ -1,7 +1,7 @@
 {
   "name": "@echolab-auto/echo-agent",
   "version": "0.1.0",
-  "description": "EchoAgentCore + Panel + NapCat 的 Docker 一键部署 CLI（up/down/logs/status/update/doctor）",
+  "description": "EchoAgentCore + Panel 的 Docker 一键部署 CLI（up/down/logs/status/update/doctor）",
   "type": "module",
   "bin": {
     "echo-agent": "bin/echo-agent.js"
@@ -20,7 +20,6 @@
   },
   "keywords": [
     "echo-agent",
-    "qq-bot",
     "docker",
     "deploy"
   ],
