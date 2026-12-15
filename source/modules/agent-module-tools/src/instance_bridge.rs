@@ -29,8 +29,8 @@ use echo_defs::sanitize::{sensitive_local_path, OutboundPolicy};
 /// 模块实例出站闸门（2026-10 安全）：模块实例是消息出站的直接通道，发送前统一检查。
 ///
 /// - 文本命中脱敏器 → 按 [`OutboundPolicy`] 阻断（默认）或替换后照发；
-/// - 文件类参数（`file_path` / `file` / `image`）落在敏感目录（配置目录 /
-///   `~/.ssh` 等）→ 一律拒发（防"整文件打包外发"）。
+/// - 文件类参数（键名**由模块自报**：`outbound_file_keys`）落在敏感目录
+///   （配置目录 / `~/.ssh` 等）→ 一律拒发（防"整文件打包外发"）。
 ///
 /// `pattern` 命中来自脱敏器：注册密钥（精确值）+ 保守模式集。
 pub struct OutboundGate {
@@ -132,6 +132,14 @@ pub fn register_instance_tools_multi(
             }
         }
     }
+    // 出站闸门要查敏感目录的「文件参数键」**由模块自报**（不写死在宿主）。
+    let file_keys: Vec<String> = set
+        .instances
+        .iter()
+        .flat_map(|instance| instance.outbound_file_keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let mut registered = Vec::new();
     for spec in specs {
         let name = spec.name.clone();
@@ -140,6 +148,7 @@ pub fn register_instance_tools_multi(
             spec,
             instances: set.clone(),
             gate: gate.clone(),
+            file_keys: file_keys.clone(),
         }));
         registered.push((name, package));
     }
@@ -207,6 +216,9 @@ struct InstanceToolBridge {
     instances: InstanceSet,
     /// 出站闸门（None = 未启用脱敏，出站直投）。
     gate: Option<Arc<OutboundGate>>,
+    /// 工具参数里承载本机文件路径的键（**模块自报**，见
+    /// [`echo_defs::module_instance::ModuleInstance::outbound_file_keys`]）。
+    file_keys: Vec<String>,
 }
 
 #[async_trait]
@@ -230,7 +242,7 @@ impl crate::Tool for InstanceToolBridge {
         // （敏感文本按策略阻断/替换；文件参数命中敏感目录直接拒发）。不再按
         // `send` 前缀决定——那是「工具名 = 平台语义」的隐式假设。
         let arguments = match &self.gate {
-            Some(gate) => gate_outbound(&self.spec.name, arguments, gate)?,
+            Some(gate) => gate_outbound(&self.spec.name, arguments, gate, &self.file_keys)?,
             None => arguments,
         };
 
@@ -290,11 +302,13 @@ fn gate_outbound(
     name: &str,
     arguments: Value,
     gate: &OutboundGate,
+    file_keys: &[String],
 ) -> Result<Value, crate::ToolError> {
     use crate::ToolError;
     // 1) 文件参数：落在敏感目录（配置 / 凭据目录）→ 直接拒发。
-    for key in ["file_path", "file", "image"] {
-        if let Some(raw) = arguments.get(key).and_then(|value| value.as_str()) {
+    //    哪些键是文件路径**由模块自己声明**（`InstanceContribution.outbound_file_keys`）。
+    for key in file_keys {
+        if let Some(raw) = arguments.get(key.as_str()).and_then(|value| value.as_str()) {
             if let Some(path) = sensitive_local_path(raw, &gate.protected_paths) {
                 tracing::warn!(
                     tool = name,

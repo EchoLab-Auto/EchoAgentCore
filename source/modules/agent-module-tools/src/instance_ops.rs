@@ -22,18 +22,6 @@ use std::sync::Arc;
 use agent_module_management::protocol::BackendEvent;
 use echo_defs::module_instance::{InstanceRegistry, ModuleInstance};
 
-/// 写方法：这些方法的配置在**共享段**（gating 平台跨实例一致），调用后要
-/// 对齐同 platform 的其余实例并刷新状态。
-///
-/// 为什么是常量表：它是**平台行为契约**（哪些方法写共享段），不是可推导
-/// 事实。新增写方法必须在这里加一行——漏了会表现为"改了实例 A，B 没跟上"。
-const SHARED_WRITE_METHODS: &[&str] = &[
-    "set_gate_mode",
-    "update_allowlist",
-    "update_denylist",
-    "set_owner",
-];
-
 /// 管理通道的执行器：注册表 + 事件出口，两件事。
 pub struct InstanceOpRunner<H: crate::instance_commands::InstanceCommandHost + ?Sized> {
     host: Arc<H>,
@@ -58,7 +46,11 @@ impl<H: crate::instance_commands::InstanceCommandHost + ?Sized> InstanceOpRunner
                 return;
             }
         };
-        if SHARED_WRITE_METHODS.contains(&method) {
+        // 跨实例共享的写方法**由模块自己声明**（`shared_write_methods`）：
+        // 写了共享段的方法，调用后对同平台其它实例对齐一次。宿主不认识方法名。
+        let shared_write = target.shared_write_methods();
+        let is_shared_write = shared_write.iter().any(|name| name == method);
+        if is_shared_write {
             broadcast_to_same_platform(&instances, instance, method, payload.clone()).await;
         }
         let succeeded = match invoke_method(target.clone(), method, payload).await {
@@ -73,7 +65,7 @@ impl<H: crate::instance_commands::InstanceCommandHost + ?Sized> InstanceOpRunner
         };
         // 写方法完成后刷新状态（读类查询不重复下发）；读路径 `get_state`
         // 成功也推送（Panel 首屏）。
-        if SHARED_WRITE_METHODS.contains(&method) || (succeeded && method == "get_state") {
+        if is_shared_write || (succeeded && method == "get_state") {
             self.emit_state(Arc::clone(&target));
         }
     }
@@ -150,8 +142,7 @@ pub fn resolve_instance(
 }
 
 /// 写方法跨实例对齐（best-effort）：目标 = 与源实例**相同 platform** 的其它
-/// 实例；源实例未声明 `gating` 能力时不广播（每实例独立门控的平台不做共享段
-/// 对齐）。
+/// 实例。只有模块在 `shared_write_methods` 里声明过的方法才会走到这里。
 pub async fn broadcast_to_same_platform(
     instances: &Arc<InstanceRegistry>,
     skip: &str,
@@ -161,9 +152,6 @@ pub async fn broadcast_to_same_platform(
     let Some(source) = instances.get(skip) else {
         return;
     };
-    if !source.gating_capabilities() {
-        return;
-    }
     let source_platform = source.platform().to_string();
     for name in instances.names() {
         if name == skip {
@@ -218,18 +206,4 @@ mod tests {
         assert!(resolve_instance(&registry, "ghost").is_err());
     }
 
-    /// 写方法表：它是平台行为契约，改动必须显式（这条测试是"改它要想一想"
-    /// 的提醒，而不是永不可变的断言）。
-    #[test]
-    fn shared_write_methods_are_the_known_platform_contract() {
-        assert_eq!(
-            SHARED_WRITE_METHODS,
-            &[
-                "set_gate_mode",
-                "update_allowlist",
-                "update_denylist",
-                "set_owner"
-            ]
-        );
-    }
 }

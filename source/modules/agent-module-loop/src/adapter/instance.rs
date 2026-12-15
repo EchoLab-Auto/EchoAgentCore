@@ -273,9 +273,14 @@ impl echo_defs::module_instance::ModuleInstance for RemoteInstance {
             .collect()
     }
 
-    fn gating_capabilities(&self) -> bool {
-        // 泛化 S5（01b §D.2 a′）：写方法广播的源实例能力位。
-        self.contribution.capabilities.gating
+    fn shared_write_methods(&self) -> Vec<String> {
+        // 跨实例共享写入的方法由模块自报（写的是同平台的共享配置）。
+        self.contribution.shared_write_methods.clone()
+    }
+
+    fn outbound_file_keys(&self) -> Vec<String> {
+        // 出站闸门要查敏感目录的文件参数键由模块自报。
+        self.contribution.outbound_file_keys.clone()
     }
 
     fn sends_text(&self) -> bool {
@@ -334,27 +339,9 @@ impl echo_defs::module_instance::InstanceManagement for RemoteInstanceManagement
         payload: Value,
     ) -> Result<Value, echo_defs::module_instance::InstanceError> {
         let instance = self.instance()?;
-        let gating_methods = [
-            "set_gate_mode",
-            "get_gate_mode",
-            "update_allowlist",
-            "update_denylist",
-            "get_filter_config",
-            "set_owner",
-            "get_owner",
-        ];
-        let login_methods = ["login_status", "login_qrcode"];
-        let capability = if gating_methods.contains(&method) {
-            instance.contribution.capabilities.gating
-        } else if login_methods.contains(&method) {
-            instance.contribution.capabilities.login
-        } else if method == "get_groups" {
-            instance.contribution.capabilities.groups
-        } else if method == "get_friends" {
-            instance.contribution.capabilities.friends
-        } else {
-            true
-        };
+        // 方法 → 能力位的对应关系**由模块自己声明**（`capabilities.method_capabilities`）：
+        // 宿主不认识任何一个方法名，只查表。未声明的方法不受门控（放行）。
+        let capability = instance.contribution.capabilities.allows(method);
         instance
             .invoke_op(
                 capability,
@@ -837,12 +824,23 @@ mod tests {
                 friends: false,
                 gating: true,
                 login: true,
+                // 方法 → 能力位：模块自报，宿主只查表（这里用测试自定的方法名）。
+                method_capabilities: [
+                    ("set_gate_mode".to_string(), "gating".to_string()),
+                    ("login_status".to_string(), "login".to_string()),
+                    ("get_groups".to_string(), "groups".to_string()),
+                    ("get_friends".to_string(), "friends".to_string()),
+                ]
+                .into_iter()
+                .collect(),
             },
             config_schema: None,
             ui: None,
             session_labels: None,
             tools: Vec::new(),
             skills: Vec::new(),
+            shared_write_methods: vec!["set_gate_mode".into()],
+            outbound_file_keys: vec!["file_path".into()],
         }
     }
 

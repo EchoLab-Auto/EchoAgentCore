@@ -43,6 +43,33 @@ pub struct InstanceCapabilities {
     #[serde(default)]
     /// 支持登录管理。
     pub login: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    /// **方法 → 能力位名**的声明（模块自己说「这个方法要哪个能力位」）。
+    ///
+    /// 能力位名即上面几个 bool 字段名（`gating` / `login` / `groups` /
+    /// `friends` / `send_text` / `send_media`）。未声明的方法不受能力位门控
+    /// （放行）；声明了但对应能力位是 false → 拒绝；能力位名不认识 → 拒绝
+    /// （fail-closed）。
+    ///
+    /// 此前宿主把这份对应关系写死在代码里（一张「门控方法名 / 登录方法名 /
+    /// 目录方法名」的表）——那是平台词汇。现在模块自报，宿主只查表。
+    pub method_capabilities: std::collections::BTreeMap<String, String>,
+}
+
+impl InstanceCapabilities {
+    /// 某个方法在本实例上是否被能力位允许（未声明 = 放行）。
+    pub fn allows(&self, method: &str) -> bool {
+        match self.method_capabilities.get(method).map(String::as_str) {
+            None => true,
+            Some("gating") => self.gating,
+            Some("login") => self.login,
+            Some("groups") => self.groups,
+            Some("friends") => self.friends,
+            Some("send_text") => self.send_text,
+            Some("send_media") => self.send_media,
+            Some(_) => false,
+        }
+    }
 }
 
 /// 模块实例声明；作为 `Custom.payload` 的 DTO。
@@ -73,10 +100,20 @@ pub struct InstanceContribution {
     /// 实例贡献给提示词的技能声明（2026-12 能力统一）。
     ///
     /// 此前实例模块能交工具、交不了技能：技能只有"模块级贡献"一条路。真实的
-    /// 缺口很具体——QQ 那类模块带的操作知识（发图/撤回/群管理的踩坑）是**平台
+    /// 缺口很具体——实例模块带的操作知识（发图/撤回/群管理的踩坑）是**平台
     /// 语义**，而它只在实例里，于是那些知识只能写进模块仓的 README，进不了
     /// 模型的提示词。
     pub skills: Vec<SkillDecl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// 跨实例共享写入的方法名（模块自报）：这些方法改的是同一平台的共享配置，
+    /// 宿主在写成功后对同平台其它实例做一次 best-effort 对齐。
+    ///
+    /// 空 = 每实例独立（不广播）。方法名是模块自己的词汇。
+    pub shared_write_methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// 工具参数里承载**本机文件路径**的键名（模块自报）：出站闸门按它检查
+    /// 参数值是否落在受保护目录。空 = 不检查文件参数。
+    pub outbound_file_keys: Vec<String>,
 }
 
 impl InstanceContribution {
@@ -279,6 +316,8 @@ mod tests {
             session_labels: None,
             tools: vec![],
             skills: vec![SkillDecl::new("正文", "qq-transport")],
+            shared_write_methods: vec!["set_gate_mode".into()],
+            outbound_file_keys: vec!["file_path".into()],
         };
         let round = instance_from_custom(&with_skill.clone().into_custom()).expect("往返");
         assert_eq!(round, with_skill);
@@ -328,6 +367,28 @@ mod tests {
         }
     }
 
+    /// 方法 → 能力位由**模块自报**：宿主只查表。
+    /// 未声明的方法放行；声明的按能力位判；不认识的位名 fail-closed。
+    #[test]
+    fn method_capabilities_are_declared_by_the_module() {
+        let caps = InstanceCapabilities {
+            gating: true,
+            login: false,
+            method_capabilities: [
+                ("set_gate_mode".to_string(), "gating".to_string()),
+                ("login_qrcode".to_string(), "login".to_string()),
+                ("weird".to_string(), "no_such_capability".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..InstanceCapabilities::default()
+        };
+        assert!(caps.allows("set_gate_mode"), "声明 gating 且能力位为 true → 放行");
+        assert!(!caps.allows("login_qrcode"), "声明 login 但能力位为 false → 拒");
+        assert!(caps.allows("any_other_method"), "未声明的方法不受门控");
+        assert!(!caps.allows("weird"), "不认识的能力位名 → fail-closed");
+    }
+
     #[test]
     fn instance_identity_must_agree_with_invoke_target() {
         let instance = InstanceContribution {
@@ -340,6 +401,8 @@ mod tests {
             session_labels: None,
             tools: vec![],
             skills: vec![],
+            shared_write_methods: vec![],
+            outbound_file_keys: vec![],
         };
         let Contribution::Custom { payload, .. } = instance.clone().into_custom() else {
             unreachable!()

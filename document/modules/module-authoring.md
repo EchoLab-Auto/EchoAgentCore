@@ -524,10 +524,13 @@ SDK 侧实现 `InstanceModule`（`echo-module-sdk`）：`configure`（收配置�
 | --- | --- |
 | `name` / `platform` / `display_name` | 实例名（= Invoke 前缀，全局唯一）/ 平台标识（会话作用域）/ 展示名 |
 | `capabilities` | 能力位（`send_text` / `send_media` / `groups` / `friends` / `gating` / `login`）——**fail-closed**：未声明的调用宿主直接拒绝，不发起 Invoke |
+| `capabilities.method_capabilities` | **方法 → 能力位名**（如 `{"set_gate_mode": "gating"}`）：模块自己说哪个方法归哪个能力位管；宿主只查表，不认识任何方法名。未声明的方法不受能力位门控 |
 | `config_schema` | 配置 JSON Schema（校验 / 面板表单） |
 | `ui` | 管理界面描述符（Panel 通用渲染器按 `ui.version` 呈现，宿主零平台逻辑） |
 | `session_labels` | 会话分组标签（如 `{"dm":"私聊","group":"群"}`） |
 | **`tools`** | **对模型暴露的工具声明**（见下） |
+| `shared_write_methods` | **跨实例共享写入的方法名**：这些方法写的是同平台共享配置，宿主在写成功后对同平台其它实例对齐一次。空 = 每实例独立 |
+| `outbound_file_keys` | 工具参数里承载本机文件路径的**键名**：出站闸门按它检查是否落在受保护目录。空 = 不检查文件参数 |
 
 ### 工具声明（`tools`）
 

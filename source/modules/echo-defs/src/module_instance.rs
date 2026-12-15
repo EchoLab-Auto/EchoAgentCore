@@ -160,15 +160,19 @@ pub trait ModuleInstance: Send + Sync {
         None
     }
 
-    /// 能力位：`gating`（门控平台的共享配置写方法——`set_gate_mode` /
-    /// `update_allowlist` / `update_denylist` / `set_owner`——按平台跨
-    /// 实例共享）。
+    /// 跨实例共享写入的方法名（**模块自报**）：这些方法改的是同一平台的共享
+    /// 配置，宿主在调用成功后对同平台其它实例做一次 best-effort 对齐。
     ///
-    /// 宿主在写方法广播时校验**源实例**本能力位（泛化 S5 / 01b §D.2 a′）；
-    /// 远程模块实例返回 `InstanceContribution.capabilities.gating`。默认
-    /// `false`（未声明 = 每实例独立门控，不做跨实例对齐）。
-    fn gating_capabilities(&self) -> bool {
-        false
+    /// 默认空 = 不做跨实例对齐（每实例独立）。方法名是模块自己的词汇，宿主
+    /// 不认识任何一个。
+    fn shared_write_methods(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// 工具参数里承载**本机文件路径**的键名（**模块自报**）：出站闸门按它
+    /// 检查参数值是否落在受保护目录（配置 / 凭据）。默认空 = 不检查文件参数。
+    fn outbound_file_keys(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// 宿主按本能力位（而非 platform）筛选可注册消息工具的模块实例
@@ -193,11 +197,11 @@ pub trait ModuleInstance: Send + Sync {
 ///
 /// 定义在 `echo-defs`（定义层）；`echo-instance` re-export 保持旧路径兼容。
 ///
-/// 平台专属管理能力的目标形态（2026-10 模块实例管理通道；本 trait 已是唯一能力扩展）：
+/// 模块实例的管理面（2026-10 模块实例管理通道；本 trait 是唯一能力扩展）：
 ///
 /// - 管理动作经 **method 路由表**（[`InstanceManagement::invoke_custom`]）
-///   异步执行——方法名由平台自定义；约定与模块协议 `custom op` 及线协议
-///   `InvokeInstanceOp` 同名直通（`set_gate_mode` / `update_allowlist` / …）；
+///   异步执行——**方法名与参数由模块自己定义**，宿主不认识任何一个；线协议
+///   `InvokeInstanceOp` 的名字原样透传；
 /// - UI / 管理状态经 [`InstanceManagement::cached_state`] **同步读**
 ///   （inproc = 内部状态投影；remote = epoch 缓存）——实现必须零 IO、
 ///   不可阻塞（调用方在命令处理路径上同步读取）。
@@ -208,20 +212,13 @@ pub trait ModuleInstance: Send + Sync {
 pub trait InstanceManagement: Send + Sync {
     /// 当前 UI / 管理状态文档（同步读、零 IO；`None` = 暂无状态）。
     ///
-    /// 约定键（与实例模块规范的 UI 描述符 `bind` 对齐；实现可扩展）：
-    /// - `instance`：`{ persona?, container?, webui_url?, onebot_url?, bind_address? }`
-    /// - `online` / `self_id`：连接态快照
-    /// - `gate`：`{ mode, allowlist_users[], allowlist_groups[], denylist_users[], denylist_groups[] }`
-    /// - `owner`：管理员 id（0 = 未设置）
+    /// 形状（键名 / 层级）**由模块自己定义**，与它声明的 UI 描述符 `bind`
+    /// 对齐——宿主只原样转发给面板，不解释内容。
     fn cached_state(&self) -> Option<Value>;
 
-    /// 执行一个管理方法（写路径；方法名与参数由平台定义）。
+    /// 执行一个管理方法（写路径；方法名与参数由模块定义）。
     ///
-    /// 推荐方法名（与 QQ 参考实现对齐，供跨平台消费方复用）：
-    /// `set_gate_mode` / `get_gate_mode` / `update_allowlist` /
-    /// `update_denylist` / `get_filter_config` / `set_owner` / `get_owner` /
-    /// `login_status` / `login_qrcode` / `get_groups` / `get_friends` /
-    /// `instance_info`。未知方法返回可读错误（fail-closed）。
+    /// 未知方法返回可读错误（fail-closed）。
     async fn invoke_custom(&self, method: &str, payload: Value) -> Result<Value, InstanceError>;
 }
 

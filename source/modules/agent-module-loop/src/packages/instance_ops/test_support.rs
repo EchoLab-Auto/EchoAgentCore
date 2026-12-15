@@ -75,8 +75,15 @@ impl echo_defs::module_instance::ModuleInstance for MockInstance {
     fn management(&self) -> Option<&dyn echo_defs::module_instance::InstanceManagement> {
         Some(self)
     }
-    fn gating_capabilities(&self) -> bool {
-        self.gating
+    fn shared_write_methods(&self) -> Vec<String> {
+        if self.gating {
+            ["set_gate_mode", "update_allowlist", "update_denylist", "set_owner"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        }
     }
 }
 
