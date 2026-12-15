@@ -272,6 +272,32 @@ fn unauthorized_response() -> tokio_tungstenite::tungstenite::handshake::server:
     response
 }
 
+/// 管理 WS 握手响应头：Core 版本（`CARGO_PKG_VERSION`）。
+///
+/// Panel 在握手响应上读它（Panel 仓 `echo-web-server/src/proxy.rs` 的
+/// `CORE_VERSION_HEADER` 是同一个字符串契约），用于在「上游 Core」卡片上显示
+/// 每台 Core 的版本号。
+///
+/// **为什么走握手响应头而不是一条事件**：
+/// - 探活泵只握手不建订阅（只 `connect` 后立刻 drop）——握手头对它天然可得，
+///   事件收不到；
+/// - 版本是**连接的属性**：断线重连时自动刷新，不需要另起状态机；
+/// - 不需要新增协议变体（`BackendEvent` 多一个字段要同步 TS 生成物）。
+///
+/// 旧版 Core 不发这个头 → Panel 侧读到 `None`（界面上不显示版本）。
+pub const VERSION_HEADER: &str = "x-echo-agent-version";
+
+/// 给管理 WS 握手响应盖上 Core 版本头（见 [`VERSION_HEADER`]）。
+fn stamp_version_header(
+    mut response: tokio_tungstenite::tungstenite::handshake::server::Response,
+) -> tokio_tungstenite::tungstenite::handshake::server::Response {
+    response.headers_mut().insert(
+        VERSION_HEADER,
+        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    response
+}
+
 /// 联邦监听的最终布局规划（2026-10「缺省合并」语义）：
 ///
 /// | `[federation].listen` | 结果 |
@@ -680,7 +706,7 @@ async fn accept_standalone_ws(
             *level_out2
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = level;
-            Ok(response)
+            Ok(stamp_version_header(response))
         },
         Some(panel_ws_config()),
     )
@@ -740,7 +766,7 @@ async fn accept_merged_ws(
                     *token_out2
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = presented;
-                    Ok(response)
+                    Ok(stamp_version_header(response))
                 }
                 None => Err(unauthorized_response()),
             }
@@ -1569,6 +1595,49 @@ mod tests {
         drop(ws);
     }
 
+    /// 管理 WS 握手响应必须带 Core 版本头（[`VERSION_HEADER`]）。
+    ///
+    /// Panel 的「上游 Core」卡片据此显示每台 Core 的版本号：它在握手响应上
+    /// 读这个头（探活泵只握手不建订阅，事件收不到）。头名改了一边没改的
+    /// 表现是「版本号永远不显示」，不会报错——所以这里把它钉住。
+    #[tokio::test]
+    async fn management_ws_handshake_advertises_core_version() {
+        let (bridge, _handle) = crate::protocol::create_bridge();
+        let bridge = Arc::new(bridge);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let _ = serve_with_listener_and_token(
+                listener,
+                bridge,
+                "secret-token".into(),
+                None,
+                None,
+            )
+            .await;
+        });
+
+        let mut request =
+            tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                format!("ws://{addr}").as_str(),
+            )
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", "Bearer secret-token".parse().unwrap());
+        let (ws, response) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("authorized handshake must succeed");
+        let version = response
+            .headers()
+            .get(VERSION_HEADER)
+            .expect("握手响应必须带 Core 版本头")
+            .to_str()
+            .unwrap();
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        drop(ws);
+    }
+
     // ── 端口合并（合并监听端：令牌分类 / 启动校验 / 端到端路由）──────
 
     /// 分类决策表六行 + 联邦优先于“空管理令牌”兼容分支。
@@ -1886,9 +1955,19 @@ mod tests {
         observed_ws.close(None).await.ok();
 
         // ① 管理令牌 → 管理通道：命令送达后端。
-        let (mut mgmt_ws, _) = tokio_tungstenite::connect_async(client_request(Some("mgmt-tok")))
-            .await
-            .expect("management token must upgrade");
+        let (mut mgmt_ws, mgmt_response) =
+            tokio_tungstenite::connect_async(client_request(Some("mgmt-tok")))
+                .await
+                .expect("management token must upgrade");
+        // 合并监听同样要盖版本头：缺省就是合并模式，Panel 连的正是这条路径。
+        assert_eq!(
+            mgmt_response
+                .headers()
+                .get(VERSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(env!("CARGO_PKG_VERSION")),
+            "merged-port handshake must advertise the Core version too"
+        );
         let text =
             crate::protocol::serialize_command(&BackendCommand::SwitchModel { model: "m".into() });
         mgmt_ws
