@@ -1112,6 +1112,8 @@ pub(crate) async fn handle_federation_query(
             let mut resolved = cfg.clone();
             resolved.apply_active_profile();
             let active = serde_json::json!({
+                // `active_api` 可能带 `:模型`（全局激活到模型级）；原样送出，
+                // 由前端按同一套 `parse_ref` 口径解释。
                 "name": cfg.active_api,
                 "provider": resolved.provider,
                 "model": resolved.model,
@@ -1128,6 +1130,8 @@ pub(crate) async fn handle_federation_query(
                         "name": p.name,
                         "provider": p.provider,
                         "model": p.model,
+                        // 模型清单是**候选名**，不含任何凭据，可以过线。
+                        "models": p.models,
                         "base_url": p.base_url,
                         "key_set": !p.api_key.is_empty(),
                         "thinking": p.thinking,

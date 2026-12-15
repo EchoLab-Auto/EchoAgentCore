@@ -97,6 +97,7 @@ WebSocket API 下发，持久化统一在 Core 进程内完成。
 | 迁移 | 触发条件 | 行为 |
 | --- | --- | --- |
 | `api_profiles` 按名去重 | 总是 | 保留首个同名 profile（历史上重复持久化 bug 的自愈） |
+| 模型清单缺省 | `api_profiles[i].models` / `[agent].models` 不存在 | 视为空清单（`#[serde(default)]`）。空 = 还没拉过，不是错误；落盘时省略（`skip_serializing_if`），所以老配置序列化后逐字不变 |
 | `command_prefix` 归一化 | 值为空 | 填 `/` |
 | `ECHO_ACCESS_TOKEN` 覆盖 | 环境变量存在 **且** 该平台 `enabled` | 写入共享层 `server.access_token`（覆盖配置文件里的值） |
 | `mode = "builtin"` 清空 | 该平台 `mode` 为 `builtin` | 打警告并清空 → 按 `module` 模式运行（内置路径已随实例模块化移除） |

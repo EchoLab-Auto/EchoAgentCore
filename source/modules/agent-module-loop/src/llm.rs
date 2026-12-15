@@ -12,9 +12,7 @@
 //! 公开路径与函数签名保持原样（`echo_agent::llm::create_provider` 等），
 //! 既有调用点零改动。
 
-pub use agent_module_provider_llm::{
-    kimi_base_url, ProviderConfig, ProxyResolver, UsageRecorder,
-};
+pub use agent_module_provider_llm::{kimi_base_url, ProviderConfig, ProxyResolver, UsageRecorder};
 pub use echo_defs::llm::{LlmError, LlmProvider};
 pub use echo_defs::message::{
     ChatChunk, ChatMessage, ChatRequest, ChatResponse, ChatRole, ToolCall, ToolCallDelta, Usage,
@@ -31,7 +29,11 @@ use crate::config::AgentConfig;
 use crate::metrics::MetricsStore;
 
 /// 把 `AgentConfig` 投影成模块侧的 provider 配置（只取 provider 相关字段）。
-fn project(cfg: &AgentConfig) -> ProviderConfig {
+///
+/// `pub(crate)`：除了建 provider，"列模型"（`Agent::refresh_api_models`）也要
+/// 这份投影——两处各拼一遍迟早会漏一个字段（`thinking` 漏掉就是 DeepSeek
+/// 思考模式静默失效的那类故障）。
+pub(crate) fn project(cfg: &AgentConfig) -> ProviderConfig {
     ProviderConfig {
         provider: cfg.provider.clone(),
         base_url: cfg.base_url.clone(),

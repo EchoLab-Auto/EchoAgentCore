@@ -29,7 +29,7 @@ group: Core
 | `instance_start` | builtin | Start a platform instance module. Use 'all' to start all configured instances.｜包：`echo-agent.tools.builtin` |
 | `instance_status` | builtin | Check the status of all platform instance modules. Returns which are running, connected, or stopped.｜包：`echo-agent.tools.builtin` |
 | `instance_stop` | builtin | Stop a running platform instance module. Use 'all' to stop all running instances.｜包：`echo-agent.tools.builtin` |
-| `list_api_profiles` | builtin | 列出可用的模型供应商（API profile）：名称 / 服务商 / 模型 / 端点 / API Key 就绪状态。用于为 spawn_subagent 的 `profile` 参数挑选目标模型（模型选择规范见 model-profiles…｜包：`echo-agent.tools.builtin` |
+| `list_api_profiles` | builtin | 列出可用的模型供应商：名称 / 服务商 / 当前模型 / 可用模型清单 / 端点 / API Key 就绪状态。用于为 spawn_subagent 的 `profile` 参数挑选目标（可写 `供应商:模型` 临时指定模型；模型选择规范见…｜包：`echo-agent.tools.builtin` |
 | `list_files` | builtin | List files in a directory. Shows file names, sizes, and types. Use this to explore the project structure. Path may carry…｜包：`echo-agent.tools.builtin` |
 | `list_sessions` | builtin | 列出当前人格的历史会话及最近消息。只读；结果按最近活跃排序，支持 limit（默认50，最大200）。｜包：`echo-agent.tools.builtin` |
 | `read_file` | builtin | Read the contents of a file in the project. Returns the file content with line numbers. Use this to examine source code,…｜包：`echo-agent.tools.builtin` |

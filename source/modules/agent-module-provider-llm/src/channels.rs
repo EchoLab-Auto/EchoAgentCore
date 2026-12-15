@@ -360,6 +360,10 @@ fn project(spec: &Spec) -> ApiChannelInfo {
         login: spec.login.map(str::to_string),
         model_placeholder: spec.model_placeholder.to_string(),
         base_url_placeholder: spec.base_url_placeholder.to_string(),
+        // **不写进 Spec**：它是"能不能列模型"这一个事实的投影，真值在
+        // `providers::models`（列模型的实现方）。写进表就等于同一件事有两份，
+        // 而这两份一旦漂移，界面会出现一个点了必然报错的按钮。
+        supports_model_list: crate::supports_listing(spec.provider),
     }
 }
 
@@ -474,6 +478,33 @@ mod tests {
                 channel.provider
             );
         }
+    }
+
+    /// 「能不能列模型」这一列必须与列模型实现同口径。
+    ///
+    /// 它是 `supports_listing` 的投影，不是表里另写的一份：一旦漂移，界面就会
+    /// 出现一个"点了必报错"的按钮（ChatGPT 订阅正是这种情况）。
+    #[test]
+    fn model_listing_flag_matches_the_implementation() {
+        for channel in channels() {
+            assert_eq!(
+                channel.supports_model_list,
+                crate::supports_listing(&channel.provider),
+                "通道 {} 的 supports_model_list 与实现不一致",
+                channel.provider
+            );
+        }
+        // 至少要有两条真实取值各异的两侧（否则这个断言等于没测）。
+        let chatgpt = channels()
+            .into_iter()
+            .find(|c| c.provider == "openai-chatgpt")
+            .expect("ChatGPT 通道必须在表里");
+        assert!(!chatgpt.supports_model_list, "订阅通道没有模型列表接口");
+        let deepseek = channels()
+            .into_iter()
+            .find(|c| c.provider == "deepseek")
+            .expect("DeepSeek 通道必须在表里");
+        assert!(deepseek.supports_model_list);
     }
 
     /// 表里登记的余额域名必须真的被余额实现认。

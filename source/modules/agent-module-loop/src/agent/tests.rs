@@ -2618,6 +2618,7 @@ async fn test_api_config_profile_empty_fields_fall_back() {
             reasoning_effort: crate::config::ReasoningEffort::Max,
 
             proxy_mode: echo_defs::proxy::ProxyMode::default(),
+            models: Vec::new(),
         });
 
     apply_via_provider_module(
@@ -4267,6 +4268,7 @@ fn probe_config_resolves_active_profile_and_named_profiles() {
         reasoning_effort: crate::config::ReasoningEffort::Max,
 
         proxy_mode: echo_defs::proxy::ProxyMode::default(),
+        models: Vec::new(),
     });
     cfg.api_profiles.push(ApiProfile {
         name: "openai".into(),
@@ -4278,6 +4280,7 @@ fn probe_config_resolves_active_profile_and_named_profiles() {
         reasoning_effort: crate::config::ReasoningEffort::Low,
 
         proxy_mode: echo_defs::proxy::ProxyMode::default(),
+        models: Vec::new(),
     });
 
     // 默认配置（name=''）：合并激活 profile → provider 非空。

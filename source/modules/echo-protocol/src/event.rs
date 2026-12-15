@@ -828,6 +828,12 @@ pub enum BackendEvent {
     ApiConfigUpdated {
         provider: String,
         model: String,
+        /// 顶层默认配置的可用模型清单（`[agent].models`；空 = 还没拉过）。
+        ///
+        /// 与 `profiles[].models` 同源语义：设置页在"默认配置"这一档也要能
+        /// 给出模型下拉，不能只有 profile 有清单。
+        #[serde(default)]
+        models: Vec<String>,
         base_url: String,
         api_key_set: bool,
         #[serde(default)]
@@ -1078,6 +1084,26 @@ pub enum BackendEvent {
         message: String,
         /// Round-trip latency of the probe request, ms.
         latency_ms: u64,
+    },
+    /// 某条供应商配置的**可用模型清单**（`RefreshApiModels` 的应答）。
+    ///
+    /// ## 为什么失败也回这条
+    ///
+    /// 刷新模型失败的原因有一大半是**用户能立刻处理的**：没填 key、那条通道
+    /// 不提供列表接口、上游 404。把它们塞进 `Error` 会让面板弹一条红色 toast，
+    /// 而实际上"这家没有列表接口"是在设置页里应该**原位说明**的信息。所以
+    /// `models` 空 + `error` 非空 = 拿不到，界面照 `error` 显示提示，配置不变。
+    ///
+    /// 成功时 `models` 是**合并后**的清单（上游新项 + 保留的手填项），与随后
+    /// `ApiProfilesUpdated` 里的那份一致——面板两条路都能拿到同一结果。
+    ApiModels {
+        /// 刷新的配置名（空 = 顶层默认配置）。
+        name: String,
+        #[serde(default)]
+        models: Vec<String>,
+        /// 失败原因（空 = 成功）。可直接展示给用户。
+        #[serde(default)]
+        error: String,
     },
     /// API account balance (response to `QueryApiBalance`；目前仅 DeepSeek
     /// 官方端点支持 `/user/balance`）。
@@ -1826,7 +1852,14 @@ pub struct SessionApiOverrideEntry {
 pub struct ApiProfileInfo {
     pub name: String,
     pub provider: String,
+    /// 当前选中的模型（这条供应商配置此刻用哪个）。
     pub model: String,
+    /// 该供应商的可用模型清单（拉取或手填；空 = 还没拉过，界面退化为文本输入）。
+    ///
+    /// 面板据此渲染模型下拉。空数组不是错误——离线部署与不提供列表接口的
+    /// 网关永远不会有内容，那种情况下把 `model` 当成唯一选项。
+    #[serde(default)]
+    pub models: Vec<String>,
     #[serde(default)]
     pub base_url: String,
     pub api_key_set: bool,
@@ -1991,6 +2024,7 @@ impl BackendEvent {
             Self::ServiceInvokeResult { .. } => "ServiceInvokeResult",
             Self::ModuleEvent { .. } => "ModuleEvent",
             Self::TeamsList { .. } => "TeamsList",
+            Self::ApiModels { .. } => "ApiModels",
             Self::ApiTestResult { .. } => "ApiTestResult",
             Self::ChatGptLoginPending { .. } => "ChatGptLoginPending",
             Self::ChatGptLoginResult { .. } => "ChatGptLoginResult",

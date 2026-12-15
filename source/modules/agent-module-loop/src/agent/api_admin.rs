@@ -298,7 +298,8 @@ impl Agent {
         // 安全：新 provider 登记该 profile 的密钥（幂等）；计量归属 = profile
         // 名（余额/用量图表的命名空间一致）。
         self.register_config_secrets(&probe);
-        let built = self.build_provider(&probe)
+        let built = self
+            .build_provider(&probe)
             .map_err(|e| format!("模型 profile「{name}」provider 构建失败: {e}"))?;
         let provider: Arc<dyn LlmProvider> = Arc::from(built);
         let provider = match self.metrics() {
@@ -752,6 +753,122 @@ impl Agent {
         // 「一次读取快照」与「一次探针往返」两个副作用出口。
         let host = AgentApiAdminHost::new(Arc::clone(self));
         admin_api::run_test_api(&host, name).await;
+    }
+
+    /// 刷新某条配置的**可用模型清单**（`RefreshApiModels`）。
+    ///
+    /// ## 三条边界
+    ///
+    /// 1. **只改清单**：不动 provider / base_url / key / 当前模型。刷新是
+    ///    "看看这家还有哪些模型"，不是"换模型"——那条路是 `SwitchApi{"供应商:模型"}`。
+    /// 2. **不重建 provider**：清单是候选项，不影响正在跑的连接。
+    /// 3. **失败不写盘**：拿不到就只回 `ApiModels.error`，配置保持原样。
+    ///    一次网络抖动不该把用户填过的清单清空。
+    ///
+    /// ## 顶层默认那一档
+    ///
+    /// `name` 为空时目标是"没有名字的那条默认配置"，它的清单存在
+    /// `[agent].models`（不在 `api_profiles` 里）——所以走另外一条写回路径。
+    pub(crate) async fn refresh_api_models(&self, name: &str) {
+        use agent_module_provider_llm::admin as pool;
+        // 引用可能带 `:模型`（`kimi:k3`）；刷新只关心供应商那一段。
+        let (target, _) = echo_defs::api_profile::parse_ref(name);
+
+        // 解析这一条的实际连接参数（缺字段按 provider 缺省补齐）。
+        let config = self.model.config.read().await.clone();
+        let probe = match resolve_probe_config(&config, &target) {
+            Ok(probe) => probe,
+            Err(message) => {
+                self.emit(BackendEvent::ApiModels {
+                    name: target,
+                    models: Vec::new(),
+                    error: message,
+                });
+                return;
+            }
+        };
+        // 出口代理：与 provider 调用同源（实时来源优先，快照兜底）。
+        let mut probe = probe;
+        if let Some(resolver) = self.proxy_resolver() {
+            if let Some(url) = resolver() {
+                probe.proxy_url = Some(url);
+            }
+        }
+        let provider_cfg = crate::llm::project(&probe);
+        let fetched = match agent_module_provider_llm::list_models(&provider_cfg).await {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                // 失败**不落盘**：一次网络抖动不该清空用户填过的清单。
+                self.emit(BackendEvent::ApiModels {
+                    name: target,
+                    models: Vec::new(),
+                    error,
+                });
+                return;
+            }
+        };
+
+        let (merged, persisted) = {
+            let mut cfg = self.model.config.write().await;
+            if target.is_empty() {
+                // 顶层默认：清单存在 `[agent].models`（与 `ApiProfile::models`
+                // 同义，只是这条配置没有名字）。
+                let mut merged = cfg.models.clone();
+                for model in &fetched {
+                    let model = model.trim();
+                    if !model.is_empty() && !merged.iter().any(|m| m == model) {
+                        merged.push(model.to_string());
+                    }
+                }
+                // 当前模型也要在清单里，否则下拉会显示成空（像配置丢了）。
+                let current = cfg.model.trim().to_string();
+                if !current.is_empty() && !merged.iter().any(|m| m == &current) {
+                    merged.push(current);
+                }
+                cfg.models = merged.clone();
+                (merged, cfg.clone())
+            } else {
+                let crate::config::AgentConfig {
+                    api_profiles,
+                    active_api,
+                    ..
+                } = &mut *cfg;
+                let mut state = pool::PoolState {
+                    profiles: api_profiles,
+                    active_api,
+                };
+                match pool::record_models(&mut state, &target, fetched.clone()) {
+                    Some(_effects) => {
+                        let snapshot = cfg.clone();
+                        let merged = snapshot
+                            .api_profiles
+                            .iter()
+                            .find(|p| p.name == target)
+                            .map(|p| p.models.clone())
+                            .unwrap_or(fetched);
+                        (merged, snapshot)
+                    }
+                    None => {
+                        drop(cfg);
+                        self.emit(BackendEvent::ApiModels {
+                            name: target.clone(),
+                            models: Vec::new(),
+                            error: format!("API config not found: {target}"),
+                        });
+                        return;
+                    }
+                }
+            }
+        };
+        // 先落盘再广播：面板收到事件时配置已经是磁盘上的事实
+        // （否则"刷新后重启又没了"这种问题只在下次启动才暴露）。
+        self.persist_config(&persisted).await;
+        self.emit(BackendEvent::ApiModels {
+            name: target,
+            models: merged,
+            error: String::new(),
+        });
+        self.emit_api_config().await;
     }
 
     /// 查询 API 账户余额 / 订阅额度。
@@ -1280,6 +1397,7 @@ pub(crate) fn resolve_probe_config(
     let mut out = config.clone();
     out.provider = probe.provider;
     out.model = probe.model;
+    out.models = probe.models;
     out.base_url = probe.base_url;
     out.api_key = probe.api_key;
     out.thinking = probe.thinking;
@@ -1292,6 +1410,7 @@ pub(crate) fn api_snapshot_of(config: &AgentConfig) -> ApiSnapshot {
     ApiSnapshot {
         provider: config.provider.clone(),
         model: config.model.clone(),
+        models: config.models.clone(),
         base_url: config.base_url.clone(),
         api_key: config.api_key.clone(),
         thinking: config.thinking,
@@ -1307,6 +1426,7 @@ fn config_from_snapshot(base: &AgentConfig, snapshot: &ApiSnapshot) -> AgentConf
     let mut out = base.clone();
     out.provider = snapshot.provider.clone();
     out.model = snapshot.model.clone();
+    out.models = snapshot.models.clone();
     out.base_url = snapshot.base_url.clone();
     out.api_key = snapshot.api_key.clone();
     out.thinking = snapshot.thinking;
@@ -1371,7 +1491,9 @@ impl ApiAdminHost for AgentApiAdminHost {
             let probe_config = config_from_snapshot(&base, &snapshot);
             // 探针也走实时代理来源：用过期快照去探，会把"代理换了端口"
             // 报成"API Key 无效"，而面板上代理明明在跑。
-            let provider = self.agent.build_provider(&probe_config)
+            let provider = self
+                .agent
+                .build_provider(&probe_config)
                 .map_err(|error| format!("provider build failed: {error}"))?;
             let request = ChatRequest {
                 model: probe_config.model.clone(),

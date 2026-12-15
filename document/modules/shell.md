@@ -78,7 +78,7 @@ y: 1512
 
 | 模块 | 提供 | 硬依赖 | 软依赖 | 认领的管理面命令 |
 | --- | --- | --- | --- | --- |
-| `echo-agent.shell` | `shell` | `echo-agent.host.shell`、`tools.builtin` | — | `RequestShellSessions`、`ShellExec`、`ShellStart`、`ShellStop` |
+| `echo-agent.shell` | `echo-agent.toolset.shell` | `echo-agent.host.shell`、`echo-agent.toolset.tools` | — | `RequestShellSessions`、`ShellExec`、`ShellStart`、`ShellStop` |
 
 > 空（`—`）= 这一栏没有内容。**服务键**是 `Ctx` 服务表的字符串键（不是模块 id）：硬依赖缺失 = 拒绝挂载，软依赖缺失 = 照常挂载但那一半能力不接线。**命令**是管理面 WebSocket 的 `BackendCommand` 变体名。
 

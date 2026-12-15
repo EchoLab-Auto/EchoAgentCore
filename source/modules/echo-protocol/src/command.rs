@@ -126,6 +126,17 @@ pub enum BackendCommand {
     /// 无载荷（线格式是裸字符串 `"QueryApiChannels"`）。只读：面板刷新设置页
     /// 时取一次，只读身份的 Panel 也能发。
     QueryApiChannels,
+    /// 刷新某条供应商配置的**可用模型清单**（2026-12：一条配置 = 一个供应商）。
+    ///
+    /// `name` 是配置名（空 = 顶层默认配置）。Core 会按该通道的协议去要列表
+    /// （OpenAI 兼容 `/models`、Anthropic `/v1/models`、Ollama `/api/tags`），
+    /// 合并进配置的 `models` 并把结果回 `BackendEvent::ApiModels`。
+    ///
+    /// **只改清单，不改当前模型**：刷新是"看看这家还有哪些模型"，不是"换模型"。
+    /// 那条路径是 `SwitchApi { name: "供应商:模型" }`。
+    RefreshApiModels {
+        name: String,
+    },
     /// Delete an API profile by name.
     DeleteApi {
         name: String,
@@ -866,6 +877,7 @@ impl BackendCommand {
             Self::QueryApiBalance { .. } => "QueryApiBalance",
             Self::QueryApiMetrics { .. } => "QueryApiMetrics",
             Self::QueryApiChannels => "QueryApiChannels",
+            Self::RefreshApiModels { .. } => "RefreshApiModels",
             Self::DeleteApi { .. } => "DeleteApi",
             Self::RenameApi { .. } => "RenameApi",
             Self::StartChatGptLogin => "StartChatGptLogin",
@@ -972,6 +984,24 @@ fn default_true_agent() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `RefreshApiModels` 线格式：Panel 手工镜像协议，字段名与包裹形状固定。
+    #[test]
+    fn refresh_api_models_serde_contract() {
+        let cmd = BackendCommand::RefreshApiModels {
+            name: "kimi".into(),
+        };
+        let text = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(text, r#"{"RefreshApiModels":{"name":"kimi"}}"#);
+        let back: BackendCommand = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, cmd);
+        assert_eq!(cmd.kind_name(), "RefreshApiModels");
+        assert_eq!(
+            cmd.payload_value(),
+            serde_json::json!({"name": "kimi"}),
+            "载荷必须是裸字段对象（模块侧按它反序列化）"
+        );
+    }
 
     /// `RenameApi` 线格式：字段名必须与 Panel 手工镜像一致
     /// （`{"RenameApi":{"from":"a","to":"b"}}`；Panel protocol-sync 契约）。

@@ -305,6 +305,15 @@ impl ProviderCommandHost for AgentProviderCommandHost {
         })
     }
 
+    fn refresh_models<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        let agent = Arc::clone(&self.agent);
+        let name = name.to_string();
+        Box::pin(async move { agent.refresh_api_models(&name).await })
+    }
+
     fn test_api<'a>(
         &'a self,
         name: &'a str,

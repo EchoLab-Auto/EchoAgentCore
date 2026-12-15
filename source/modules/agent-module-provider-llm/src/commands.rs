@@ -25,7 +25,7 @@ use agent_module_management::protocol::{BackendCommand, BackendEvent};
 use echo_defs::api_profile::{ReasoningEffort, ThinkingMode};
 
 /// 本模块处理的命令名（`RenameApi` 是**进程级**命令，归组合根，不在此列）。
-pub const COMMANDS: [&str; 18] = [
+pub const COMMANDS: [&str; 19] = [
     "SwitchModel",
     "SwitchProvider",
     "SetSystemPrompt",
@@ -40,6 +40,8 @@ pub const COMMANDS: [&str; 18] = [
     "QueryApiMetrics",
     // 供应商通道能力表（2026-12）：面板设置页只渲染，不再自带一份通道知识。
     "QueryApiChannels",
+    // 列模型（2026-12：一条配置 = 一个供应商，模型清单挂在它下面）。
+    "RefreshApiModels",
     "DeleteApi",
     // ChatGPT 订阅登录（2026-11）：设置页直接发起，不再依赖 CLI。
     // 三条都在本模块——`chatgpt` 模块就在这里（登录流程 + 令牌落盘）。
@@ -116,6 +118,11 @@ pub trait ProviderCommandHost: Send + Sync {
         &'a self,
         peer: &'a str,
     ) -> BoxFuture<'a, Result<RemoteApiProfilesPayload, String>>;
+    /// 刷新某条配置的可用模型清单（回 `ApiModels` 事件）。
+    ///
+    /// 宿主负责：解析出这条配置的 `ProviderConfig` → 要列表 → 合并进配置 →
+    /// 落盘 → 广播。模块只说"什么时候做、做哪一条"。
+    fn refresh_models<'a>(&'a self, name: &'a str) -> BoxFuture<'a, ()>;
     /// 连通性自测（回 `ApiTestResult` 事件）。
     fn test_api<'a>(&'a self, name: &'a str) -> BoxFuture<'a, ()>;
     /// 账户余额（回 `ApiBalanceResult`）。
@@ -306,6 +313,10 @@ impl ProviderCommandHandler {
             }
             BackendCommand::SwitchProvider { provider } => {
                 self.host.switch_provider(&provider).await;
+                Ok(())
+            }
+            BackendCommand::RefreshApiModels { name } => {
+                self.host.refresh_models(&name).await;
                 Ok(())
             }
             BackendCommand::SetSystemPrompt { prompt } => {
@@ -625,6 +636,10 @@ mod tests {
                 .unwrap_or_else(|| Ok((None, Vec::new())));
             Box::pin(async move { result })
         }
+        fn refresh_models<'a>(&'a self, name: &'a str) -> BoxFuture<'a, ()> {
+            self.log(format!("refresh_models:{name}"));
+            Box::pin(async {})
+        }
         fn test_api<'a>(&'a self, name: &'a str) -> BoxFuture<'a, ()> {
             self.log(format!("test_api:{name}"));
             Box::pin(async {})
@@ -724,6 +739,17 @@ mod tests {
         }
     }
 
+    /// 刷新模型只是"去要清单"：落到接缝，不碰激活项、不重建 provider。
+    #[tokio::test]
+    async fn refresh_models_reaches_the_seam() {
+        let (h, host) = handler();
+        h.handle("RefreshApiModels", serde_json::json!({"name":"kimi"}))
+            .await
+            .expect("应被本域认领")
+            .expect("载荷合法");
+        assert_eq!(host.calls(), ["refresh_models:kimi"]);
+    }
+
     #[tokio::test]
     async fn malformed_payload_is_reported_not_silently_dropped() {
         let (h, _host) = handler();
@@ -767,6 +793,7 @@ mod tests {
             "RequestChatGptStatus": serde_json::Value::Null,
             // 无载荷变体：同上，线格式是裸字符串。
             "QueryApiChannels": serde_json::Value::Null,
+            "RefreshApiModels": {"name":"n"},
         });
         for name in COMMANDS {
             if exempt.contains(&name) {

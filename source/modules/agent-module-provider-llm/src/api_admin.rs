@@ -35,6 +35,11 @@ pub struct ApiSnapshot {
     pub provider: String,
     /// 顶层默认模型名。
     pub model: String,
+    /// 顶层默认配置的可用模型清单（`[agent].models`）。
+    ///
+    /// 与 `ApiProfile.models` 同义：这条"没有名字"的默认配置也需要一份清单，
+    /// 否则设置页在还没建 profile 时只能让用户手敲模型名。
+    pub models: Vec<String>,
     /// 顶层默认端点（空 = 按 provider 取缺省）。
     pub base_url: String,
     /// 顶层默认密钥（空 = 读环境变量）。
@@ -227,6 +232,9 @@ pub fn api_config_events(snapshot: &ApiSnapshot, model: &str) -> Vec<BackendEven
             name: p.name.clone(),
             provider: p.provider.clone(),
             model: p.model.clone(),
+            // 清单原样投影：面板据此画模型下拉。空清单是合法状态（还没拉过），
+            // 不是"这家没有模型"——那种情况由 `ApiModels.error` 表达。
+            models: p.models.clone(),
             base_url: p.base_url.clone(),
             api_key_set: !p.api_key.is_empty(),
             thinking: p.thinking,
@@ -238,6 +246,7 @@ pub fn api_config_events(snapshot: &ApiSnapshot, model: &str) -> Vec<BackendEven
         BackendEvent::ApiConfigUpdated {
             provider: snapshot.provider.clone(),
             model: model.to_string(),
+            models: snapshot.models.clone(),
             base_url: snapshot.effective_base_url(),
             api_key_set: !snapshot.effective_api_key().is_empty(),
             thinking: snapshot.thinking,
@@ -335,6 +344,7 @@ mod tests {
         ApiSnapshot {
             provider: "openai".into(),
             model: "top".into(),
+            models: Vec::new(),
             base_url: String::new(),
             api_key: "k".into(),
             thinking: ThinkingMode::Disabled,

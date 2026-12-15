@@ -90,14 +90,32 @@ y: 4872
 | `QueryApiBalance` | 余额查询 + 快照落盘 |
 | `QueryApiMetrics` | 余额/用量时间序列，回 `ApiMetrics` |
 | `QueryApiChannels` | 供应商通道能力表（无载荷），回 `ApiChannels`；进设置页与连接建立时各发一次，老 Core 不回则该事件缺席（面板降级见下） |
+| `RefreshApiModels` | 刷新某条供应商配置的**可用模型清单**（`name` 空 = 默认配置），回 `ApiModels`；只改清单，不改当前模型、不重建 provider |
 
 `SwitchApi` 保留协议但 UI 不再暴露（persona 级选用取代全局激活）。
 
+## 一条配置 = 一个供应商（2026-12）
+
+供应商配置（`[agent].api_profiles[i]`）描述"怎么接到这家"，模型是它下面的维度：
+
+| 字段 | 含义 |
+| --- | --- |
+| `provider` / `base_url` / `api_key` / `proxy_mode` / `thinking` / `reasoning_effort` | 这条通道的接入方式与策略 |
+| `models` | **可用模型清单**（`RefreshApiModels` 拉取或手填；空 = 还没拉过） |
+| `model` | 这一家**当前选中**的模型 |
+
+顶层默认配置（`[agent]` 那一段）同理：它多了 `[agent].models`（同一语义，只是
+这条配置没有名字）。老配置不含 `models` 键时清单为空，**一个字节都不用改**。
+
+**为什么这样做**：此前模型与供应商平级，想换模型就得复制整条配置（连密钥、
+端点、代理一起复制），池里于是堆满只差模型名的近似条目。现在换模型是
+`SwitchApi{name:"供应商:模型"}`，或面板里选一下。
+
 ## Persona 级引用
 
-**模型**：全局 `[agent].api_profiles` 是唯一供应商池；`[agent.teams.{id}].api_profile = "name"` 只做引用（None = 跟随全局默认配置）。不内嵌供应商值——增删改在设置页完成，所有 persona 共享最新池。
+**模型**：全局 `[agent].api_profiles` 是唯一供应商池；`[agent].teams.{id}.api_profile = "供应商"` 只做引用（None = 跟随全局默认配置）。写成 `"供应商:模型"` 可临时指定模型（不复制配置、不改该供应商的当前模型）。不内嵌供应商值——增删改在设置页完成，所有 persona 共享最新池。
 
-**入口**：聊天区入口行 →「配置」按钮 → Agent 配置弹层「API 供应商」下拉（首选「跟随全局默认配置」，其余为池中 profile，显示 `name（provider / model · key 状态）`）；保存 `SaveTeam{api_profile}`。
+**入口**：聊天区入口行 →「配置」按钮 → Agent 配置弹层「API 供应商」下拉（首选「跟随全局默认配置」，其余为池中供应商，显示 `name（provider / model · key 状态）`）；保存 `SaveTeam{api_profile}`。下拉只列到供应商级；原本引用的 `:模型` 段会原样带回（换供应商时清空）。
 
 **运行期生效**：`SaveTeam` 成功后 target agent 立即重建自己的 provider（`apply_persona_api`：按引用从全局池解析 → `create_provider` 独立构建 → 更新 model）；启动期 `make_agent` 对配置了 `api_profile` 的 persona 直接构建独立 provider，不共享默认 provider。
 

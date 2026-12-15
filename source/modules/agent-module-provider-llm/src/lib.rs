@@ -39,9 +39,9 @@ pub mod admin;
 pub mod api_admin;
 pub mod api_pool;
 pub mod balance;
-pub mod chatgpt;
 /// 供应商**通道能力表**（各通道读哪些字段、能不能查余额）——线上唯一真值。
 pub mod channels;
+pub mod chatgpt;
 /// 供应商 / API 命令域（全模块化 S5：17 条命令的归属关系）。
 pub mod commands;
 pub mod host_keys;
@@ -59,6 +59,8 @@ mod metering;
 mod redacting;
 
 pub use metering::{wrap_metering, UsageRecorder};
+/// 「列出这家供应商有哪些模型」（设置页的刷新按钮与 `RefreshApiModels` 命令）。
+pub use providers::models::{list_models, supports_listing};
 pub use redacting::wrap_redacting;
 
 /// 模块声明文件——身份、依赖、提供的服务键全在这里（单一真值）。
@@ -274,16 +276,13 @@ pub fn create_provider_with(
     // 无法工作。它是 **Auto 的事实来源**，不是写死的规则——用户仍可用
     // `Always` / `Never` 覆盖。
     let channel_requires_proxy = matches!(provider_kind, "openai-chatgpt" | "chatgpt");
-    let use_proxy = cfg.proxy_mode.uses_proxy(channel_requires_proxy);
-    let proxy_choice = match (use_proxy, cfg.proxy_url.as_deref()) {
-        // 明确不要代理：连环境变量也抑制（否则 `HTTPS_PROXY` 会把它绕回去）。
-        (false, _) => providers::transport::ChannelProxy::Direct,
-        // 要走代理且知道地址。
-        (true, Some(url)) => providers::transport::ChannelProxy::Url(url),
-        // 要走但不知道地址（代理模块没装 / 没运行）→ 跟随环境变量，与引入
-        // 这个开关之前完全一致。
-        (true, None) => providers::transport::ChannelProxy::Environment,
-    };
+    // 判定收在 `transport::choice` 里：列表模型请求走同一个口径，
+    // 否则会出现"聊天正常、刷新模型超时"这种两条路不一致的故障。
+    let proxy_choice = providers::transport::choice(
+        cfg.proxy_mode,
+        channel_requires_proxy,
+        cfg.proxy_url.as_deref(),
+    );
 
     match provider_kind {
         // OpenCode Go / Zen（订阅制网关，OpenAI 兼容）：网关把**身份与路由**
@@ -373,7 +372,13 @@ pub fn create_provider_with(
             };
             // 实时来源只在"这一路确实要走代理"时挂（见 [`create_provider_with`]）。
             // 快照有值也仍然挂：代理换端口后旧地址就是死的。
-            let live = if use_proxy { proxy_resolver } else { None };
+            // 走不走代理已经从 `proxy_choice` 读出来（`Direct` = 明确不走），
+            // 所以这里不必再算一遍 `proxy_mode` 的三态。
+            let live = if matches!(proxy_choice, providers::transport::ChannelProxy::Direct) {
+                None
+            } else {
+                proxy_resolver
+            };
             Ok(Box::new(
                 chatgpt::ChatGptProvider::new_with_proxy_mode(
                     auth,
@@ -813,6 +818,9 @@ mod login_slot_owner_tests {
         ) -> BoxFuture<'a, Result<(Option<serde_json::Value>, Vec<serde_json::Value>), String>>
         {
             Box::pin(async { Ok((None, Vec::new())) })
+        }
+        fn refresh_models<'a>(&'a self, _name: &'a str) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
         }
         fn test_api<'a>(&'a self, _name: &'a str) -> BoxFuture<'a, ()> {
             Box::pin(async {})

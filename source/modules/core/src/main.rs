@@ -898,6 +898,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         if let Some(first) = provider_cfg.api_profiles.first() {
             provider_cfg.provider = first.provider.clone();
             provider_cfg.model = first.model.clone();
+            // 清单也一起抄：顶层默认与这条 profile 从此是同一份配置的两种
+            // 视角，设置页在"默认配置"一档也要看得到模型下拉。
+            provider_cfg.models = first.models.clone();
             provider_cfg.base_url = first.base_url.clone();
             provider_cfg.api_key = first.api_key.clone();
             base_profile_key = first.name.clone();

@@ -130,6 +130,20 @@ pub struct ApiChannelInfo {
     /// Base URL 输入框占位（空 = 用 `defaults.base_url`）。
     #[serde(default)]
     pub base_url_placeholder: String,
+    /// 这条通道能不能**列出可用模型**（`RefreshApiModels` 的可行性）。
+    ///
+    /// 面板据此决定要不要显示「刷新模型列表」按钮：ChatGPT 订阅的模型由订阅
+    /// 档位决定，没有列表接口——让人点了再看到一句报错，不如一开始就不给按钮。
+    ///
+    /// `#[serde(default = "default_true_supports_models")]`：老 Core 不下发这个
+    /// 字段时按"支持"处理（那时面板也没有刷新按钮，怎么都不会错）。
+    #[serde(default = "default_true_supports_models")]
+    pub supports_model_list: bool,
+}
+
+/// 老 Core / 老配置缺省：按"支持"处理（见字段文档）。
+fn default_true_supports_models() -> bool {
+    true
 }
 
 impl ApiChannelInfo {
@@ -177,6 +191,7 @@ mod tests {
             login: None,
             model_placeholder: String::new(),
             base_url_placeholder: String::new(),
+            supports_model_list: true,
         }
     }
 

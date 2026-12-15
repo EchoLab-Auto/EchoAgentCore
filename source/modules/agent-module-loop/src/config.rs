@@ -13,7 +13,7 @@ pub use agent_module_management::protocol::{ReasoningEffort, ThinkingMode};
 /// ——写在 core.toml、由管理面增删改、被 provider 模块消费、被
 /// `list_api_profiles` 投影给模型、被子代理 `profile` 解析。搬走它之后
 /// API 管理面那一整块（1,208 行）才能离开宿主。这里保留路径别名。
-pub use echo_defs::api_profile::ApiProfile;
+pub use echo_defs::api_profile::{parse_ref, ApiProfile};
 
 /// Default trunk token budget: 1M × 0.8 = 800,000 tokens.
 pub const DEFAULT_MEMORY_LIMIT_TOKENS: usize = 1_000_000 * 8 / 10;
@@ -145,6 +145,15 @@ pub struct AgentConfig {
     /// 顶层默认 provider / model / base_url / api_key（active_api 为空时生效）。
     pub provider: String,
     pub model: String,
+    /// 顶层默认配置的**可用模型清单**（与 `ApiProfile::models` 同义，只是
+    /// 这条配置没有 `name`）。
+    ///
+    /// 为什么顶层默认也要清单：全新部署还没建任何 profile 时，用户在设置页
+    /// 编的就是这条配置——没有清单，模型那一格只能是个文本框。空清单是合法
+    /// 状态（还没拉过），落盘时会省略（`skip_serializing_if`），老配置因此
+    /// 一个字节都不变。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
     pub base_url: String,
     /// Excluded from generic serialization. Agent persistence preserves the
     /// on-disk value or writes an explicitly supplied replacement.
@@ -310,6 +319,7 @@ impl Default for AgentConfig {
             // 默认 API 配置为空，由用户通过 TUI /api 或配置文件提供。
             provider: String::new(),
             model: String::new(),
+            models: Vec::new(),
             base_url: String::new(),
             api_key: String::new(),
             thinking: ThinkingMode::default(),
@@ -345,60 +355,62 @@ impl Default for AgentConfig {
 
 impl AgentConfig {
     /// 激活的 profile（`active_api` 命中的那个）。
+    ///
+    /// `active_api` 允许写成 `供应商:模型`（[`parse_ref`]）：此时命中的仍是
+    /// 那条供应商配置，`:模型` 只是**这次生效的模型覆盖**。
     pub fn active_profile(&self) -> Option<&ApiProfile> {
-        if self.active_api.is_empty() {
+        if self.active_api.trim().is_empty() {
             return None;
         }
-        self.api_profiles.iter().find(|p| p.name == self.active_api)
+        let (name, _) = parse_ref(&self.active_api);
+        self.api_profiles.iter().find(|p| p.name == name)
     }
 
-    /// 将激活 profile 的值合入顶层字段。只有非空值才会覆盖顶层。
-    pub fn apply_active_profile(&mut self) {
-        let Some(p) = self.active_profile().cloned() else {
-            return;
-        };
-        if !p.provider.is_empty() {
-            self.provider = p.provider;
+    /// 把一条 profile 合入顶层字段。只有非空值才会覆盖顶层。
+    ///
+    /// `model_override` 是引用里的 `:模型` 段（persona / 会话 / 全局激活都可能
+    /// 带它）——它只改**这一次生效的模型名**，不回写配置条目。
+    fn apply_profile_fields(&mut self, profile: &ApiProfile, model_override: Option<&str>) {
+        if !profile.provider.is_empty() {
+            self.provider = profile.provider.clone();
         }
-        if !p.model.is_empty() {
-            self.model = p.model;
+        if let Some(model) = model_override.map(str::trim).filter(|m| !m.is_empty()) {
+            self.model = model.to_string();
+        } else if !profile.model.is_empty() {
+            self.model = profile.model.clone();
         }
-        if !p.base_url.is_empty() {
-            self.base_url = p.base_url;
+        if !profile.base_url.is_empty() {
+            self.base_url = profile.base_url.clone();
         }
-        if !p.api_key.is_empty() {
-            self.api_key = p.api_key;
+        if !profile.api_key.is_empty() {
+            self.api_key = profile.api_key.clone();
         }
-        self.thinking = p.thinking;
-        self.reasoning_effort = p.reasoning_effort;
+        self.thinking = profile.thinking;
+        self.reasoning_effort = profile.reasoning_effort;
         // proxy_mode 无"空值"可言（三态里没有"未设置"），所以无条件覆盖：
         // 否则切到一个 never 的 profile 后，上一个 profile 的 always 会残留
         // ——用户看到的配置与生效的不一致，这是最难查的一类 bug。
-        self.proxy_mode = p.proxy_mode;
+        self.proxy_mode = profile.proxy_mode;
     }
 
-    /// 将**指定名字**的 profile 值合入顶层字段（persona 级 API 用）。
+    /// 将激活 profile 的值合入顶层字段（`active_api` 可带 `:模型` 覆盖）。
+    pub fn apply_active_profile(&mut self) {
+        let (_, override_model) = parse_ref(&self.active_api);
+        let Some(profile) = self.active_profile().cloned() else {
+            return;
+        };
+        self.apply_profile_fields(&profile, override_model.as_deref());
+    }
+
+    /// 将**指定引用**（`供应商[:模型]`）的值合入顶层字段（persona 级 API 用）。
     /// 语义与 [`Self::apply_active_profile`] 一致（非空覆盖），但不依赖
     /// `active_api`；找不到该 profile 时返回 false（配置保持不变）。
-    pub fn apply_named_profile(&mut self, name: &str) -> bool {
-        let Some(p) = self.api_profiles.iter().find(|p| p.name == name).cloned() else {
+    pub fn apply_named_profile(&mut self, reference: &str) -> bool {
+        let (name, override_model) = parse_ref(reference);
+        let Some(profile) = self.api_profiles.iter().find(|p| p.name == name).cloned() else {
             return false;
         };
-        if !p.provider.is_empty() {
-            self.provider = p.provider;
-        }
-        if !p.model.is_empty() {
-            self.model = p.model;
-        }
-        if !p.base_url.is_empty() {
-            self.base_url = p.base_url;
-        }
-        if !p.api_key.is_empty() {
-            self.api_key = p.api_key;
-        }
-        self.thinking = p.thinking;
-        self.reasoning_effort = p.reasoning_effort;
-        self.proxy_mode = p.proxy_mode;
+        self.apply_profile_fields(&profile, override_model.as_deref());
         true
     }
 
@@ -504,6 +516,88 @@ mod tests {
         cfg
     }
 
+    /// 顶层默认配置也能有模型清单；老配置不写 `models` 时它是空的（不报错）。
+    #[test]
+    fn top_level_models_list_is_optional() {
+        let cfg: AgentConfig = toml::from_str(
+            r#"
+                provider = "deepseek"
+                model = "deepseek-v4-flash"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.models.is_empty(), "没写 models = 空清单，不是错误");
+
+        let with_list: AgentConfig = toml::from_str(
+            r#"
+                provider = "deepseek"
+                model = "deepseek-v4-flash"
+                models = ["deepseek-v4-flash", "deepseek-v4-pro"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(with_list.models.len(), 2);
+    }
+
+    /// 空清单不落盘（`skip_serializing_if`）：老配置序列化后逐字不变。
+    #[test]
+    fn empty_models_list_is_not_serialized() {
+        let cfg = AgentConfig {
+            provider: "deepseek".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        let text = toml::to_string(&cfg).expect("serialize");
+        assert!(!text.contains("models"), "{text}");
+    }
+
+    /// 引用写成 `供应商:模型` 时，模型只覆盖**这一次生效值**。
+    #[test]
+    fn apply_named_profile_honours_model_segment() {
+        let mut cfg: AgentConfig = toml::from_str(
+            r#"
+                provider = "top"
+                model = "top-model"
+
+                [[api_profiles]]
+                name = "kimi"
+                provider = "kimi"
+                model = "k3"
+            "#,
+        )
+        .unwrap();
+
+        assert!(cfg.apply_named_profile("kimi"));
+        assert_eq!(cfg.provider, "kimi");
+        assert_eq!(cfg.model, "k3", "不带模型段 = 用配置当前值");
+
+        assert!(cfg.apply_named_profile("kimi:k3-turbo"));
+        assert_eq!(cfg.model, "k3-turbo", "带模型段 = 覆盖生效值");
+
+        // 悬空引用不改配置（与 Core 的回落口径一致）。
+        let before = cfg.model.clone();
+        assert!(!cfg.apply_named_profile("gone:k1"));
+        assert_eq!(cfg.model, before);
+    }
+
+    /// `active_api` 同样支持 `供应商:模型`（全局激活到模型级）。
+    #[test]
+    fn apply_active_profile_honours_model_segment() {
+        let mut cfg: AgentConfig = toml::from_str(
+            r#"
+                [[api_profiles]]
+                name = "kimi"
+                provider = "kimi"
+                model = "k3"
+            "#,
+        )
+        .unwrap();
+        cfg.active_api = "kimi:k3-turbo".into();
+        cfg.apply_active_profile();
+        assert_eq!(cfg.provider, "kimi");
+        assert_eq!(cfg.model, "k3-turbo");
+    }
+
     #[test]
     fn active_profile_returns_none_when_empty() {
         let cfg = AgentConfig::default();
@@ -564,6 +658,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::High,
 
             proxy_mode: echo_defs::proxy::ProxyMode::default(),
+            models: Vec::new(),
         });
         cfg.active_api = "p".into();
         cfg.apply_active_profile();

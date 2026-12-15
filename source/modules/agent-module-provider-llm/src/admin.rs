@@ -22,7 +22,7 @@
 //! **每个入口都返回 [`PoolEffect`] 列表**（宿主据此决定要不要重建 provider /
 //! 落盘 / 广播）。规则层不直接产生副作用——它只说"改成了什么，需要什么"。
 
-use echo_defs::api_profile::{ApiProfile, ReasoningEffort, ThinkingMode};
+use echo_defs::api_profile::{parse_ref, ApiProfile, ReasoningEffort, ThinkingMode};
 
 /// 池管理能用到的**当前生效默认值**（顶层 `[agent]` 的那几项）。
 ///
@@ -173,7 +173,9 @@ pub fn upsert(
         profile.provider = provider;
     }
     if !model.is_empty() {
-        profile.model = model;
+        // 走 `select_model` 而不是直接赋值：手填的模型要自动进 `models` 清单，
+        // 否则界面下拉会因为"当前值不在选项里"显示成空（看起来像配置丢了）。
+        profile.select_model(&model);
     }
     if !base_url.is_empty() {
         profile.base_url = base_url;
@@ -246,18 +248,25 @@ pub fn update_defaults(defaults: &mut PoolDefaults, input: &UpsertInput) -> Vec<
 ///
 /// 找不到就**明确报错**（不是静默回到默认）——用户点了不存在的配置，回执
 /// 必须说清楚。
-pub fn switch(state: &mut PoolState<'_>, name: &str) -> Result<Vec<PoolEffect>, String> {
+pub fn switch(state: &mut PoolState<'_>, reference: &str) -> Result<Vec<PoolEffect>, String> {
+    // 引用可以带 `:模型`（`kimi:k3`）：激活的仍是 `kimi` 这条供应商配置，
+    // `:模型` 只是**这次生效的模型覆盖**——原样存进 `active_api`，解析在
+    // `AgentConfig::apply_active_profile` 里做（与 persona 引用同一口径）。
+    let (name, model) = parse_ref(reference);
     if name.is_empty() {
         state.active_api.clear();
     } else if state.profiles.iter().any(|p| p.name == name) {
-        *state.active_api = name.to_string();
+        *state.active_api = match model {
+            Some(model) => format!("{name}:{model}"),
+            None => name.clone(),
+        };
     } else {
         return Err(format!("API config not found: {name}"));
     }
     let label = if name.is_empty() {
         "default config".to_string()
     } else {
-        name.to_string()
+        reference.trim().to_string()
     };
     Ok(vec![
         PoolEffect::RebuildProvider,
@@ -272,12 +281,14 @@ pub fn switch(state: &mut PoolState<'_>, name: &str) -> Result<Vec<PoolEffect>, 
 /// 返回 `Ok(None)` = 池里本来就没有（宿主据此回"not found"，且**不**落盘、
 /// **不**重建 provider——零写入）。
 pub fn delete(state: &mut PoolState<'_>, name: &str) -> Vec<PoolEffect> {
+    // 传 `kimi:k3` 也按供应商 `kimi` 删（模型是配置下的维度，不是配置本身）。
+    let name = parse_ref(name).0;
     let before = state.profiles.len();
     state.profiles.retain(|profile| profile.name != name);
     if state.profiles.len() == before {
         return vec![PoolEffect::Notice(format!("API config not found: {name}"))];
     }
-    if *state.active_api == name {
+    if parse_ref(state.active_api).0 == name {
         state.active_api.clear();
     }
     vec![
@@ -316,6 +327,39 @@ pub fn validate_profile_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 把一次「列出可用模型」的结果写回某条配置的清单。
+///
+/// 返回 `None` = 池里没有这条配置（宿主据此回一条 "not found"，且不落盘）。
+///
+/// ## 为什么不走 `upsert`
+///
+/// `upsert` 的语义是"用户在表单里保存配置"——它有空字段继承、密钥保留那一
+/// 整套规则。刷新模型是**另一个动作**：它只改 `models` 清单，绝不该动
+/// provider / base_url / key，也不该因为"没传模型"而把当前模型清掉。
+/// 把两件事塞进同一个入口，迟早会有人写错其中一半。
+///
+/// 规则：合并进清单（[`ApiProfile::merge_models`]）——上游新项进、上游已下
+/// 线的项出、用户手填过的项**留着**（它们可能是私有部署的型号，上游不认识）。
+pub fn record_models(
+    state: &mut PoolState<'_>,
+    name: &str,
+    models: Vec<String>,
+) -> Option<Vec<PoolEffect>> {
+    let (name, _) = parse_ref(name);
+    let profile = state.profiles.iter_mut().find(|p| p.name == name)?;
+    profile.merge_models(models);
+    Some(vec![
+        PoolEffect::Persist,
+        PoolEffect::BroadcastApiConfig,
+        // 不重建 provider：模型清单是**候选项**，不是当前生效的配置。
+        PoolEffect::Notice(format!(
+            "model list refreshed: {} ({} models)",
+            profile.name,
+            profile.models.len()
+        )),
+    ])
+}
+
 /// 计算改名后的池状态（**不改入参**）。
 ///
 /// 一致性要求（2026-10）：先在克隆上算全新状态 → 宿主单次落盘（失败即中止，
@@ -344,9 +388,14 @@ pub fn plan_rename(state: &PoolState<'_>, from: &str, to: &str) -> Result<Rename
             profile.name = to.to_string();
         }
     }
-    let active_changed = state.active_api == from;
+    // `active_api` 可能带 `:模型`（`kimi:k3`）——比较按供应商名，改后保留模型段。
+    let (active_name, active_model) = parse_ref(state.active_api);
+    let active_changed = active_name == from;
     let active_api = if active_changed {
-        to.to_string()
+        match active_model {
+            Some(model) => format!("{to}:{model}"),
+            None => to.to_string(),
+        }
     } else {
         state.active_api.clone()
     };
@@ -380,6 +429,92 @@ mod tests {
             profiles,
             active_api: active,
         }
+    }
+
+    /// 手填的模型自动进清单（否则下拉会把当前值显示成空）。
+    #[test]
+    fn upsert_adopts_the_model_into_the_list() {
+        let (mut profiles, mut active) = pool(vec![], "");
+        let effects = upsert(
+            &mut state(&mut profiles, &mut active),
+            &defaults(),
+            UpsertInput {
+                name: "kimi".into(),
+                provider: "kimi".into(),
+                model: "k3".into(),
+                ..Default::default()
+            },
+        );
+        assert!(effects.contains(&PoolEffect::Persist));
+        assert_eq!(profiles[0].model, "k3");
+        assert_eq!(
+            profiles[0].models,
+            vec!["k3".to_string()],
+            "保存的模型必须同时成为清单成员"
+        );
+    }
+
+    /// `switch` 接受 `供应商:模型`，原样存进 `active_api`（模型级激活）。
+    #[test]
+    fn switch_accepts_model_level_reference() {
+        let mut profiles = vec![ApiProfile::new("kimi", "kimi", "k3")];
+        let mut active = String::new();
+        switch(&mut state(&mut profiles, &mut active), "kimi:k3-turbo").expect("命中");
+        assert_eq!(active, "kimi:k3-turbo", "引用原样保留，解析交给生效口径");
+    }
+
+    /// 引用里的模型段不影响"配置存不存在"的判定。
+    #[test]
+    fn switch_validates_the_supplier_not_the_model() {
+        let mut profiles = vec![ApiProfile::new("kimi", "kimi", "k3")];
+        let mut active = String::new();
+        switch(&mut state(&mut profiles, &mut active), "gone:k3").expect_err("没有这条供应商配置");
+    }
+
+    /// `record_models` 只改清单：不动当前模型、不动密钥、不发重建。
+    #[test]
+    fn record_models_only_touches_the_list() {
+        let mut profiles = vec![ApiProfile {
+            name: "kimi".into(),
+            provider: "kimi".into(),
+            model: "k3".into(),
+            api_key: "sk-secret".into(),
+            models: vec!["k3".into()],
+            ..Default::default()
+        }];
+        let mut active = String::new();
+        let effects = record_models(
+            &mut state(&mut profiles, &mut active),
+            "kimi",
+            vec!["k3-turbo".into(), "k3".into()],
+        )
+        .expect("命中");
+
+        assert!(
+            !effects.contains(&PoolEffect::RebuildProvider),
+            "清单不是生效配置"
+        );
+        assert!(effects.contains(&PoolEffect::Persist));
+        assert_eq!(profiles[0].model, "k3", "刷新清单不得改变当前模型");
+        assert_eq!(profiles[0].api_key, "sk-secret", "更不得动密钥");
+        assert_eq!(profiles[0].models.len(), 2, "上游新项已合并");
+    }
+
+    /// 未知名字回 `None`（宿主据此回 not found 且**不落盘**）。
+    #[test]
+    fn record_models_reports_unknown_names() {
+        let mut profiles = vec![ApiProfile::new("kimi", "kimi", "k3")];
+        let mut active = String::new();
+        assert!(record_models(&mut state(&mut profiles, &mut active), "gone", vec![]).is_none());
+    }
+
+    /// 改名后 `active_api` 里的 `:模型` 段要保留，只有供应商名被换掉。
+    #[test]
+    fn rename_keeps_the_model_segment_of_active_reference() {
+        let mut profiles = vec![ApiProfile::new("kimi", "kimi", "k3")];
+        let mut active = "kimi:k3-turbo".to_string();
+        let plan = plan_rename(&state(&mut profiles, &mut active), "kimi", "kimi2").expect("plan");
+        assert_eq!(plan.active_api, "kimi2:k3-turbo");
     }
 
     /// 新建 profile 时空字段**从当前生效配置继承**（防残缺 profile）。

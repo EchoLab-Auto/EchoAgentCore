@@ -44,6 +44,8 @@
 //! `super::openai`。
 
 pub mod anthropic;
+/// 「这家供应商有哪些模型」的四种协议实现（列表接口）。
+pub mod models;
 pub mod ollama;
 pub mod openai;
 pub mod transport;

@@ -62,6 +62,29 @@ pub enum ChannelProxy<'a> {
     Direct,
 }
 
+/// 代理三态 → [`ChannelProxy`]（`create_provider` 与列表请求共用同一口径）。
+///
+/// `channel_requires_proxy` 是 `Auto` 的事实来源（目前只有 ChatGPT 订阅通道
+/// 为 true）；`url` 是代理模块当前报告的地址（`None` = 没装 / 没运行）。
+///
+/// 为什么独立成函数：这条判定此前写在 `create_provider_with` 里，而"列模型"
+/// 也需要它。两处各写一遍，迟早有一处忘改——那会让列表请求走一条与聊天不同
+/// 的网络路径，表现为"聊天正常、刷新模型超时"。
+pub fn choice(
+    proxy_mode: echo_defs::proxy::ProxyMode,
+    channel_requires_proxy: bool,
+    url: Option<&str>,
+) -> ChannelProxy<'_> {
+    match (proxy_mode.uses_proxy(channel_requires_proxy), url) {
+        // 明确不要代理：连环境变量也抑制（否则 `HTTPS_PROXY` 会把它绕回去）。
+        (false, _) => ChannelProxy::Direct,
+        // 要走代理且知道地址。
+        (true, Some(url)) => ChannelProxy::Url(url),
+        // 要走但不知道地址（代理模块没装 / 没运行）→ 跟随环境变量。
+        (true, None) => ChannelProxy::Environment,
+    }
+}
+
 /// 造一个统一口径的客户端（跟随环境变量，与引入代理开关之前一致）。
 ///
 /// 不设总超时（见模块文档）；`connect_timeout` 之外只留 reqwest 的默认值。
