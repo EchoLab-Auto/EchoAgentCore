@@ -2935,9 +2935,17 @@ pub(crate) const DEFAULT_ENABLED_EXTERNAL_IDS: [&str; 1] = [agent_module_workspa
 ///
 /// 判据只有两条：不在 [`agent_module_host::BUILTIN_MODULE_IDS`]
 /// （本仓声明的内置模块）里，且不在 [`DEFAULT_ENABLED_EXTERNAL_IDS`] 里。
+///
+/// 平台实例模块（`echo-agent.instance.<平台>`，由 `[instances.<平台>]` 派生）
+/// **不算**外部可选模块：没有那段配置就没有这个条目，"在目录里"本身就等于
+/// 部署方显式声明过。漏掉这条的实测症状：`echo-agent.instance.qq` 被默认禁用
+/// → 不在 `ModulesList` 里 → 面板入口行的「实例」按钮消失（`ChatView` 的
+/// `instanceAvailable` 要求 modules 里有 instance 类模块），同时 persona 门控
+/// 把 QQ 工具包（10 个 send_*/get_* 工具）一并关掉。
 fn needs_explicit_enable(module_id: &str) -> bool {
     !agent_module_host::BUILTIN_MODULE_IDS.contains(&module_id)
         && !DEFAULT_ENABLED_EXTERNAL_IDS.contains(&module_id)
+        && !module_id.starts_with(crate::instance_manifests::MODULE_ID_PREFIX)
 }
 
 /// 来自其它仓库、编译进本二进制的进程内模块。
@@ -3066,6 +3074,19 @@ mod tests {
     #[test]
     fn workspace_does_not_need_explicit_enable() {
         assert!(!needs_explicit_enable(agent_module_workspace::MODULE_ID));
+    }
+
+    /// 平台实例模块**默认启用**：它由 `[instances.<平台>]` 配置派生，没有
+    /// 那段配置就没有这个条目——"存在"本身就是部署方的显式声明。
+    ///
+    /// 锁住实测症状：`echo-agent.instance.qq` 被当成外部可选模块默认禁用 →
+    /// 不在 `ModulesList` 里 → 面板入口行的「实例」按钮消失、QQ 工具包 10 个
+    /// 工具被门控关掉。
+    #[test]
+    fn instance_modules_do_not_need_explicit_enable() {
+        assert!(!needs_explicit_enable(
+            &crate::instance_manifests::module_id_for("qq")
+        ));
     }
 
     /// 内嵌 Panel 仍然要显式启用：默认开它等于默认对外监听一个端口。
