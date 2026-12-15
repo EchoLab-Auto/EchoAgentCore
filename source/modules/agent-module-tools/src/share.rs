@@ -46,11 +46,11 @@ use serde_json::{json, Value};
 
 use crate::{Tool, ToolError};
 
-/// 单个文件落盘上限：与媒体库一致（`media_store::MAX_STORED_BYTES`，32 MiB）。
+/// 单个文件落盘上限：直接取媒体库的口径（`media_store::MAX_STORED_BYTES`，3 GiB）。
 ///
 /// 不在本文件再写一个数：两条路径（图片 / 文件）落到同一个目录，容量口径
 /// 分开定义只会漂成"图片能存、文件不能"或反过来。
-const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BYTES: u64 = media_store::MAX_STORED_BYTES as u64;
 
 pub struct ShareFileTool {
     /// 工作区根：相对路径的解析与穿越防护边界。
@@ -69,35 +69,33 @@ impl ShareFileTool {
             media_dir,
         }
     }
+}
 
-    /// 把源文件读进内存并落进媒体库，返回 `(id, 字节数)`。
-    fn store(&self, source: &Path, name: &str) -> Result<(String, u64), ToolError> {
-        let meta = std::fs::metadata(source)
-            .map_err(|e| ToolError::Execution(format!("stat error: {e}")))?;
-        if meta.is_dir() {
-            return Err(ToolError::Execution(
-                "这是一个目录。share_file 只共享单个文件——要先打包请用 bash 压缩成 zip 再共享".into(),
-            ));
-        }
-        if meta.len() > MAX_BYTES {
-            return Err(ToolError::Execution(format!(
-                "文件过大（{} 字节，上限 {} 字节）。大文件请先在 workspace 里压缩/切分",
-                meta.len(),
-                MAX_BYTES
-            )));
-        }
-        // 读失败要说清是"读不到"而不是"共享失败"：路径拼错与权限不足
-        // 是两种完全不同的下一步。
-        let bytes = std::fs::read(source)
-            .map_err(|e| ToolError::Execution(format!("读文件失败（{}）：{e}", source.display())))?;
-        let ext = Path::new(name)
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or("");
-        let id = media_store::save_bytes_in(&self.media_dir, &bytes, ext)
-            .map_err(|e| ToolError::Execution(format!("落盘到媒体库失败：{e}")))?;
-        Ok((id, meta.len()))
+/// 把源文件落进媒体库，返回 `(id, 字节数)`。
+///
+/// 流式：上限到 3 GiB，不能把整份文件读进内存——读、算哈希、写盘都由
+/// `media_store::save_file_in` 一次一块地做。调用方放到 `spawn_blocking` 里跑。
+fn store_file(media_dir: &Path, source: &Path, name: &str) -> Result<(String, u64), ToolError> {
+    let meta = std::fs::metadata(source)
+        .map_err(|e| ToolError::Execution(format!("stat error: {e}")))?;
+    if meta.is_dir() {
+        return Err(ToolError::Execution(
+            "这是一个目录。share_file 只共享单个文件——要先打包请用 bash 压缩成 zip 再共享".into(),
+        ));
     }
+    if meta.len() > MAX_BYTES {
+        return Err(ToolError::Execution(format!(
+            "文件过大（{} 字节，上限 {} 字节）。大文件请先在 workspace 里压缩/切分",
+            meta.len(),
+            MAX_BYTES
+        )));
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    media_store::save_file_in(media_dir, source, ext)
+        .map_err(|e| ToolError::Execution(format!("落盘到媒体库失败：{e}")))
 }
 
 #[async_trait]
@@ -182,7 +180,15 @@ impl Tool for ShareFileTool {
                     .unwrap_or_else(|| "download.bin".into())
             });
 
-        let (id, size) = self.store(&resolved, &name)?;
+        // 3 GiB 的读 + 哈希 + 写是同步磁盘 I/O：放到阻塞线程池，别占着 runtime。
+        let (id, size) = {
+            let media_dir = self.media_dir.clone();
+            let source = resolved.clone();
+            let name = name.clone();
+            tokio::task::spawn_blocking(move || store_file(&media_dir, &source, &name))
+                .await
+                .map_err(|e| ToolError::Execution(format!("落盘任务失败：{e}")))?
+        }?;
         let href = format!(
             "{}{}?name={}",
             media_store::MEDIA_URL_PREFIX,
@@ -286,6 +292,33 @@ mod tests {
             .unwrap();
         assert!(out.contains("已共享：销售数据.csv"), "{out}");
         assert!(out.contains(".csv?name="), "扩展名取自显示名：{out}");
+    }
+
+    #[tokio::test]
+    async fn accepts_file_larger_than_32_mib() {
+        // 旧的 32 MiB 上限已抬到 3 GiB：超过旧上限的文件要能共享。
+        let ws = temp_dir("big");
+        let media = temp_dir("big-media");
+        let big = ws.join("大文件.bin");
+        // 稀疏文件：只设长度，不真写 33 MiB 数据。
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(33 * 1024 * 1024)
+            .unwrap();
+        let out = tool(&ws, &media, vec![])
+            .execute(json!({"path": "大文件.bin"}))
+            .await
+            .expect("超过旧 32 MiB 上限的文件应能共享");
+        assert!(out.contains("已共享：大文件.bin"), "{out}");
+        let id = out
+            .split("/media/")
+            .nth(1)
+            .and_then(|rest| rest.split('?').next())
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(media.join(id)).unwrap().len(),
+            33 * 1024 * 1024
+        );
     }
 
     #[tokio::test]

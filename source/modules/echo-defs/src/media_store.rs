@@ -17,7 +17,9 @@
 //! （与文件下载目录同一数据根）。文件名为内容哈希（FNV-1a 128 十六进制）
 //! + 扩展名——同图去重、天然防目录穿越（id 字符集受限）。
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::message::ChatMessage;
 
@@ -34,8 +36,17 @@ pub const ELIDED_IMAGE: &str = "";
 /// 避免把小文件也变成磁盘依赖。
 const SPILL_MIN_CHARS: usize = 4096;
 
-/// 单文件落盘上限（防御异常输入；模块实例侧另有 10MB 下载上限）。
-const MAX_STORED_BYTES: usize = 32 * 1024 * 1024;
+/// 共享文件（`share_file`）的单文件落盘上限：3 GiB。
+///
+/// 用户要拿走的大文件（打包产物、数据集）走 [`save_file_in`] / [`save_bytes_in`]；
+/// `share_file` 的报错也引用这一个数，不要在别处另写。
+pub const MAX_STORED_BYTES: usize = 3 * 1024 * 1024 * 1024;
+
+/// 单张图片落盘上限（防御异常输入；模块实例侧另有 10MB 下载上限）。
+const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// 流式落盘时临时文件的自增序号（同进程并发写互不打架）。
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 媒体库目录：`$ECHO_MEDIA_DIR` 优先；否则 HOME 下的 Core 数据根；
 /// 再否则工作目录下的 `media`（与文件下载目录的兜底策略一致）。
@@ -129,16 +140,36 @@ fn mime_of_data_uri(uri: &str) -> Option<&str> {
     }
 }
 
+/// FNV-1a 128 的初始值与质数。
+const FNV_OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+const FNV_PRIME: u128 = 0x0000000001000000000000000000013B;
+
+/// FNV-1a 128 的增量状态：逐块喂入——[`content_id`] 与流式落盘的
+/// [`save_file_in`] 共用同一算法（同一份内容 → 同一个 id）。
+struct ContentHash(u128);
+
+impl ContentHash {
+    fn new() -> Self {
+        Self(FNV_OFFSET)
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u128::from(*byte);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    fn hex(&self) -> String {
+        format!("{:032x}", self.0)
+    }
+}
+
 /// FNV-1a 128：内容寻址的文件名（同图去重；自带依赖零、跨平台稳定）。
 fn content_id(bytes: &[u8]) -> String {
-    const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
-    const PRIME: u128 = 0x0000000001000000000000000000013B;
-    let mut hash = OFFSET;
-    for byte in bytes {
-        hash ^= u128::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    format!("{hash:032x}")
+    let mut hash = ContentHash::new();
+    hash.update(bytes);
+    hash.hex()
 }
 
 /// 原子上写：临时文件 + rename，避免读到半截文件。
@@ -184,6 +215,74 @@ pub fn save_bytes_in(dir: &Path, bytes: &[u8], ext: &str) -> Result<String, Stri
     Ok(id)
 }
 
+/// 把一个磁盘文件流式落盘（内容寻址），返回 `(媒体 id, 字节数)`。
+///
+/// 与 [`save_bytes_in`] 同一命名（FNV-1a 128 + 扩展名）：同一份内容 → 同一个 id。
+/// 区别是**不把文件整份读进内存**——边读边算哈希、边写临时文件，读完再
+/// rename 成内容哈希文件名。分享大文件（可到 [`MAX_STORED_BYTES`]）走这条。
+pub fn save_file_in(dir: &Path, source: &Path, ext: &str) -> Result<(String, u64), String> {
+    let mut input =
+        std::fs::File::open(source).map_err(|e| format!("open source file failed: {e}"))?;
+    let len = input
+        .metadata()
+        .map_err(|e| format!("stat source file failed: {e}"))?
+        .len();
+    if len == 0 {
+        return Err("empty payload".into());
+    }
+    if len > MAX_STORED_BYTES as u64 {
+        return Err(format!(
+            "file too large to store ({len} bytes > {MAX_STORED_BYTES})"
+        ));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("create media dir failed: {e}"))?;
+    // 还没读完不知道内容哈希：临时名用 pid + 自增序号，并发落盘互不打架。
+    let temporary = dir.join(format!(
+        ".spool-{}-{}.part",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let outcome = (|| -> Result<(String, u64), String> {
+        let mut output = std::fs::File::create(&temporary)
+            .map_err(|e| format!("write media file failed: {e}"))?;
+        let mut hash = ContentHash::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let read = input
+                .read(&mut buf)
+                .map_err(|e| format!("read source file failed: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            hash.update(&buf[..read]);
+            output
+                .write_all(&buf[..read])
+                .map_err(|e| format!("write media file failed: {e}"))?;
+            total += read as u64;
+        }
+        output
+            .flush()
+            .map_err(|e| format!("write media file failed: {e}"))?;
+        drop(output);
+        let id = format!("{}.{}", hash.hex(), safe_ext(ext));
+        let path = dir.join(&id);
+        if path.exists() {
+            let _ = std::fs::remove_file(&temporary);
+        } else {
+            std::fs::rename(&temporary, &path).map_err(|e| {
+                let _ = std::fs::remove_file(&temporary);
+                format!("commit media file failed: {e}")
+            })?;
+        }
+        Ok((id, total))
+    })();
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    outcome
+}
+
 /// 扩展名净化：只留字母数字，超长或为空回 `bin`。
 fn safe_ext(ext: &str) -> String {
     let ext = ext.trim().trim_start_matches('.');
@@ -207,9 +306,9 @@ pub fn save_image_bytes_in(
     if bytes.is_empty() {
         return Err("empty image payload".into());
     }
-    if bytes.len() > MAX_STORED_BYTES {
+    if bytes.len() > MAX_IMAGE_BYTES {
         return Err(format!(
-            "image too large to store ({} bytes > {MAX_STORED_BYTES})",
+            "image too large to store ({} bytes > {MAX_IMAGE_BYTES})",
             bytes.len()
         ));
     }
@@ -494,10 +593,43 @@ mod tests {
         let dir = temp_media_dir("oversize");
         let _cleanup = DirGuard(dir.clone());
         with_media_dir(&dir, || {
-            let error = save_image_bytes(&vec![0u8; MAX_STORED_BYTES + 1], "image/png")
+            let error = save_image_bytes(&vec![0u8; MAX_IMAGE_BYTES + 1], "image/png")
                 .expect_err("must reject");
             assert!(error.contains("too large"), "{error}");
         });
+    }
+
+    #[test]
+    fn save_file_in_matches_save_bytes_in() {
+        let dir = temp_media_dir("file-store");
+        let _cleanup = DirGuard(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("src.md");
+        std::fs::write(&source, b"# hello file").unwrap();
+        let (id, len) = save_file_in(&dir, &source, "md").unwrap();
+        assert_eq!(len, 12);
+        assert_eq!(id, save_bytes_in(&dir, b"# hello file", "md").unwrap());
+        assert_eq!(std::fs::read(dir.join(&id)).unwrap(), b"# hello file");
+    }
+
+    #[test]
+    fn save_file_in_rejects_oversized_and_empty() {
+        let dir = temp_media_dir("file-limit");
+        let _cleanup = DirGuard(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        // 稀疏文件：只设长度不占磁盘；上限在读之前就按 metadata 长度拒掉。
+        let big = dir.join("big.bin");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_STORED_BYTES as u64 + 1)
+            .unwrap();
+        let error = save_file_in(&dir, &big, "bin").expect_err("must reject");
+        assert!(error.contains("too large"), "{error}");
+
+        let empty = dir.join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        let error = save_file_in(&dir, &empty, "bin").expect_err("must reject");
+        assert!(error.contains("empty"), "{error}");
     }
 
     #[test]
