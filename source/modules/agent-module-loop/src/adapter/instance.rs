@@ -81,6 +81,13 @@ impl RemoteInstance {
         })
     }
 
+    /// 实例贡献里自报的归属人格（[`InstanceContribution::persona`]）。
+    ///
+    /// 实例没有在 `[instances.<platform>.instances]` 登记时，组合根用它兜底。
+    pub fn persona_hint(&self) -> Option<String> {
+        self.contribution.persona.clone()
+    }
+
     /// 能力位校验：未声明能力位时拒绝为 `unsupported`（fail-closed）。
     fn require(&self, capability: bool, op: &str) -> Result<(), TransportError> {
         if capability {
@@ -837,6 +844,7 @@ mod tests {
             config_schema: None,
             ui: None,
             session_labels: None,
+            persona: None,
             tools: Vec::new(),
             skills: Vec::new(),
             shared_write_methods: vec!["set_gate_mode".into()],

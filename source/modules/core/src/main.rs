@@ -1267,21 +1267,31 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         // 未命中（其他平台的实例模块 / 未登记实例）→ 默认人格，仍注册
         // 入站 worker 与消息工具，不再跳过。
         let configured = platform_instances.iter().find(|instance| instance.id == name);
-        instances.register_for(
-            handle.instance.clone(),
-            configured.map(|instance| instance.persona.clone()),
-        );
         let persona = match configured {
             Some(instance) => instance.persona.clone(),
-            None => {
-                tracing::info!(
-                    instance = %name,
-                    persona = %platform_default_persona,
-                    "module adapter has no instance entry; wired to the default persona"
-                );
-                platform_default_persona.clone()
-            }
+            // 实例贡献自报的归属人格（`InstanceContribution.persona`）：模块
+            // 实例没在 `[instances.<platform>.instances]` 里登记时按它归属；
+            // 没写才落到平台默认人格（「启用了该平台模块的人格里的第一个」）。
+            None => match handle.instance.persona_hint() {
+                Some(hint) => {
+                    tracing::info!(
+                        instance = %name,
+                        persona = %hint,
+                        "module adapter declares its persona"
+                    );
+                    hint
+                }
+                None => {
+                    tracing::info!(
+                        instance = %name,
+                        persona = %platform_default_persona,
+                        "module adapter has no instance entry; wired to the default persona"
+                    );
+                    platform_default_persona.clone()
+                }
+            },
         };
+        instances.register_for(handle.instance.clone(), Some(persona.clone()));
         platform_handles.push((
             name.clone(),
             persona.clone(),

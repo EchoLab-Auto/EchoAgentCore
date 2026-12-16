@@ -104,6 +104,14 @@ pub struct InstanceContribution {
     /// 语义**，而它只在实例里，于是那些知识只能写进模块仓的 README，进不了
     /// 模型的提示词。
     pub skills: Vec<SkillDecl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 归属人格建议（模块自报，可选）。
+    ///
+    /// 实例没在 `[instances.<platform>.instances]` 里登记（例如由 `modules.toml`
+    /// 启动的模块贡献的实例）时，宿主用它决定归属人格；没填才落到平台默认人格。
+    /// 没有这条时，任何一个模块实例都只能挤到「默认人格」上——而默认人格是
+    /// 「启用了该平台模块的人格里的第一个」，模块作者无从选择。
+    pub persona: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// 跨实例共享写入的方法名（模块自报）：这些方法改的是同一平台的共享配置，
     /// 宿主在写成功后对同平台其它实例做一次 best-effort 对齐。
@@ -316,6 +324,7 @@ mod tests {
             session_labels: None,
             tools: vec![],
             skills: vec![SkillDecl::new("正文", "qq-transport")],
+            persona: None,
             shared_write_methods: vec!["set_gate_mode".into()],
             outbound_file_keys: vec!["file_path".into()],
         };
@@ -401,6 +410,7 @@ mod tests {
             session_labels: None,
             tools: vec![],
             skills: vec![],
+            persona: None,
             shared_write_methods: vec![],
             outbound_file_keys: vec![],
         };
