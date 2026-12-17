@@ -38,7 +38,8 @@ y: 4704
 | 工作行尺寸 | 连续工具/推理/子代理统一为一个工作行组（chip 一排）：工作图标 chip 30×26、chip 间距 4px、组内行间距 5px（一般化后三类共用同一几何，不再各自定义高度） | WorkRunGroup.vue |
 | 滚动跟随阈值 / 让位 | 120px；「回到底部」按钮 `right = trayPadRight + 16 / bottom = entryBottom + 45`（浮层打开时隐藏）；内边距 190px | `useChatScroll` 的 `threshold` / `ChatView.vue` 的 `.chat-view__jump` 与 `.chat-view__list` |
 | 图片附件 | 最长边 1600px；JPEG q0.85 / PNG 保格式；待发缩略图 64×64；历史图最大 260×200 | `ChatView.vue` 的图片压缩工具与历史图样式 |
-| 工具输出上限 / 输入摘要截断 | 4000 字符；120 字符（非 JSON 兜底 200） | `timeline.ts` 的 `bounded(…, 4000)` / `helpers.ts` 的 `truncate(oneLine(text), 120)` |
+| 工具入参 / 出参上限 | 入参 2000 字符（`command` 字段给原文、保留换行；其余 `{k=v · …}` 摘要、叶子字符串 80 字符）；出参 4000 字符（保留换行）。实时与历史同口径 | Core `timeline_text.rs` 的 `TOOL_INPUT_MAX_CHARS` / `TOOL_OUTPUT_MAX_CHARS`；Panel `helpers.ts` 的同名常量、`bounded(…, TOOL_OUTPUT_MAX_CHARS)` |
+| 工具文本块折叠阈值 | 入参 12 行 / 出参 20 行（超出折叠为「展开全部（共 N 行）」） | `WorkRunGroup.vue` 的 `TOOL_INPUT_MAX_LINES` / `TOOL_OUTPUT_MAX_LINES`、`ToolTextBlock.vue` |
 | 输入区最大高度 | `calc(8em + 20px)` | `ChatView.vue` 的输入区 `max-height` |
 | 边栏列宽（chat-rail） | 324px（左右两列；容器底 = `entryBottom + 45px`） | `ChatView.vue` 的 `RAIL_WIDTH` |
 | 安全区 / 键盘（仅窄屏） | iPhone 实测 `safe-top 47` / `safe-bottom 34`；`keyboardInset` <80px 视为抖动归零 | `index.html` 的 `viewport-fit=cover` / `ChatView.vue` 的 `updateKeyboardInset` |

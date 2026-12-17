@@ -226,7 +226,7 @@ impl<H: TimelineHost + ?Sized + 'static> TimelineProjector<H> {
                     chrono::Utc::now().timestamp(),
                     TimelineTool {
                         name: tool_name.clone(),
-                        input: summarize_timeline_value(arguments, 200),
+                        input: summarize_tool_input(arguments, TOOL_INPUT_MAX_CHARS),
                         output: None,
                         failed: false,
                         tool_call_id: tool_call_id.clone(),
@@ -246,7 +246,7 @@ impl<H: TimelineHost + ?Sized + 'static> TimelineProjector<H> {
                 ..
             } => {
                 let failed = result.starts_with("error:");
-                let output = summarize_timeline_value(result, 200);
+                let output = summarize_timeline_value(result, TOOL_OUTPUT_MAX_CHARS);
                 // 优先就地更新"运行中"的条目（同一个 tool_call_id）：这样
                 // 面板不必把一条工具拆成两行。找不到才追加完成态条目。
                 let updated = self.host.complete_running_tool(ToolCompletion {
@@ -288,9 +288,9 @@ pub use agent_module_management::protocol::timeline_text::{
 };
 
 pub use agent_module_management::protocol::timeline_text::{
-    summarize_timeline_value, timeline_timer_task, truncate_one_line,
+    summarize_timeline_value, summarize_tool_input, timeline_timer_task, truncate_one_line,
+    TOOL_INPUT_MAX_CHARS, TOOL_OUTPUT_MAX_CHARS,
 };
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +460,46 @@ mod tests {
         let cut = truncate_one_line("一二三四五六七八九十", 5);
         assert_eq!(cut.chars().count(), 6, "5 字符 + 省略号");
         assert!(cut.ends_with('…'));
+    }
+
+    /// 工具入参：带 `command` 字段（bash / bash-exec 等）直接给命令原文——
+    /// 保留换行，不套 `{key=value}` 外壳（2026-12 可读性）。
+    #[test]
+    fn tool_input_summary_keeps_command_text_with_line_breaks() {
+        let command = "cd /tmp && ls\n\necho done";
+        let json = serde_json::json!({"command": command, "timeout_secs": 300}).to_string();
+        let out = summarize_tool_input(&json, TOOL_INPUT_MAX_CHARS);
+        assert_eq!(out, command);
+    }
+
+    /// 没有 `command` 字段的入参照旧走 `{key=value · …}` 摘要。
+    #[test]
+    fn tool_input_summary_falls_back_to_compact_summary() {
+        let out = summarize_tool_input(r#"{"path":"/tmp/x","start_line":1}"#, TOOL_INPUT_MAX_CHARS);
+        assert_eq!(out, "{path=/tmp/x · start_line=1}");
+    }
+
+    /// 入参里的敏感键照旧隐藏（`command` 快路径不能把秘密放出来）。
+    #[test]
+    fn tool_input_summary_still_hides_sensitive_keys() {
+        let out = summarize_tool_input(r#"{"api_key":"sk-secret"}"#, TOOL_INPUT_MAX_CHARS);
+        assert!(!out.contains("sk-secret"), "密钥泄露：{out}");
+        assert!(out.contains("[已隐藏]"));
+    }
+
+    /// 长命令按字符数截断（多字节安全），保留开头 + 省略号。
+    #[test]
+    fn summarize_tool_input_truncates_long_command_on_char_boundary() {
+        let json = serde_json::json!({"command": "一二三四五六七八九十"}).to_string();
+        let out = summarize_tool_input(&json, 5);
+        assert_eq!(out, "一二三四五…");
+    }
+
+    /// 输出不是 JSON 时保留换行（此前 `truncate_one_line` 会把多行日志压成一行）。
+    #[test]
+    fn timeline_output_summary_keeps_line_breaks() {
+        let out = summarize_timeline_value("first\nsecond\nthird", 200);
+        assert_eq!(out, "first\nsecond\nthird");
     }
 
     /// 敏感键**嵌套也不泄露**：嵌套对象整体收缩为 `{n 项}`，不下钻。

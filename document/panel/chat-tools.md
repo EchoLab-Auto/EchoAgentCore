@@ -21,7 +21,8 @@ graph LR
   Done -->|否则| Ok[succeeded: success 标签]
 ```
 
-- 输入显示为 `key=value` 摘要（单值截断 120 字符，非 JSON 兜底截 200 字符）；输出上限 4000 字符——这是**实时事件**路径（`state_domains/helpers.ts::summarizeArguments`、`timeline.ts` 的 `bounded(…, 4000)`）。**历史回放**走 Core 的 `summarize_timeline_value`，口径更紧：输入 160 字符、JSON 单值 48 字符、输出 200 字符
+- **入参摘要**：带字符串 `command` 字段的入参（bash / bash-exec 等 shell 命令）直接给**命令原文**——保留换行/缩进、截到 2000 字符（`TOOL_INPUT_MAX_CHARS`）；其余对象收成 `{k=v · k=v}` 短摘要（最多 8 个字段，字符串值折叠空白截 80 字符，敏感键 `[已隐藏]`）。实时走面板的 `state_domains/helpers.ts::summarizeArguments`，历史回放走 Core 的 `summarize_tool_input`（`agent-module-management/src/protocol/timeline_text.rs`），两端口径一致
+- **出参上限** 4000 字符（`TOOL_OUTPUT_MAX_CHARS`：实时 `timeline.ts` 的 `bounded(…, TOOL_OUTPUT_MAX_CHARS)`、历史 `summarize_timeline_value`），非 JSON 文本**保留换行**（`truncate_keep_lines`——此前 `truncate_one_line` 会把多行日志压成一行）；JSON 对象出参仍收成 `{k=v · …}` 摘要
 
 ## 配对、修补与收尾
 
@@ -49,5 +50,6 @@ graph LR
 
 ## 图标行：展开态与委派标签
 
-- **展开态**：点击某个 chip，该行下方浮现该调用的具体内容卡片（图标 + 名称（`spawn_subagent` 显示任务摘要）+ 时间 + 耗时 + 状态胶囊（running / succeeded / failed / unknown「未收到回执」）+ 输入/输出 `<pre>`，`max-height: 220px` 内滚动）；再点或点其他 chip 切换/收起；一次只展开一项
+- **展开态**：点击某个 chip，该行下方浮现该调用的具体内容卡片（图标 + 名称（`spawn_subagent` 显示任务摘要）+ 时间 + 耗时 + 状态胶囊（running / succeeded / failed / unknown「未收到回执」）+ 输入/输出文本块（`ToolTextBlock.vue`：`pre-wrap` 保留原文换行与缩进、右上角复制整段原文、入参超 12 行 / 出参超 20 行折叠为「展开全部（共 N 行）」、bash 入参按需加载 ui-frame `highlightCode` 做语法高亮（与文档代码块同一套 token 着色，动态 import 不进首屏 chunk）；bash 出参剥掉与入参逐字一致的 `$ <命令>` 回显，命令不再显示两遍））；再点或点其他 chip 切换/收起；一次只展开一项
+- **chip 悬停提示**：`工具名 · 入参首行（60 字截断） · 状态 · 耗时`（`WorkRunGroup.vue::titleOf`——无 `label` 的工具才带入参首行，同一排多个 bash chip 才分得清）
 - **委派标签**：`spawn_subagent` 图标行/详情头部显示**任务摘要**而非工具名（解析 Core 时间线摘要串 `{task=… · timeout_secs=…}` 与原始 JSON 两种形态，80 字符截断）——「这次派了什么活」一眼可见

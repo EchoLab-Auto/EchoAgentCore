@@ -2,7 +2,7 @@
 //!
 //! ## 为什么在 `agent-module-management` 而不是某个模块里
 //!
-//! 这五个函数同时被两条显示路径用：实时投影（`agent-module-management` 的
+//! 这批函数同时被两条显示路径用：实时投影（`agent-module-management` 的
 //! `timeline`）与按需派生（`agent-module-session` 的 `store::history`）。
 //! 2026-11 会话子系统外置时，派生侧搬进了会话模块，于是这份工具成了
 //! **跨模块共用的词汇**——按依赖纪律（`scripts/deps-policy.txt` 第 4 条）
@@ -29,7 +29,45 @@ pub fn truncate_one_line(value: &str, max_chars: usize) -> String {
     }
 }
 
-/// 截断工具输入/输出供显示，折叠空白。
+/// 截断多行文本供显示：**保留换行与缩进**。
+///
+/// `truncate_one_line` 会把整段空白压成一个空格——命令、日志这类文本没有
+/// 换行就没了形状（展开卡里只剩一串看不出结构的字符）。2026-12 起工具
+/// 入参/出参走本函数；单行的短文本（定时任务摘要等）仍用 `truncate_one_line`。
+pub fn truncate_keep_lines(value: &str, max_chars: usize) -> String {
+    // CRLF → LF：历史文本可能来自别的平台，统一成 `\n` 才好在面板里按行读。
+    let normalized = value.replace("\r\n", "\n");
+    let trimmed = normalized.trim_end();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(max_chars).collect();
+    format!("{head}…")
+}
+
+/// 工具入参进时间线的字符上限（2026-12 可读性：原 160/200 放不下多行命令）。
+pub const TOOL_INPUT_MAX_CHARS: usize = 2000;
+/// 工具出参进时间线的字符上限（与面板实时路径的 `bounded(…, 4000)` 对齐）。
+pub const TOOL_OUTPUT_MAX_CHARS: usize = 4000;
+
+/// 工具入参的显示文本。
+///
+/// 带字符串 `command` 字段的入参（bash / bash-exec 等 shell 命令）**直接给
+/// 命令原文**（保留换行、放宽到调用方给的字符上限）：套进 `{key=value · …}`
+/// 摘要会把多行命令压成一行、截到 160/200 字，展开卡里根本读不出命令长什么
+/// 样。其余字段（`session_id` / `timeout_secs` 这类）略去——它们对"这条命令
+/// 干了什么"没有信息量。其余入参照旧走 `{key=value}` 摘要。
+pub fn summarize_tool_input(value: &str, max_chars: usize) -> String {
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(value) {
+        if let Some(serde_json::Value::String(command)) = map.get("command") {
+            return truncate_keep_lines(command, max_chars);
+        }
+    }
+    summarize_timeline_value(value, max_chars)
+}
+
+/// 截断工具输入/输出供显示：JSON 对象收成 `{k=v · k=v}` 摘要；其余文本
+/// 保留换行截断（见 [`truncate_keep_lines`]）。
 pub fn summarize_timeline_value(value: &str, max_chars: usize) -> String {
     let compact = match serde_json::from_str::<serde_json::Value>(value) {
         Ok(serde_json::Value::Object(map)) => {
@@ -48,7 +86,7 @@ pub fn summarize_timeline_value(value: &str, max_chars: usize) -> String {
                 .join(" · ");
             format!("{{{summarized}}}")
         }
-        _ => truncate_one_line(value, max_chars),
+        _ => return truncate_keep_lines(value, max_chars),
     };
     if compact.chars().count() <= max_chars {
         return compact;

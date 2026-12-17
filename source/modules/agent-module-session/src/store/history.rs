@@ -47,7 +47,8 @@ use agent_module_management::protocol::{TimelineMessage, TimelineSource, Timelin
 
 use crate::store::TrunkStore;
 use agent_module_management::protocol::timeline_text::{
-    summarize_timeline_value, timeline_timer_task, truncate_one_line,
+    summarize_timeline_value, summarize_tool_input, timeline_timer_task, truncate_one_line,
+    TOOL_INPUT_MAX_CHARS, TOOL_OUTPUT_MAX_CHARS,
 };
 
 /// 派生历史的时间戳**单调化**（2026-12 顺序根治）。
@@ -269,7 +270,7 @@ pub fn display_history_for_session(
                     time,
                     TimelineTool {
                         name: call.name.clone(),
-                        input: summarize_timeline_value(&call.arguments, 160),
+                        input: summarize_tool_input(&call.arguments, TOOL_INPUT_MAX_CHARS),
                         output: None,
                         failed: false,
                         tool_call_id: call.id.clone(),
@@ -283,7 +284,7 @@ pub fn display_history_for_session(
                 }
             }
             echo_session::SessionEvent::ToolResult(result) => {
-                let output = summarize_timeline_value(&result.result, 200);
+                let output = summarize_timeline_value(&result.result, TOOL_OUTPUT_MAX_CHARS);
                 let failed = result.result.trim_start().starts_with("error:");
                 match open.remove(&result.tool_call_id) {
                     Some(index) => {
