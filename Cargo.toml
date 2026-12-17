@@ -66,18 +66,18 @@ strip = "symbols"
 [workspace.dependencies]
 echo-defs = { path = "source/modules/echo-defs" }
 echo-config = { path = "source/modules/echo-config" }
-echo-context = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.20.0" }
+echo-context = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.21.0" }
 echo-session = { path = "source/modules/echo-session" }
 
 echo-protocol = { path = "source/modules/echo-protocol" }
 echo-test-utils = { path = "source/test/utils" }
-echo-module = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.20.0" }
-echo-module-api = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.20.0" }
-echo-module-host = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.20.0" }
-echo-module-loader = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.20.0" }
+echo-module = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.21.0" }
+echo-module-api = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.21.0" }
+echo-module-host = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.21.0" }
+echo-module-loader = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.21.0" }
 # 进程外模块 SDK（`serve_stdio` / `ModuleHandler` / `HostClient`）：
 # `agent-module-mcp` 用它把 MCP server 的工具接成宿主贡献。
-echo-module-sdk = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.20.0" }
+echo-module-sdk = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.21.0" }
 # MCP 官方 Rust SDK（客户端侧）。**不自写协议**：JSON-RPC 两种传输 + 三版
 # MCP 官方 Rust SDK（客户端侧）。**不自写协议**：JSON-RPC 两种传输 + 三版
 # 规范演进的维护成本远超收益，而 rmcp 已实现稳定版规范并兼容旧版。
