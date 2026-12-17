@@ -919,6 +919,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// reload（运行期对账）：重读 modules.toml → 对账（新增条目被启动尝试、
+    /// 删掉的被移除）；配置写错时返回 Err 且现状不动。
+    #[tokio::test]
+    async fn reload_picks_up_new_entries_and_rejects_broken_config() {
+        let dir = unique_dir("reload");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let config_path = dir.join("echo-agent-core.toml");
+        let modules_toml = dir.join("modules.toml");
+        std::fs::write(
+            &modules_toml,
+            "[[module]]\nid = \"reload.a\"\nkind = \"stdio\"\nname = \"a\"\ncommand = \"/nonexistent/a\"\n",
+        )
+        .expect("write modules.toml");
+        let runtime = start_with_specs(&config_path, |_| {}, Vec::new())
+            .await
+            .expect("runtime must wake");
+        assert_eq!(runtime.entries().len(), 1);
+        assert!(
+            runtime.entries()[0].error.is_some(),
+            "不存在的命令 → 启动失败（error 有值）"
+        );
+
+        // 加一个新条目 + 保留旧条目 → 对账：新条目被尝试启动（命令不存在 → failed）
+        std::fs::write(
+            &modules_toml,
+            "[[module]]\nid = \"reload.a\"\nkind = \"stdio\"\nname = \"a\"\ncommand = \"/nonexistent/a\"\n\n\
+             [[module]]\nid = \"reload.b\"\nkind = \"stdio\"\nname = \"b\"\ncommand = \"/nonexistent/b\"\n",
+        )
+        .expect("write modules.toml");
+        let outcome = runtime.reload().await.expect("reload must succeed");
+        assert_eq!(outcome.entries.len(), 2, "entries 按新配置重建");
+        assert!(
+            outcome
+                .report
+                .failed
+                .iter()
+                .any(|f| f.module_id == "reload.b" && f.action.as_str() == "start"),
+            "新条目应被尝试启动（失败记进报告）：{:?}",
+            outcome.report
+        );
+
+        // 写错配置 → Err，且现状（entries）不动
+        std::fs::write(&modules_toml, "not a toml [[[").expect("write broken");
+        assert!(runtime.reload().await.is_err(), "坏配置必须拒绝且不动现状");
+        assert_eq!(runtime.entries().len(), 2, "坏配置不动现状");
+
+        // 删掉 reload.b → 对账：被移除（stopped）
+        std::fs::write(
+            &modules_toml,
+            "[[module]]\nid = \"reload.a\"\nkind = \"stdio\"\nname = \"a\"\ncommand = \"/nonexistent/a\"\n",
+        )
+        .expect("write modules.toml");
+        let outcome = runtime.reload().await.expect("reload must succeed");
+        assert!(
+            outcome.report.stopped.iter().any(|id| id == "reload.b"),
+            "删掉的条目应在 stopped 里：{:?}",
+            outcome.report
+        );
+        assert_eq!(runtime.entries().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ── dump-config（只合成不启动）──────────────────────────────────────
 
     /// 无 modules.toml → `Ok(None)`：休眠不是错误（与启动路径同语义）。
