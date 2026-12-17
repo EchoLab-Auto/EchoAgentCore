@@ -20,9 +20,9 @@ y: 5376
 
 ## 分组维度
 
-- **分组维度**（`MODULE_GROUP_OPTIONS` 分段控件）：`内部 / 外部`（默认）/ `按门控语义` / `按 kind` / `平铺`
-- **内部 / 外部按运行位置判定**（`moduleSource`）：`runtime === 'subprocess'` → 外部，`in_process` → 内部；旧 Core 未回推 `runtime` 时回退 `builtin`（`false` → 外部）。判据是「实现在哪跑」而非「manifest 从哪来」——QQ 模块实例随 Core 发布（`builtin = true`）但实现在独立进程，因此归**外部模块**
-- **组头提示**：外部组 = 「实现在独立进程（独立 PID / 生命周期）；随 Core 发布或来自模块目录」（讲清「随 Core 发布 ≠ 进程内」）；内部组 = 「实现编译在 Core 进程内；随 Core 发布」
+- **分组维度**（`MODULE_GROUP_OPTIONS` 分段控件）：`按仓库（内部 / 外部）`（默认）/ `按门控语义` / `按 kind` / `平铺`
+- **内部 / 外部按仓库归属判定**（`moduleBucket`，2026-12 改口径）：读 Core 下发的 `ModuleInfo.repo_origin`——`self`（本仓 EchoAgentCore：编译进 Core 的模块 + 本仓 stdio 模块 `echo-agent.mcp`）→ **内部模块**；`external`（独立仓：git 依赖编入的 workspace / prodoc / subagent、EchoAgentPanel 仓的 `panel.web`、平台实例、其余 stdio 条目）→ **外部模块**。旧 Core 无 `repo_origin`（空串）时回落 `tag`（`inner` / `outside`）；两者都没有 → `未标注` 组。与 `runtime`（实现在不在本进程）/ `builtin`（manifest 是否编译进本二进制）正交，分组不再按 runtime 推
+- **组头提示**：内部组 = 「本仓代码（EchoAgentCore）：编译进 Core 的模块 + 本仓 stdio 模块（echo-agent.mcp）」；外部组 = 「仓库外（独立仓）：git 依赖编入的 workspace / prodoc / subagent、Panel 仓模块、平台实例、其余 stdio 条目」；未标注组 = 「旧版 Core 未下发 repo_origin / tag 字段（升级 Core 后归位）」
 
 **门控语义分组**（`moduleSemantic`；把影响面最大的组提到最上并带组头提示）：
 
