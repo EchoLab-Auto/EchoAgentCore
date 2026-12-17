@@ -104,7 +104,16 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
 | 排空还剩多久 | 不能 | 只有 `draining` 这个状态，没有进度 |
 | 进程内模块最近一次挂载时间 | 不能 | 协议里没有时间戳字段 |
 
-**运行期唯一命令是 `RestartModule`**，且它有自己的边界：
+**运行期命令有两条**：`RestartModule`（单模块重启 / 热替换）与
+`ReloadModules`（**模块配置重载**，2026-12）：重读 `modules.toml`，与当前
+模块集**对账**（`ModuleSet::reconcile`）——新增的起、删掉的停、只改 `config`
+的热替换、改了启动形态（`kind` / `command` / `args` / `env` / `limits` /
+`handshake_timeout`）的停旧起新、未变的不动。成功后回填宿主各处（门控壳、
+外部 handles、definitions / errors、面板 UI 贡献、技能表、每个人格的模块工具
+表与门控），并重发 `ModulesList`；失败明细随 `Notice` 回报。配置写错时现状
+不动（`load` 失败即返回）。启动失败的条目也会在对账里**重试**。
+
+`RestartModule` 有自己的边界：
 
 - **管理面拒绝**：`management.panel` 重启 = 先断 management WS（见 [管理面模块](./management-panel.md)「自锁语义」）。
 - **进程内**：走 `ModuleHost::restart` → `ModuleRegistry::restart`（卸下 + 重新挂载），是真路径；
@@ -115,13 +124,14 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
   `{id}: 不是已启动的外部模块`——**后端没有可用路径**，UI 不该给能点的按钮，
   正确做法是改 `modules.toml` 后重启 Core。
 
-**已知限制（都还没有在线恢复路径，写在这里免得反复当 bug 报）**：
+**已知限制（写在这里免得反复当 bug 报）**：
 
-1. **没有通用在线启停**：命令表里只有 `RestartModule`，`ToggleModule` 已不存在。
-   开机/停机 = 改 `modules.toml` 的启用位 + 重启 Core。
-   控制面上的 `stop_subprocess` / `start_subprocess` 目前**只有测试在调**。
-2. **外部条目失败后无法在线拉起**：热替换需要一个在跑的子进程，失败条目没有——
-   这类恢复只能重启 Core（这也是为什么面板把按钮置灰而不是发一条注定失败的命令）。
+1. **没有逐条的 ToggleModule 命令**：启停一个条目 = 改 `modules.toml` 的
+   启用位 + `ReloadModules`（不需要重启 Core）。控制面上的 `stop_subprocess`
+   / `start_subprocess` 目前**只有测试在调**。
+2. **外部条目失败后可以靠 `ReloadModules` 在线拉起**（对账会重试启动失败的
+   条目）——但「单点重启失败条目」仍不行：热替换需要一个在跑的子进程，而失败
+   条目没有（面板把按钮置灰而不是发一条注定失败的命令）。
 3. **进程内模块的就绪不可观测**：只能靠「没有 `error`」+ 「它声明的工具/技能是否出现在
    `ToolsList` / `SkillsList`」间接判断；不要用 `state` 空串推「正常」。
 4. **旧 Core 兼容**：缺 `state` / `runtime` / `tag` / `gating` 字段时面板只能按缺省渲染

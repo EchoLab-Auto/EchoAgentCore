@@ -478,6 +478,13 @@ impl Agent {
                     message: "模块清单应由进程级处理器处理（命令泵接线异常）".into(),
                 });
             }
+            BackendCommand::ReloadModules => {
+                // 同 `RestartModule`：重载模块配置是宿主自管命令（进程级），不归人格。
+                self.emit(BackendEvent::Error {
+                    session_id: None,
+                    message: "重载模块配置应由进程级处理器处理（命令泵接线异常）".into(),
+                });
+            }
             BackendCommand::RenameApi { .. } => {
                 // RenameApi 是**进程级**命令（改的是全局供应商池，不是某个人格），
                 // 由 [`crate::process_commands`] 在命令泵里处理。这里 fail-closed。

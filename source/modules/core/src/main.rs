@@ -1226,7 +1226,8 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // P2：模块启动前注册宿主服务——子进程模块经 HostCall 回呼
     // `"sanitizer"`（redact / scan / register_secret），与进程内模块
     // 共用同一脱敏器实例。
-    let module_runtime = modules_runtime::start_with_specs_and_secrets(
+    let module_runtime: Option<std::sync::Arc<modules_runtime::ModuleRuntime>> =
+        modules_runtime::start_with_specs_and_secrets(
         &args.config_path(),
         |services| {
             if let Some(redactor) = &redactor {
@@ -1243,7 +1244,8 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         // LLM 请求 / 平台外发里都会被替换成占位符。
         redactor.clone(),
     )
-    .await;
+    .await
+    .map(std::sync::Arc::new);
     // P1（2026-10 实例模块化）：把模块的模块实例贡献注册进
     // `InstanceRegistry`（与内置模块实例同册）。
     let module_instances: Vec<modules_runtime::RemoteInstanceHandle> = module_runtime
@@ -1902,9 +1904,26 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     let panel_ui: std::sync::Arc<crate::panel_ui::PanelUiTable>;
     // 面板 UI 注册面的句柄（外部模块登记用；与 provide 进 `Ctx` 的是同一张表）。
     let panel_ui_registrar: std::sync::Arc<dyn echo_defs::panel_ui::PanelUiRegistrar>;
-    // 外部模块 UI 贡献的撤销句柄：必须活到进程结束（下划线前缀让它**不被
-    // 判定为未使用**——但变量本身仍然活着，这是 RAII 的用法）。
-    let _external_panel_ui_keep: Vec<echo_context::Disposer>;
+    // 外部模块 UI 贡献的撤销句柄（RAII：活着 = 登记有效）。`ReloadModules`
+    // 会换一批贡献 —— 所以它是共享槽（清空 = 撤销上一批，再登记新的）。
+    let external_panel_ui_keep: std::sync::Arc<std::sync::Mutex<Vec<echo_context::Disposer>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // 外部模块的**门控壳** id（`modules.toml` 里启用的进程外条目）：运行期
+    // 对账按条目增删壳体（新条目补壳、删掉的摘壳）。
+    let module_shell_ids: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(
+            module_runtime
+                .as_ref()
+                .map(|runtime| {
+                    runtime
+                        .entries()
+                        .into_iter()
+                        .filter(|entry| entry.kind != "builtin" && entry.enabled)
+                        .map(|entry| entry.id)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ));
     {
         use echo_module::MountContext;
 
@@ -2017,9 +2036,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 // 里经 `echo_defs::skill::SKILL_REGISTRAR` 登记，不再经过宿主
                 // 清单——归属跟着挂载状态走，模块被禁用时技能一起消失。
                 skill_contributions: Some(std::sync::Arc::new(
-                    crate::modules_runtime::ModuleSkillContributions::new(
-                        module_runtime.as_ref().map(|runtime| &runtime.started),
-                    ),
+                    crate::modules_runtime::ModuleSkillContributions::new(module_runtime.clone()),
                 )
                     as std::sync::Arc<dyn agent_module_skills::host_keys::SkillContributionSource>),
                 panel_services: panel_services.clone(),
@@ -2048,7 +2065,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         //     service key `echo-agent.checklist.tools` is already provided
         let replaced_by_external: std::collections::HashSet<String> = module_runtime
             .as_ref()
-            .map(|runtime| modules_runtime::external_replaced_ids(&runtime.entries))
+            .map(|runtime| modules_runtime::external_replaced_ids(&runtime.entries()))
             .unwrap_or_default();
         {
             let version = version.to_string();
@@ -2110,10 +2127,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             .as_ref()
             .map(|runtime| {
                 runtime
-                    .entries
-                    .iter()
+                    .entries()
+                    .into_iter()
                     .filter(|entry| entry.kind != "builtin")
-                    .cloned()
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
@@ -2320,7 +2336,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
 
         if let Some(runtime) = &module_runtime {
             module_host.set_subprocess_control(std::sync::Arc::new(
-                modules_runtime::SubprocessControl::new(runtime),
+                modules_runtime::SubprocessControl::new(std::sync::Arc::clone(runtime)),
             ));
 
             // ── 外部模块（独立产物）的三个消费面 ──────────────────────────
@@ -2329,7 +2345,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             // 真正的独立产物，只能经协议 `Invoke` 调用，而进程内模块是同步
             // trait 方法。两者并列挂在宿主上（不是把后者包装成前者），命令 /
             // 文本块 / 事件三个消费面因此都能同时问到两种承载。
-            module_host.set_external_modules(runtime.started.handles.clone());
+            module_host.set_external_modules(runtime.handles());
 
             // 外部模块的面板 UI 贡献（2026-11）：进程外模块拿不到 `Ctx`，只能
             // 经协议 `Register` 上报 `Contribution::Custom { kind: "panel_ui" }`。
@@ -2337,11 +2353,14 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             //
             // 撤销句柄必须活到进程结束（与 `_host_service_keep` 同理：drop 即
             // 注销，面板上的入口会跟着消失）。
-            _external_panel_ui_keep = crate::panel_ui::register_external_contributions(
-                &panel_ui,
-                &panel_ui_registrar,
-                &runtime.started.handles,
-            );
+            *external_panel_ui_keep
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                crate::panel_ui::register_external_contributions(
+                    &panel_ui,
+                    &panel_ui_registrar,
+                    &runtime.handles(),
+                );
 
             // 事件消费：框架侧的 `ModuleHandle::take_events` 队列此前**零消费
             // 方**（封顶 1024 就是为防无人读时堆积）。这里接上出口——转成
@@ -2389,8 +2408,8 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 .to_string();
             module_host.set_definitions(
                 runtime
-                    .entries
-                    .iter()
+                    .entries()
+                    .into_iter()
                     .filter(|e| e.kind != "builtin")
                     .map(|entry| {
                         (
@@ -2410,8 +2429,8 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         if let Some(runtime) = &module_runtime {
             module_host.set_module_errors(
                 runtime
-                    .entries
-                    .iter()
+                    .entries()
+                    .into_iter()
                     .filter_map(|entry| entry.error.clone().map(|error| (entry.id.clone(), error))),
             );
         }
@@ -2680,9 +2699,202 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // "现在挂了什么 / 帮我重启这个"，**不需要人格管理器**。所以它比下面的
     // `pump_slot` 早一步判定——面板一连上管理面就会问清单，那一刻 manager
     // 可能还没就绪。
+    // ── 运行期重载（`ReloadModules`）：重读 modules.toml → 对账 → 回填宿主 ──
+    //
+    // 对账本体在 `ModuleRuntime::reload`（`ModuleSet::reconcile`：起 / 停 /
+    // 热替换 / 重启）；这里负责把「宿主各处读到的旧快照」换成本次对账后的
+    // 事实——门控壳、外部 handles、definitions / errors / 配置来源、面板 UI
+    // 贡献、技能表、每个人格的模块工具表与门控。
+    let module_reloader: Option<agent_module_loop::process_commands::ModuleReloadFn> =
+        module_runtime.as_ref().map(|runtime| {
+            let runtime = std::sync::Arc::clone(runtime);
+            let module_host = module_host.clone();
+            let module_shell_ids = module_shell_ids.clone();
+            let panel_ui = panel_ui.clone();
+            let panel_ui_registrar = panel_ui_registrar.clone();
+            let external_panel_ui_keep = external_panel_ui_keep.clone();
+            let bridge = bridge.clone();
+            let supervisor = supervisor.clone();
+            let config_path = args.config_path();
+            let reloader: agent_module_loop::process_commands::ModuleReloadFn =
+                std::sync::Arc::new(move || {
+                    let runtime = std::sync::Arc::clone(&runtime);
+                    let module_host = module_host.clone();
+                    let module_shell_ids = module_shell_ids.clone();
+                    let panel_ui = panel_ui.clone();
+                    let panel_ui_registrar = panel_ui_registrar.clone();
+                    let external_panel_ui_keep = external_panel_ui_keep.clone();
+                    let bridge = bridge.clone();
+                    let supervisor = supervisor.clone();
+                    let config_path = config_path.clone();
+                    Box::pin(async move {
+                        let outcome = runtime.reload().await?;
+                        let entries = outcome.entries;
+                        let handles = runtime.handles();
+                        let version = env!("CARGO_PKG_VERSION");
+
+                        // ① 门控壳随条目增删：删掉的摘壳（卸下 + 注销），新出现
+                        //    的补壳（注册 + 挂载；挂载会 emit module.mounted，
+                        //    门控事件桥随之重算人格可用性）。
+                        let wanted: std::collections::HashSet<String> = entries
+                            .iter()
+                            .filter(|entry| entry.kind != "builtin" && entry.enabled)
+                            .map(|entry| entry.id.clone())
+                            .collect();
+                        {
+                            let mut known = module_shell_ids
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let removed: Vec<String> =
+                                known.difference(&wanted).cloned().collect();
+                            for id in removed {
+                                let _ = module_host.registry.unmount(&id);
+                                module_host.registry.unregister(&id);
+                                known.remove(&id);
+                            }
+                            for entry in entries
+                                .iter()
+                                .filter(|entry| entry.kind != "builtin" && entry.enabled)
+                            {
+                                if known.contains(&entry.id) {
+                                    continue;
+                                }
+                                let shell = crate::builtin_modules::external_module(
+                                    version,
+                                    &crate::builtin_modules::ExternalEntry {
+                                        id: entry.id.clone(),
+                                        name: entry.name.clone(),
+                                        kind: entry.kind.clone(),
+                                    },
+                                );
+                                if let Err(error) = module_host.register_and_mount(shell) {
+                                    tracing::warn!(
+                                        module = %entry.id,
+                                        %error,
+                                        "ReloadModules：门控壳挂载失败"
+                                    );
+                                } else {
+                                    known.insert(entry.id.clone());
+                                }
+                            }
+                        }
+
+                        // ② 外部模块的消费面换成本次对账后的句柄。
+                        module_host.set_external_modules(handles.clone());
+                        let modules_toml = config_path
+                            .with_file_name("modules.toml")
+                            .display()
+                            .to_string();
+                        module_host.set_definitions(
+                            entries
+                                .iter()
+                                .filter(|entry| entry.kind != "builtin")
+                                .map(|entry| {
+                                    (
+                                        entry.id.clone(),
+                                        echo_module::ModuleDefinition {
+                                            source_path: modules_toml.clone(),
+                                            command: entry.command.clone(),
+                                            args: entry.args.clone(),
+                                            env_keys: entry.env_keys.clone(),
+                                        },
+                                    )
+                                }),
+                        );
+                        module_host.set_module_errors(entries.iter().filter_map(|entry| {
+                            entry
+                                .error
+                                .clone()
+                                .map(|error| (entry.id.clone(), error))
+                        }));
+                        module_host.set_config_origins(crate::modules_runtime::config_origins(
+                            &config_path,
+                        ));
+
+                        // ③ 面板 UI 贡献重算（先撤旧一批 → 再登记新的）。
+                        external_panel_ui_keep
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clear();
+                        let keeps = crate::panel_ui::register_external_contributions(
+                            &panel_ui,
+                            &panel_ui_registrar,
+                            &handles,
+                        );
+                        *external_panel_ui_keep
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = keeps;
+
+                        // ④ 技能表 reload：模块贡献来源读的是实时句柄
+                        //    （`ModuleSkillContributions`），重载后旧 owner 的
+                        //    技能消失、新 owner 的出现。
+                        let _ = bridge.send_command(
+                            agent_module_management::protocol::BackendCommand::ReloadSkills,
+                        );
+
+                        // ⑤ 每个人格的「模块工具」表换新 + 门控重算。
+                        let tools = runtime.tools();
+                        let module_tools: Vec<agent_module_loop::ModuleTool> = tools
+                            .iter()
+                            .map(|tool| {
+                                agent_module_loop::ModuleTool::new(
+                                    tool.clone() as std::sync::Arc<dyn agent_module_loop::Tool>,
+                                    tool.package().map(str::to_string),
+                                )
+                            })
+                            .collect();
+                        for running in supervisor.manager().all() {
+                            let registration = running
+                                .agent
+                                .tools
+                                .replace_module_tools(module_tools.clone());
+                            for (name, package) in &registration.skipped {
+                                tracing::warn!(
+                                    persona = %running.id,
+                                    tool = %name,
+                                    package = package.as_deref().unwrap_or("<unlabeled>"),
+                                    "ReloadModules：模块工具与已注册工具重名，已跳过"
+                                );
+                            }
+                            running.agent.apply_capabilities(&running.profile).await;
+                        }
+
+                        // ⑥ 汇总成一句回执（失败明细一并带上）。
+                        let report = outcome.report;
+                        let summary = format!(
+                            "模块配置已重载：启动 {} · 停止 {} · 热替换 {} · 重启 {} · 未变 {}",
+                            report.started.len(),
+                            report.stopped.len(),
+                            report.upgraded.len(),
+                            report.restarted.len(),
+                            report.unchanged.len(),
+                        );
+                        if report.failed.is_empty() {
+                            Ok(summary)
+                        } else {
+                            let detail = report
+                                .failed
+                                .iter()
+                                .map(|failure| {
+                                    format!(
+                                        "{}（{}）: {}",
+                                        failure.module_id,
+                                        failure.action.as_str(),
+                                        failure.error
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("；");
+                            Err(format!("{summary} · 失败 {}：{detail}", report.failed.len()))
+                        }
+                    })
+                });
+            reloader
+        });
     let pump_module_admin = agent_module_loop::process_commands::ModuleAdminHost {
         emitter: pump_core.clone(),
         modules: Some(module_host.clone()),
+        reload: module_reloader,
     };
     // 凭证命令（2026-12）：与上面同一条理由——**不需要人格管理器**。用户的
     // 第一次配置往往发生在这个窗口里（装上就配），让它落到 agent 上会因为

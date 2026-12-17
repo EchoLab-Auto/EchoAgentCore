@@ -54,7 +54,26 @@ pub struct ModuleAdminHost {
     /// 模块宿主。`None` = 未接线（嵌入式部署 / 裸装配）：两条命令回明确错误，
     /// 而不是假装成功——空清单在面板上读作"没装任何模块"，与"链路断了"是两回事。
     pub modules: Option<Arc<agent_module_host::ModuleHost>>,
+    /// 运行期重载模块配置的回调（`ReloadModules`）：由组合根注入（读
+    /// `modules.toml` → 与当前模块集对账 → 回填宿主各处）。`None` = 未接线。
+    pub reload: Option<ModuleReloadFn>,
 }
+
+/// 运行期重载模块配置的回调（`ReloadModules` 命令的实现）。
+///
+/// 由组合根注入：读 `modules.toml` → 与当前模块集对账 → 回填宿主各处
+/// （门控壳 / 外部 handles / 工具 / 技能）。返回面向用户的一句话（成功时）
+/// 或错误原因（失败时）。
+///
+/// 定义在命令层而不是模块里：`ReloadModules` 是**宿主自管命令**
+/// （`HOST_RESERVED_COMMANDS`），实现细节（哪里读配置、怎么对账）属于
+/// 组合根；这里只要一个可调用的钩子。
+pub type ModuleReloadFn = Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, String>> + Send>,
+        > + Send
+        + Sync,
+>;
 
 impl ModuleAdminHost {
     fn emit(&self, event: BackendEvent) {
@@ -79,6 +98,10 @@ impl ModuleAdminHost {
                 self.restart_module(id).await;
                 true
             }
+            BackendCommand::ReloadModules => {
+                self.reload_modules().await;
+                true
+            }
             _ => false,
         }
     }
@@ -94,6 +117,31 @@ impl ModuleAdminHost {
         self.emit(BackendEvent::ModulesList {
             modules: modules.modules_list(),
         });
+    }
+
+    /// 重载模块配置：调组合根注入的钩子（重读 modules.toml + 对账 + 回填）。
+    ///
+    /// 成败都回 `Notice`（`session_id: None` = 全局操作，所有窗口可见）并重发
+    /// 一份 `ModulesList`——面板的清单在重载后立刻反映新集合。失败时同样刷新：
+    /// 对账可能是**部分**成功（有的起、有的失败）。
+    async fn reload_modules(&self) {
+        let Some(reload) = &self.reload else {
+            self.error("重载模块配置命令未在进程级被处理（模块重载器未接线）");
+            return;
+        };
+        let result = reload().await;
+        let ok = result.is_ok();
+        let message = match result {
+            Ok(message) => message,
+            Err(error) => error,
+        };
+        self.emit(BackendEvent::Notice {
+            team_id: None,
+            session_id: None,
+            ok,
+            message,
+        });
+        self.emit_modules_list();
     }
 
     /// 重启一个模块，并把结果与刷新后的清单都推给面板。
@@ -538,6 +586,7 @@ mod tests {
             ModuleAdminHost {
                 emitter: agent,
                 modules,
+                reload: None,
             },
             seen,
         )

@@ -67,6 +67,7 @@ where
 /// 为什么把 `package` 单独带出来：包 id 是模块贡献的元数据（
 /// `ToolContribution.package`），不在 `Tool` trait 上——模块工具是
 /// `RemoteTool`，注册进注册表时要一并记下它属于哪个包（前端按包分组勾选）。
+#[derive(Clone)]
 pub struct ModuleTool {
     pub tool: Arc<dyn Tool>,
     pub package: Option<String>,
@@ -113,6 +114,12 @@ pub struct ToolRegistry {
     /// `calculator` / `web_search` 与内置工具同名）。重名本身**是事件**，
     /// 必须留痕：组合根装配完读一次，Panel 详情页也可展示。
     conflicts: tokio::sync::RwLock<std::collections::BTreeMap<String, String>>,
+    /// **外部模块注册的工具名**（`register_module_tools` / `replace_module_tools`
+    /// 记下的那批）。
+    ///
+    /// 运行期对账后要整体刷新「模块工具」：先把上次由模块注册的这些名字摘掉，
+    /// 再按当前句柄集合重新注册（内置/宿主工具不在册，绝不被刷新波及）。
+    module_tool_names: tokio::sync::RwLock<std::collections::HashSet<String>>,
     /// 结果脱敏器（安全服务注入；`None` = 透传）。
     /// 出口统一处理：所有工具（内置 / 模块 / 远程 / 子代理直呼 / 联邦）
     /// 的结果文本经此处脱敏后才交给任何消费者（2026-10 敏感信息隔离）。
@@ -147,6 +154,7 @@ impl ToolRegistry {
             disabled: tokio::sync::RwLock::new(std::collections::HashSet::new()),
             packages: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             conflicts: tokio::sync::RwLock::new(std::collections::BTreeMap::new()),
+            module_tool_names: tokio::sync::RwLock::new(std::collections::HashSet::new()),
             redactor: std::sync::RwLock::new(None),
         }
     }
@@ -408,8 +416,93 @@ impl ToolRegistry {
             if let Some(pkg) = &package {
                 self.set_package(&name, pkg.clone());
             }
+            if let Ok(mut names) = self.module_tool_names.try_write() {
+                names.insert(name.clone());
+            }
             report.registered.push(name);
         }
+        report
+    }
+
+    /// 运行期**替换**「外部模块工具」集合（模块集对账之后调用，`&self`）。
+    ///
+    /// 先把上次由模块注册的工具（`module_tool_names` 里记着的那批）连同
+    /// 包标签一起摘掉，再按当前句柄集合走与 [`Self::register_module_tools`]
+    /// 同一套规则重新注册（**宿主保留名优先**：与内置/宿主工具同名的模块
+    /// 项仍然跳过）。内置 / 宿主工具不在册，绝不被刷新波及。
+    ///
+    /// 与 `register_module_tools` 的分工会随运行期刷新变化：静态组装走
+    /// `&mut self` 版（无锁竞争）；对账后的运行期刷新走这一版（`&self`，
+    /// 锁竞争时经 [`blocking_section`] 退化——与 [`Self::register_reversible`]
+    /// 同一套防护）。
+    pub fn replace_module_tools(
+        &self,
+        tools: impl IntoIterator<Item = ModuleTool>,
+    ) -> ModuleToolRegistration {
+        // 1) 摘掉上一批模块工具（含包标签）。
+        let previous: Vec<String> = match self.module_tool_names.try_write() {
+            Ok(mut names) => names.drain().collect(),
+            Err(_) => blocking_section(|| self.module_tool_names.blocking_write().drain().collect()),
+        };
+        if !previous.is_empty() {
+            for name in &previous {
+                match self.tools.try_write() {
+                    Ok(mut map) => {
+                        map.remove(name);
+                    }
+                    Err(_) => blocking_section(|| {
+                        self.tools.blocking_write().remove(name);
+                    }),
+                }
+                match self.packages.try_write() {
+                    Ok(mut map) => {
+                        map.remove(name);
+                    }
+                    Err(_) => blocking_section(|| {
+                        self.packages.blocking_write().remove(name);
+                    }),
+                }
+            }
+            self.invalidate_definitions();
+        }
+
+        // 2) 重新注册（宿主保留名优先，与 `register_module_tools` 同一判据）。
+        let mut report = ModuleToolRegistration::default();
+        for ModuleTool { tool, package } in tools {
+            let name = tool.name().to_string();
+            if self.contains_tool(&name) {
+                report.skipped.push((name, package));
+                continue;
+            }
+            match self.tools.try_write() {
+                Ok(mut map) => {
+                    map.insert(name.clone(), tool);
+                }
+                Err(_) => blocking_section(|| {
+                    self.tools.blocking_write().insert(name.clone(), tool);
+                }),
+            }
+            if let Some(pkg) = &package {
+                match self.packages.try_write() {
+                    Ok(mut map) => {
+                        map.insert(name.clone(), pkg.clone());
+                    }
+                    Err(_) => blocking_section(|| {
+                        self.packages.blocking_write().insert(name.clone(), pkg.clone());
+                    }),
+                }
+            }
+            match self.module_tool_names.try_write() {
+                Ok(mut names) => {
+                    names.insert(name.clone());
+                }
+                Err(_) => blocking_section(|| {
+                    self.module_tool_names.blocking_write().insert(name.clone());
+                }),
+            }
+            report.registered.push(name);
+        }
+        self.invalidate_definitions();
         report
     }
 
@@ -1292,6 +1385,70 @@ mod tests {
         );
         // 冲突**不**记进 name_conflicts（没有发生覆盖）
         assert!(registry.name_conflicts().is_empty());
+    }
+
+    /// 运行期刷新：`replace_module_tools` 只换「上次由模块注册的」那批
+    /// （内置/宿主工具不动），旧模块工具连同包标签一起摘掉。
+    #[tokio::test]
+    async fn replace_module_tools_swaps_only_previous_module_tools() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(TaggedTool {
+            name: "calculator",
+            output: "builtin",
+        }));
+        registry.set_package("calculator", "echo-agent.tools.builtin");
+        // 第一次装配（静态期）：两个模块工具
+        registry.register_module_tools(vec![
+            ModuleTool::new(
+                Arc::new(TaggedTool {
+                    name: "mod_a",
+                    output: "a1",
+                }),
+                Some("mod.x".into()),
+            ),
+            ModuleTool::new(
+                Arc::new(TaggedTool {
+                    name: "mod_b",
+                    output: "b1",
+                }),
+                Some("mod.x".into()),
+            ),
+        ]);
+        let registry = Arc::new(registry);
+        assert!(registry.contains_tool("mod_a"));
+
+        // 对账后刷新：mod_a 换实现、mod_b 没了、mod_c 新来
+        let report = registry.replace_module_tools(vec![
+            ModuleTool::new(
+                Arc::new(TaggedTool {
+                    name: "mod_a",
+                    output: "a2",
+                }),
+                Some("mod.x".into()),
+            ),
+            ModuleTool::new(
+                Arc::new(TaggedTool {
+                    name: "mod_c",
+                    output: "c1",
+                }),
+                Some("mod.y".into()),
+            ),
+        ]);
+        assert_eq!(report.registered, vec!["mod_a", "mod_c"]);
+        assert!(report.skipped.is_empty());
+        assert_eq!(registry.execute("mod_a", Value::Null).await.unwrap(), "a2");
+        assert!(!registry.contains_tool("mod_b"), "旧模块工具应被摘掉");
+        assert_eq!(registry.package_of("mod_b"), None, "包标签一起摘");
+        assert_eq!(registry.package_of("mod_c").as_deref(), Some("mod.y"));
+        // 宿主（内置）工具不受影响
+        assert_eq!(
+            registry.execute("calculator", Value::Null).await.unwrap(),
+            "builtin"
+        );
+        assert_eq!(
+            registry.package_of("calculator").as_deref(),
+            Some("echo-agent.tools.builtin")
+        );
     }
 
     /// 模块之间同名：先注册者生效，后到者跳过（与宿主保留名同一规则）。

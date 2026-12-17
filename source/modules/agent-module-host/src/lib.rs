@@ -187,7 +187,7 @@ pub const BUILTIN_MODULE_IDS: [&str; 18] = [
 ///
 /// `SendMessage` / `Cancel` 不在此列：聊天入口归宿主核心是当前的架构事实，但
 /// 那是"还没搬"，不是"不能搬"；真有需要时把这条删掉即可，不需要动机制。
-pub const HOST_RESERVED_COMMANDS: &[&str] = &["RestartModule", "RequestModulesList"];
+pub const HOST_RESERVED_COMMANDS: &[&str] = &["RestartModule", "RequestModulesList", "ReloadModules"];
 
 /// 该命令是否属于宿主自我管理面（模块不得接管）。
 pub fn command_is_host_reserved(name: &str) -> bool {

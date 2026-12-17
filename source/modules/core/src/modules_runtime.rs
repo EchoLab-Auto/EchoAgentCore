@@ -31,48 +31,69 @@ use echo_module_host::bootstrap::StartedModules;
 use echo_module_host::{HostServiceRegistry, ModuleSupervisor};
 
 /// 已装载并启动的子进程模块运行时。
+///
+/// ## 运行期可变（2026-12 对账）
+///
+/// 模块集合不再是「启动时拍一张快照」：`set` 是受管模块集（supervisor +
+/// 每个条目的当前生效规格与句柄），[`Self::reload`] 拿 `modules.toml` 的最新
+/// 内容与它**对账**（启动 / 停止 / 热替换 / 重启）。`snapshot` / `entries`
+/// 是对账后更新的镜像（同步读），给启动期装配与同步 trait 用。
 pub struct ModuleRuntime {
-    /// 启动结果（句柄 + 单点失败记录）。
-    pub started: StartedModules,
+    /// 受管模块集（`tokio::sync::Mutex`：对账要跨 await 持锁）。
+    set: tokio::sync::Mutex<echo_module_host::reconcile::ModuleSet>,
+    /// 当前句柄与失败的镜像（每次对账后更新）。
+    snapshot: std::sync::RwLock<StartedModules>,
+    /// `modules.toml` **静态条目**的元数据（id / name / kind / 是否启用 /
+    /// 启动失败原因）。对账后重建。
+    entries: std::sync::RwLock<Vec<StaticModuleEntry>>,
+    /// 组合根给的动态实例规格（平台实例）：每次对账原样并入期望集。
+    dynamic_specs: Vec<echo_module_host::bootstrap::LaunchSpec>,
+    /// `modules.toml` 的路径（对账时重读它）。
+    modules_toml: std::path::PathBuf,
+    /// 对账串行锁：同一时刻只允许一次 reload。
+    reconcile: tokio::sync::Mutex<()>,
     /// 未启动条目的人可读原因（disabled / 非 stdio 运输层等）。
     pub skipped: Vec<String>,
     /// 模块实例宿主服务（`core_api`；实例模块的入站 / 状态回呼入口；
     /// P1，2026-10 实例模块化）。无模块实例贡献时为空注册表（无副作用）。
     pub core_api: Arc<CoreApiService>,
-    /// `modules.toml` **静态条目**的元数据（id / name / kind / 是否启用 /
-    /// 启动失败原因）。
-    ///
-    /// 只含静态条目：动态 `LaunchSpec`（平台实例）另有自己的门控壳，不能
-    /// 重复注册。见 [`ModuleRuntime::gate_shells`]。
+}
+
+/// 一次 [`ModuleRuntime::reload`] 的结果。
+pub struct ReloadOutcome {
+    /// 对账报告（启动 / 停止 / 热替换 / 重启 / 未变 / 失败）。
+    pub report: echo_module_host::reconcile::ReconcileReport,
+    /// 对账后的静态条目（已填上失败原因）。
     pub entries: Vec<StaticModuleEntry>,
-    /// 各启动条目的原始 Hello.config；热替换必须原样沿用。
-    launch_configs: std::collections::HashMap<String, serde_json::Value>,
 }
 
 /// 技能贡献来源：把已启动模块的 `Register` 贡献交给技能表。
 ///
-/// 持 `ModuleHandle` 的**克隆**而不是 `Arc<ModuleRuntime>`：句柄本身是
-/// `Arc<Shared>` 的包装，克隆廉价，而 `ModuleRuntime` 不是 `Clone`——用句柄
-/// 也让"每次调用读最新贡献"这件事自然成立（热替换后 `Register` 会重发）。
+/// 持 `Arc<ModuleRuntime>`（不是启动时的句柄拷贝）：运行期对账换过句柄后，
+/// `contributed_skills()` 读到的就是**当前**在跑的那批——技能表因此在
+/// 「重载模块配置」之后只要再 `reload()` 一次就能跟上（旧句柄的贡献消失、
+/// 新句柄的贡献出现）。
 pub struct ModuleSkillContributions {
-    handles: Vec<echo_module_host::ModuleHandle>,
+    runtime: Option<Arc<ModuleRuntime>>,
 }
 
 impl ModuleSkillContributions {
-    /// `started` 为 `None` = 进程里没有外部模块运行时（没配 `modules.toml`），
+    /// `runtime` 为 `None` = 进程里没有外部模块运行时（没配 `modules.toml`），
     /// 此时这张表为空——内置模块的技能不在这里，它们由模块自己在 `mount`
     /// 里经 `echo_defs::skill::SKILL_REGISTRAR` 登记（2026-11）。
-    pub fn new(started: Option<&StartedModules>) -> Self {
-        Self {
-            handles: started.map(|s| s.handles.clone()).unwrap_or_default(),
-        }
+    pub fn new(runtime: Option<Arc<ModuleRuntime>>) -> Self {
+        Self { runtime }
     }
 }
 
 impl agent_module_skills::host_keys::SkillContributionSource for ModuleSkillContributions {
     fn contributed_skills(&self) -> Vec<(String, Vec<echo_defs::skill::Skill>)> {
         use agent_module_loop::adapter::ModuleHandleSkills;
-        self.handles
+        let Some(runtime) = &self.runtime else {
+            return Vec::new();
+        };
+        runtime
+            .handles()
             .iter()
             .map(|handle| handle.contributed_skills())
             .filter(|(_, skills)| !skills.is_empty())
@@ -163,7 +184,7 @@ pub async fn start_with_specs_and_secrets(
             count = extra_specs.len(),
             "dynamic module specs merged (adapter instances)"
         );
-        specs.extend(extra_specs);
+        specs.extend(extra_specs.iter().cloned());
     }
     // 无静态条目且无动态实例：休眠（非法 modules.toml 也按原语义休眠，
     // 不改变「错误配置 = 特性不启用」的行为）。
@@ -192,10 +213,19 @@ pub async fn start_with_specs_and_secrets(
     // 频率限额用 supervisor 的缺省策略（事件 2000/s、回呼 500/s、日志 200/s
     // ——合法模块远够不到，失控循环会被挡住）。目前不做 per-module 配置：
     // 这是宿主保护，不是模块特性。
-    let launch_configs = specs
+    //
+    // 动态实例（平台实例）的 spec 另存一份：每次对账都要原样并入期望集，
+    // 否则「重载模块配置」会把它们当成被删掉的条目停掉。
+    let dynamic_ids: std::collections::HashSet<String> = extra_specs
         .iter()
-        .map(|spec| (spec.module_id.clone(), spec.config.clone()))
+        .map(|spec| spec.module_id.clone())
         .collect();
+    let dynamic_specs: Vec<echo_module_host::bootstrap::LaunchSpec> = specs
+        .iter()
+        .filter(|spec| dynamic_ids.contains(&spec.module_id))
+        .cloned()
+        .collect();
+
     let supervisor = ModuleSupervisor::new();
     register_host_services(&supervisor.host_services());
     // 模块配置回写 + 凭证：一个实例服务全部模块，隔离靠 `CallContext::caller`
@@ -213,29 +243,47 @@ pub async fn start_with_specs_and_secrets(
     supervisor
         .host_services()
         .register_async("adapter_host", core_api.clone());
-    let started = echo_module_host::bootstrap::start_modules(&supervisor, specs).await;
-    for (module_id, error) in &started.errors {
+
+    // ── 启动 = 第一次对账：期望集（配置里的启用条目 + 动态实例）拉起来 ──
+    //
+    // 与运行期的 reload 走同一套 `ModuleSet::reconcile`（启动 / 热替换 /
+    // 重启的判据只有一份）；启动这一次是「空集 → 期望集」，所以全是 start。
+    let mut set = echo_module_host::reconcile::ModuleSet::new(supervisor);
+    set.reconcile(
+        specs,
+        &echo_module_host::reconcile::ReconcileOptions::default(),
+    )
+    .await;
+    let snapshot = StartedModules {
+        handles: set.handles(),
+        errors: set.errors(),
+    };
+    for (module_id, error) in &snapshot.errors {
         tracing::warn!(module = %module_id, %error, "subprocess module start failed");
     }
     // 启动失败原因回填到静态条目：模块清单里能直接看到「为什么没起来」。
     // 只认静态条目 id——动态实例（平台实例）的失败另有实例状态通道上报。
+    let mut entries = entries;
     for entry in &mut entries {
-        if let Some((_, error)) = started.errors.iter().find(|(id, _)| id == &entry.id) {
+        if let Some((_, error)) = snapshot.errors.iter().find(|(id, _)| id == &entry.id) {
             entry.error = Some(error.clone());
         }
     }
     let runtime = ModuleRuntime {
-        started,
+        set: tokio::sync::Mutex::new(set),
+        snapshot: std::sync::RwLock::new(snapshot),
+        entries: std::sync::RwLock::new(entries),
+        dynamic_specs,
+        modules_toml: path.clone(),
+        reconcile: tokio::sync::Mutex::new(()),
         skipped,
         core_api,
-        entries,
-        launch_configs,
     };
     for reason in &runtime.skipped {
         tracing::debug!(reason = %reason, "module entry skipped");
     }
     tracing::info!(
-        count = runtime.started.handles.len(),
+        count = runtime.handles().len(),
         skipped = runtime.skipped.len(),
         "subprocess modules started from modules.toml"
     );
@@ -244,57 +292,16 @@ pub async fn start_with_specs_and_secrets(
 
 /// 已启动子进程模块的生命周期控制面（组合根注入进 [`ModuleHost`]）。
 ///
-/// 持有每个静态条目的 [`ModuleHandle`]：面板的启停开关据此**真正停掉子进程**
-/// （而不是只改注册表状态），重启按钮据此执行兼容热替换。
-/// 动态条目（平台实例）不在表里——它们的生命周期归实例模块。
+/// 持 [`Arc<ModuleRuntime>`]——**实时**读当前句柄表（不是启动时的快照）：
+/// 面板的重启按钮据此执行兼容热替换；模块集对账（[`ModuleRuntime::reload`]）
+/// 换过句柄之后，这里读到的就是新句柄（不存在「快照过期」）。
 pub struct SubprocessControl {
-    handles: std::collections::HashMap<String, echo_module_host::supervisor::ModuleHandle>,
-    /// 配置里 `enabled = false` 的条目（没有 handle，但要显示为**已停止**，
-    /// 否则面板对这类条目连运行态都不显示）。
-    disabled: std::collections::HashSet<String>,
-    /// 启动就没起来的条目（握手失败 / 命令不存在）：没有 handle，
-    /// 但状态应为 **failed** + 原因（面板的「失败」徽标与详情块读它）。
-    failed: std::collections::HashMap<String, String>,
-    /// 每个静态条目的启动配置（热替换时原样传给 replacement）。
-    launch_configs: std::collections::HashMap<String, serde_json::Value>,
+    runtime: Arc<ModuleRuntime>,
 }
 
 impl SubprocessControl {
-    /// 从启动结果建表（只看静态条目：动态 `LaunchSpec` 的 id 不在 entries 里）。
-    pub fn new(runtime: &ModuleRuntime) -> Self {
-        let known: std::collections::HashSet<&str> = runtime
-            .entries
-            .iter()
-            .filter(|entry| entry.kind != "builtin")
-            .map(|entry| entry.id.as_str())
-            .collect();
-        let handles = runtime
-            .started
-            .handles
-            .iter()
-            .filter(|handle| known.contains(handle.module_id()))
-            .map(|handle| (handle.module_id().to_string(), handle.clone()))
-            .collect();
-        let disabled = runtime
-            .entries
-            .iter()
-            .filter(|entry| entry.kind != "builtin" && !entry.enabled)
-            .map(|entry| entry.id.clone())
-            .collect();
-        let failed = runtime
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let error = entry.error.as_ref()?;
-                (entry.kind != "builtin").then(|| (entry.id.clone(), error.clone()))
-            })
-            .collect();
-        Self {
-            handles,
-            disabled,
-            failed,
-            launch_configs: runtime.launch_configs.clone(),
-        }
+    pub fn new(runtime: Arc<ModuleRuntime>) -> Self {
+        Self { runtime }
     }
 }
 
@@ -304,10 +311,10 @@ impl agent_module_host::SubprocessModuleControl for SubprocessControl {
         id: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            let Some(handle) = self.handles.get(id) else {
+            let Some(handle) = self.runtime.handle(id) else {
                 // 启动失败 / 配置里就没启动的条目同样允许禁用：
                 // 这时没有子进程可停，操作语义是「保持不启动」而非失败。
-                if self.disabled.contains(id) || self.failed.contains_key(id) {
+                if self.runtime.is_disabled_or_failed(id) {
                     return Ok(());
                 }
                 return Err(format!("{id}: 未知外部模块"));
@@ -325,8 +332,8 @@ impl agent_module_host::SubprocessModuleControl for SubprocessControl {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             let handle = self
-                .handles
-                .get(id)
+                .runtime
+                .handle(id)
                 .ok_or_else(|| format!("{id}: 不是已启动的外部模块"))?;
             handle
                 .start()
@@ -342,13 +349,13 @@ impl agent_module_host::SubprocessModuleControl for SubprocessControl {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             let handle = self
-                .handles
-                .get(id)
+                .runtime
+                .handle(id)
                 .ok_or_else(|| format!("{id}: 不是已启动的外部模块"))?;
             let config = self
-                .launch_configs
-                .get(id)
-                .cloned()
+                .runtime
+                .current_config(id)
+                .await
                 .ok_or_else(|| format!("{id}: 缺少启动配置，拒绝热替换"))?;
             handle
                 .upgrade_preserving_contributions(config, timeout)
@@ -358,33 +365,37 @@ impl agent_module_host::SubprocessModuleControl for SubprocessControl {
     }
 
     fn status(&self, id: &str) -> Option<agent_module_host::SubprocessStatus> {
+        // 有句柄 → 以句柄的运行态为准。
+        if let Some(handle) = self.runtime.handle(id) {
+            let state = handle.state();
+            return Some(agent_module_host::SubprocessStatus {
+                state: state.as_str().to_string(),
+                restarts: handle.restarts(),
+                generation: handle.generation(),
+                error: state.error().map(str::to_string),
+            });
+        }
         // 没有 handle 的两种已知情形（都要给出明确状态，不能"查不到"）：
         // ① 启动就没起来 → failed + 原因；② 配置关掉从未启动 → stopped。
-        let Some(handle) = self.handles.get(id) else {
-            if let Some(error) = self.failed.get(id) {
-                return Some(agent_module_host::SubprocessStatus {
-                    state: "failed".to_string(),
-                    restarts: 0,
-                    generation: 0,
-                    error: Some(error.clone()),
-                });
-            }
-            return self
-                .disabled
-                .contains(id)
-                .then(|| agent_module_host::SubprocessStatus {
-                    state: "stopped".to_string(),
-                    restarts: 0,
-                    generation: 0,
-                    error: None,
-                });
-        };
-        let state = handle.state();
-        Some(agent_module_host::SubprocessStatus {
-            state: state.as_str().to_string(),
-            restarts: handle.restarts(),
-            generation: handle.generation(),
-            error: state.error().map(str::to_string),
+        // 只认 `modules.toml` 的进程外条目（kind != builtin）——内置模块的
+        // 运行态由注册表那边表达，不走子进程控制面。
+        let entry = self.runtime.entry(id)?;
+        if entry.kind == "builtin" {
+            return None;
+        }
+        if let Some(error) = entry.error {
+            return Some(agent_module_host::SubprocessStatus {
+                state: "failed".to_string(),
+                restarts: 0,
+                generation: 0,
+                error: Some(error),
+            });
+        }
+        (!entry.enabled).then(|| agent_module_host::SubprocessStatus {
+            state: "stopped".to_string(),
+            restarts: 0,
+            generation: 0,
+            error: None,
         })
     }
 }
@@ -421,9 +432,73 @@ pub struct RemoteInstanceHandle {
 }
 
 impl ModuleRuntime {
+    /// 当前句柄（同步镜像；对账后更新）。
+    pub fn handles(&self) -> Vec<echo_module_host::supervisor::ModuleHandle> {
+        self.read_snapshot().handles.clone()
+    }
+
+    /// 当前「句柄 + 失败」的快照（[`StartedModules`] 形状；同步镜像）。
+    pub fn started(&self) -> StartedModules {
+        let snapshot = self.read_snapshot();
+        StartedModules {
+            handles: snapshot.handles.clone(),
+            errors: snapshot.errors.clone(),
+        }
+    }
+
+    /// 当前静态条目（对账后重建）。
+    pub fn entries(&self) -> Vec<StaticModuleEntry> {
+        self.entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 某条目的当前元数据（`None` = 不在静态条目里）。
+    pub fn entry(&self, id: &str) -> Option<StaticModuleEntry> {
+        self.entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+    }
+
+    /// 某条目当前在跑的句柄（`None` = 没有句柄：启动失败 / 未启用 / 不在册）。
+    pub fn handle(&self, id: &str) -> Option<echo_module_host::supervisor::ModuleHandle> {
+        self.read_snapshot()
+            .handles
+            .iter()
+            .find(|handle| handle.module_id() == id)
+            .cloned()
+    }
+
+    /// 配置关了（`enabled = false`）或启动失败的条目——`SubprocessControl`
+    /// 用来回答「没有子进程可停」的两种已知情形。
+    pub fn is_disabled_or_failed(&self, id: &str) -> bool {
+        match self.entry(id) {
+            Some(entry) => entry.error.is_some() || !entry.enabled,
+            None => false,
+        }
+    }
+
+    /// 某条目的**当前生效配置**（对账后的 `LaunchSpec.config`；热替换用）。
+    ///
+    /// 不存在（或条目已被删掉）→ `None`。
+    pub async fn current_config(&self, id: &str) -> Option<serde_json::Value> {
+        let set = self.set.lock().await;
+        set.spec(id).map(|spec| spec.config.clone())
+    }
+
+    fn read_snapshot(&self) -> std::sync::RwLockReadGuard<'_, StartedModules> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// 全部已启动模块的远程工具模块实例（未注册工具贡献的模块贡献空表）。
     pub fn tools(&self) -> Vec<Arc<RemoteTool>> {
-        agent_module_loop::adapter::tools_of(&self.started)
+        agent_module_loop::adapter::tools_of(&self.started())
     }
 
     /// 全部已启动模块的模块实例贡献的远程模块实例（P1，2026-10 实例模块化）。
@@ -432,8 +507,10 @@ impl ModuleRuntime {
     /// 并注册进 `core_api`（入站队列 / 状态回执入口就位，队列 receiver
     /// 随元组带出）；组合根随后把模块实例注册进 `InstanceRegistry`，并把
     /// receiver 接到消息送达入口（见 `main.rs` 装配）。
+    ///
+    /// 启动期装配用（动态实例规格在启动时已固定；运行期对账不重算实例贡献）。
     pub fn instances(&self) -> Vec<RemoteInstanceHandle> {
-        agent_module_loop::adapter::instance_contributions(&self.started)
+        agent_module_loop::adapter::instance_contributions(&self.started())
             .into_iter()
             .map(|(contribution, handle)| {
                 let instance = RemoteInstance::new(contribution, handle);
@@ -454,7 +531,69 @@ impl ModuleRuntime {
 
     /// 优雅关停全部模块（5s 期限；单点错误由 bootstrap 内部记 debug 日志）。
     pub async fn shutdown(&self) {
-        self.started.shutdown(Duration::from_secs(5)).await;
+        let mut set = self.set.lock().await;
+        set.shutdown(Duration::from_secs(5)).await;
+    }
+
+    /// **重读 `modules.toml` 并与当前模块集对账**（运行期改配置不重启 Core）。
+    ///
+    /// 1. 重新合成模块树（`echo_module_loader::load`）——写错 / 校验失败时
+    ///    直接返回 `Err`，**不动现状**；
+    /// 2. 期望集 = 配置里启用的条目（与启动同一套配置覆盖：`effective_config`
+    ///    + `data_dir_env`）∪ 启动时给的动态实例规格（平台实例）；
+    /// 3. `ModuleSet::reconcile`：新增的起、删掉的停、只改配置的热替换、
+    ///    改了启动形态的停旧起新、未变的不动、失败的记在报告里；
+    /// 4. 刷新 `entries` 与「句柄 + 失败」镜像。
+    ///
+    /// 串行执行（[`Self::reconcile`] 锁）：并发调用排队，一次只对一次账。
+    pub async fn reload(&self) -> Result<ReloadOutcome, String> {
+        let _serial = self.reconcile.lock().await;
+        let tree = echo_module_loader::load(&self.modules_toml).map_err(|error| {
+            tracing::warn!(
+                path = %self.modules_toml.display(),
+                %error,
+                "modules.toml load failed; module set left untouched"
+            );
+            format!("modules.toml 解析失败（现状未改动）：{error}")
+        })?;
+        let mut entries = static_entries(&tree);
+        let (mut desired, _skipped) = echo_module_host::bootstrap::launch_specs(&tree);
+        for spec in &mut desired {
+            spec.config = crate::module_config::effective_config(&spec.module_id, &spec.config);
+            if let Some((key, value)) = crate::module_config::data_dir_env(&spec.module_id) {
+                spec.env.insert(key, value);
+            }
+        }
+        desired.extend(self.dynamic_specs.clone());
+
+        let (report, snapshot) = {
+            let mut set = self.set.lock().await;
+            let report = set
+                .reconcile(
+                    desired,
+                    &echo_module_host::reconcile::ReconcileOptions::default(),
+                )
+                .await;
+            let snapshot = StartedModules {
+                handles: set.handles(),
+                errors: set.errors(),
+            };
+            (report, snapshot)
+        };
+        for entry in &mut entries {
+            if let Some((_, error)) = snapshot.errors.iter().find(|(id, _)| id == &entry.id) {
+                entry.error = Some(error.clone());
+            }
+        }
+        *self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = entries.clone();
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        Ok(ReloadOutcome { report, entries })
     }
 }
 
@@ -770,11 +909,11 @@ mod tests {
             .await
             .expect("dynamic specs must wake the runtime");
         assert!(
-            !runtime.started.errors.is_empty(),
+            !runtime.started().errors.is_empty(),
             "missing command must be recorded as a start error"
         );
         assert!(
-            runtime.started.handles.is_empty(),
+            runtime.started().handles.is_empty(),
             "no handle for a failed launch"
         );
         let _ = std::fs::remove_dir_all(&dir);

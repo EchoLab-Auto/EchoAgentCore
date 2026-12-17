@@ -333,6 +333,12 @@ pub enum BackendCommand {
     RestartModule {
         id: String,
     },
+    /// **重载模块配置**（运行期对账）：重读 `modules.toml`，与当前模块集对账
+    /// ——新增的起、删掉的停、只改配置的热替换、改了启动形态的停旧起新。
+    ///
+    /// 宿主自管命令（`HOST_RESERVED_COMMANDS`）：由 `ModuleAdminHost` 在命令泵
+    /// 最前面处理，不归属任何人格。结果以 `Notice` 回报，随后重发 `ModulesList`。
+    ReloadModules,
     /// Request a snapshot of a conversation context (`BackendEvent::ContextSnapshot`).
     ///
     /// 多会话（2026-09）：`session_id` 指定要查看的会话上下文；缺省回退
@@ -902,6 +908,7 @@ impl BackendCommand {
             Self::SaveTeam { .. } => "SaveTeam",
             Self::DeleteTeam { .. } => "DeleteTeam",
             Self::RestartModule { .. } => "RestartModule",
+            Self::ReloadModules => "ReloadModules",
             Self::RequestContext { .. } => "RequestContext",
             Self::CancelRequestedWork { .. } => "CancelRequestedWork",
             Self::InstallSkillFromGit { .. } => "InstallSkillFromGit",
