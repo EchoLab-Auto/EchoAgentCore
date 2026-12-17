@@ -39,6 +39,18 @@ pub enum SessionEvent {
     /// 也看不到被取消而未执行的调用。本事件把 step_index / 模型 / token /
     /// 请求→响应的耗时 / 本步工具调用 id 一次性固定下来。
     ModelStep(ModelStepEvent),
+    /// 一步的**中间叙述**：模型在同一步里既输出正文又发起工具调用时的那段
+    /// 正文（实时前进 `AgentContentDelta` 流式显示，工具开始即冻结）。
+    ///
+    /// **模型不可见**：`derive.rs::project_messages` 跳过它（与推理同口径）
+    /// ——模型上下文里该步由 `ToolCall` 事件重建成 assistant(tool_calls)，
+    /// 叙述正文不再重复送入；只服务显示层。
+    ///
+    /// 为什么进事件日志（2026-12 根治）：此前叙述只存在于实时流式窗口，
+    /// 从不落盘 → 刷新后 `display_history_for_session` 派生的历史里整条
+    /// 消失（气泡没了），原先被气泡隔开的工作行连成一大段、越过
+    /// `WorkRunGroup` 的折叠阈值，看上去像「输出被隐藏」。
+    Narration(NarrationEvent),
     /// A compaction replaced a prefix of the log with a summary.
     Compaction(CompactionEvent),
 }
@@ -51,6 +63,23 @@ pub enum SessionEvent {
 pub struct ReasoningEvent {
     pub content: String,
     /// Unix seconds（模型产出该段推理的时刻）。
+    #[serde(default)]
+    pub timestamp: i64,
+    /// 归属会话 id（多会话上下文投影分区；None = 旧版/未归因事件）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// 一步的**中间叙述**（模型在同一步里既输出正文又发起工具调用时的正文）。
+///
+/// 与 [`ReasoningEvent`] 同一归属：只服务显示层（`history.rs` 派生为一条
+/// backend 条目），模型投影跳过它（见 `derive.rs`）。`timestamp` 记录产出
+/// 时刻，派生历史与实时时间线据此对齐（同一条在两侧的 `(role, time)` 一致，
+/// 面板才能把「派生的那条」与「实时的那条」认成同一条）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarrationEvent {
+    pub content: String,
+    /// Unix seconds（模型产出该段叙述的时刻）。
     #[serde(default)]
     pub timestamp: i64,
     /// 归属会话 id（多会话上下文投影分区；None = 旧版/未归因事件）。
@@ -247,6 +276,7 @@ impl SessionEvent {
             SessionEvent::ToolResult(event) => event.session.as_deref(),
             SessionEvent::ToolCall(event) => event.session.as_deref(),
             SessionEvent::Reasoning(event) => event.session.as_deref(),
+            SessionEvent::Narration(event) => event.session.as_deref(),
             SessionEvent::ModelStep(event) => event.session.as_deref(),
             SessionEvent::Compaction(event) => event.session.as_deref(),
         }
@@ -260,6 +290,7 @@ impl SessionEvent {
             SessionEvent::ToolResult(event) => &mut event.session,
             SessionEvent::ToolCall(event) => &mut event.session,
             SessionEvent::Reasoning(event) => &mut event.session,
+            SessionEvent::Narration(event) => &mut event.session,
             SessionEvent::ModelStep(event) => &mut event.session,
             SessionEvent::Compaction(event) => &mut event.session,
         }
@@ -273,6 +304,7 @@ impl SessionEvent {
             SessionEvent::ToolCall(_) => "tool/call",
             SessionEvent::ToolResult(_) => "tool/result",
             SessionEvent::Reasoning(_) => "assistant/reasoning",
+            SessionEvent::Narration(_) => "assistant/narration",
             SessionEvent::ModelStep(_) => "step/model",
             SessionEvent::Compaction(_) => "session/compaction",
         }
@@ -288,7 +320,7 @@ impl SessionEvent {
     pub fn affects_projection(&self) -> bool {
         !matches!(
             self,
-            SessionEvent::Reasoning(_) | SessionEvent::ModelStep(_)
+            SessionEvent::Reasoning(_) | SessionEvent::Narration(_) | SessionEvent::ModelStep(_)
         )
     }
 }
@@ -316,6 +348,11 @@ impl From<ToolResultEvent> for SessionEvent {
 impl From<ReasoningEvent> for SessionEvent {
     fn from(value: ReasoningEvent) -> Self {
         SessionEvent::Reasoning(value)
+    }
+}
+impl From<NarrationEvent> for SessionEvent {
+    fn from(value: NarrationEvent) -> Self {
+        SessionEvent::Narration(value)
     }
 }
 impl From<CompactionEvent> for SessionEvent {

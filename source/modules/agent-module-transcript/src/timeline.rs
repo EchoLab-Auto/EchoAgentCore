@@ -188,6 +188,31 @@ impl<H: TimelineHost + ?Sized + 'static> TimelineProjector<H> {
                     None,
                 ));
             }
+            BackendEvent::AgentNarration {
+                session_id,
+                content,
+                timestamp,
+                ..
+            } => {
+                // 一步的中间叙述（同一步里「正文 + 工具调用」的正文）：
+                // 与 `AgentOutput` 同形状落一条 backend 条目。
+                //
+                // 时间必须用事件自带的 `timestamp`（= 落盘 `SessionEvent::Narration`
+                // 的 timestamp）：历史派生（`history.rs`）用的是同一个值，面板靠
+                // `(role, time)` 把「派生的一条」与「这里的这一条」认成同一条，
+                // 时间不一致就会重复显示。
+                let time = if *timestamp > 0 {
+                    *timestamp
+                } else {
+                    chrono::Utc::now().timestamp()
+                };
+                self.host.push(TimelineMessage::backend(
+                    content.clone(),
+                    session_id.clone(),
+                    time,
+                    None,
+                ));
+            }
             BackendEvent::ToolCall {
                 session_id,
                 tool_name,
@@ -487,6 +512,25 @@ mod tests {
         assert_eq!(entries[0].content, "你好");
         assert_eq!(entries[1].kind, "backend");
         assert_eq!(entries[1].content, "回复");
+    }
+
+    /// 中间叙述（`AgentNarration`）落一条 backend 条目，时间用事件自带的
+    /// `timestamp`（与历史派生同一个值，面板才能把两条认成同一条）。
+    #[test]
+    fn narration_is_projected_as_backend_with_its_timestamp() {
+        let (projector, host) = projector();
+        projector.record(&BackendEvent::AgentNarration {
+            session_id: "local:tui::u".into(),
+            team_id: None,
+            branch_id: "b1".into(),
+            content: "接下来重写 actor.py".into(),
+            timestamp: 1_700_000_123,
+        });
+        let entries = host.entries.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, "backend");
+        assert_eq!(entries[0].content, "接下来重写 actor.py");
+        assert_eq!(entries[0].time, 1_700_000_123);
     }
 
     /// 订阅闭环：经事件总线发出的事件也进时间线（投影器是 observe 监听者）。

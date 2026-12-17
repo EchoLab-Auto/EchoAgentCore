@@ -554,6 +554,32 @@ pub enum BackendEvent {
         branch_id: String,
         delta: String,
     },
+    /// 一步的「中间叙述」全量文本（同一步里模型既输出正文又发起工具调用）。
+    ///
+    /// 与 `AgentContentDelta`（同段的逐段版本）对账：终值到达时按 `entry`
+    /// 精确命中并替换流式行内容。它与 `AgentOutput`（回合最终回答的终值）
+    /// 同构，但属于**中间步**——收到它不改变活动相位（回合还没结束），
+    /// 紧接着的 `ToolCall` 封口这一行、下一步的增量开新行。
+    ///
+    /// 必须落进事件日志（`SessionEvent::Narration`）并进时间线投影：否则
+    /// 叙述只活在实时流式窗口，刷新后派生历史与时间线里整条消失（气泡
+    /// 没了），原先被气泡隔开的工作行连成大组、越过 `WorkRunGroup` 的
+    /// 折叠阈值，看上去像「输出被隐藏」（2026-12 根治）。
+    AgentNarration {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+        team_id: Option<String>,
+        /// 归属分支（与本 turn 的 `AgentReasoning` 同值）。
+        #[serde(default)]
+        branch_id: String,
+        /// 全量正文（= 该步模型输出的 text content）。
+        content: String,
+        /// 产出时刻（Unix 秒）：时间线投影与历史派生共用同一值，保证两侧
+        /// `(role, time)` 一致（面板据此把两条认成同一条、不重复显示）。
+        #[serde(default)]
+        timestamp: i64,
+    },
     /// Agent generated backend output. This is never sent to a platform
     /// automatically; platform delivery requires an explicit tool call.
     /// `branch_id` links the output to the temporary snapshot branch that
@@ -1990,6 +2016,7 @@ impl BackendEvent {
             Self::ToolCall { .. } => "ToolCall",
             Self::ToolResult { .. } => "ToolResult",
             Self::AgentContentDelta { .. } => "AgentContentDelta",
+            Self::AgentNarration { .. } => "AgentNarration",
             Self::AgentReasoningDelta { .. } => "AgentReasoningDelta",
             Self::AgentOutput { .. } => "AgentOutput",
             Self::AgentCompleted { .. } => "AgentCompleted",

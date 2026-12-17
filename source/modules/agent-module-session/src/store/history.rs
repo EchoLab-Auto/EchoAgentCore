@@ -227,6 +227,33 @@ pub fn display_history_for_session(
                     ord: 0, // 派生条目：非时间线缓冲条目，无需分页锚点
                 });
             }
+            echo_session::SessionEvent::Narration(narration) => {
+                // 中间叙述（同一步里「正文 + 工具调用」的那段正文）：派生为一条
+                // backend 条目，与实时流式行同形状（role=backend）。
+                //
+                // 为什么必须派生（2026-12 根治）：此前叙述只活在实时流式窗口，
+                // 事件日志里没有 → 刷新后派生历史里整条消失（气泡没了），原先
+                // 被气泡隔开的工作行连成大组、越过 WorkRunGroup 折叠阈值，
+                // 看上去像「输出被隐藏」。时间口径与助手回答一致：用事件自带的
+                // 产出时刻（与实时 timeline 投影同值），否则面板的 `(role, time)`
+                // 认不出两条是同一条，会重复显示。
+                let content = narration.content.trim();
+                if content.is_empty() {
+                    continue;
+                }
+                let time = if narration.timestamp > 0 {
+                    last_time = last_time.max(narration.timestamp);
+                    narration.timestamp
+                } else {
+                    last_time
+                };
+                messages.push(TimelineMessage::backend(
+                    content.to_string(),
+                    session_id.to_string(),
+                    time,
+                    None,
+                ));
+            }
             echo_session::SessionEvent::ToolCall(call) => {
                 let started_secs = call
                     .started_at_ms
@@ -747,6 +774,14 @@ mod tests {
 
     fn reasoning_event(session: &str, content: &str, timestamp: i64) -> SessionEvent {
         SessionEvent::Reasoning(echo_session::event::ReasoningEvent {
+            content: content.into(),
+            session: Some(session.into()),
+            timestamp,
+        })
+    }
+
+    fn narration_event(session: &str, content: &str, timestamp: i64) -> SessionEvent {
+        SessionEvent::Narration(echo_session::event::NarrationEvent {
             content: content.into(),
             session: Some(session.into()),
             timestamp,
@@ -1345,5 +1380,33 @@ mod tests {
             Some(1_700_000_400_000),
             "原始开始时刻必须原样保留（耗时是用它算的）"
         );
+    }
+
+    /// 中间叙述（同一步「正文 + 工具调用」的正文）必须从事件日志派生为一条
+    /// backend 条目（2026-12 根治）：此前它只活在实时流式窗口，刷新后整条
+    /// 消失——气泡没了、原先被它隔开的工作行连成大组并被 WorkRunGroup 折叠。
+    #[test]
+    fn narration_derives_as_backend_between_tool_steps() {
+        let target = "s";
+        let events = vec![
+            user_event(target, "改一下", 1_700_000_000),
+            narration_event(target, "接下来重写 actor.py", 1_700_000_005),
+            SessionEvent::ToolCall(echo_session::event::ToolCallEvent {
+                id: "c1".into(),
+                name: "write_file".into(),
+                arguments: "{}".into(),
+                session: Some(target.into()),
+                started_at_ms: Some(1_700_000_006_000),
+            }),
+            narration_event(target, "接下来改 env_isaac.py", 1_700_000_010),
+            assistant_event(target, "改完了", 1_700_000_020),
+        ];
+        let (messages, _, _) = display_history_for_session(&events, target, 500);
+        let kinds: Vec<&str> = messages.iter().map(|m| m.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["user", "backend", "tool", "backend", "backend"]);
+        assert_eq!(messages[1].content, "接下来重写 actor.py");
+        assert_eq!(messages[1].time, 1_700_000_005);
+        assert_eq!(messages[3].content, "接下来改 env_isaac.py");
+        assert_eq!(messages[3].time, 1_700_000_010);
     }
 }

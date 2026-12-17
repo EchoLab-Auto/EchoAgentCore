@@ -63,6 +63,10 @@ pub fn project_messages(log: &[SessionEvent]) -> Vec<ChatMessage> {
             // tool_call 缓冲的 flush（推理出现在一步的开头，从不夹在
             // ToolCall 与它的 ToolResult 之间）。
             SessionEvent::Reasoning(_) => {}
+            // 中间叙述同属显示层事实（模型看到的该步正文已由 TurnRunner 内存
+            // 里的 messages 承载，这里重建上下文时由 ToolCall 事件改写成
+            // assistant(tool_calls)，不再重复送入叙述正文）——与推理同口径跳过。
+            SessionEvent::Narration(_) => {}
             // 模型往返观测（2026-10-19）：与推理同理——不产出消息、也不
             // 触发 tool_call 缓冲 flush（它总在某步开头，绝不夹在 ToolCall
             // 与它的 ToolResult 之间）。

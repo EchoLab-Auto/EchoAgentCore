@@ -182,6 +182,9 @@ fn audit_projection(
             SessionEvent::Reasoning(message) => Some(json!({
                 "kind": "reasoning", "content": message.content, "timestamp": message.timestamp,
             })),
+            SessionEvent::Narration(message) => Some(json!({
+                "kind": "narration", "content": message.content, "timestamp": message.timestamp,
+            })),
             SessionEvent::Compaction(message) => Some(json!({
                 "kind": "compaction", "content": message.summary,
                 "replaced_count": message.replaced_count,

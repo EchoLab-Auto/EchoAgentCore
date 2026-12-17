@@ -122,6 +122,11 @@ pub struct RunExtras<'a> {
     /// 推理回调：（session_id, reasoning_text）。None = 忽略。
     /// 引用式（与 executor 相同哲学）：回调可与调用方的会话状态绑定。
     pub on_reasoning: Option<&'a (dyn Fn(String, String) + Send + Sync)>,
+    /// 中间叙述回调：（session_id, content）。模型在同一步里既输出正文又
+    /// 发起工具调用时调用——这段正文不会成为回合的最终回答（`AgentOutput`
+    /// 只在 `tool_calls` 为空时产生），必须在此单独上报，否则它只活在实时
+    /// 流式窗口里、刷新后从派生历史消失（2026-12 根治）。
+    pub on_narration: Option<&'a (dyn Fn(String, String) + Send + Sync)>,
     /// 异步编排工具钩子（subagent 等；默认无）。
     /// 本 turn 的模型名（harness 每 turn 解析一次；None = 构造期
     /// `llm.default_model()`）。
@@ -400,6 +405,18 @@ impl TurnRunner {
                 }
             } else {
                 nameless_streak = 0;
+            }
+
+            // 中间叙述：本步还有工具调用要执行，这段正文不是最终回答——
+            // 在 `ToolCallRequested` 之前上报（分步边界：`AgentNarration`
+            // 必须先于 `ToolCall` 到达，Panel 才能按 entry 对账收敛流式行，
+            // 之后的 `ToolCall` 封口这一条、下一步的增量开新行）。
+            if let Some(ref cb) = extras.on_narration {
+                if let Some(text) = &response.content {
+                    if !text.trim().is_empty() {
+                        cb(session_id.to_string(), text.clone());
+                    }
+                }
             }
 
             // The model wants tools: record the assistant turn, execute each

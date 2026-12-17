@@ -1469,6 +1469,19 @@ impl Agent {
                 branch_id,
                 delta,
             },
+            BackendEvent::AgentNarration {
+                session_id,
+                branch_id,
+                content,
+                timestamp,
+                ..
+            } => BackendEvent::AgentNarration {
+                session_id,
+                team_id,
+                branch_id,
+                content,
+                timestamp,
+            },
             other => other,
         }
     }
@@ -1502,6 +1515,41 @@ impl Agent {
                 content: content.to_string(),
             });
         }
+    }
+
+    /// 一步的中间叙述（同一步里模型既输出正文又发起工具调用时的正文）：
+    /// 落 durable 事件（`SessionEvent::Narration`）+ 发 `AgentNarration` 终值。
+    ///
+    /// 为什么两侧都要（2026-12 根治）：
+    /// - 实时：`AgentContentDelta` 的流式行要靠 `AgentNarration` 对账收敛
+    ///   （与 `AgentOutput` 同构）；`ToolCall` 到达时该行已收尾、不再被冻结；
+    /// - 刷新后：事件日志派生的显示历史（`history.rs`）与时间线投影
+    ///   （`timeline.rs`）都要有这一条——否则叙述只活在实时窗口，刷新后
+    ///   气泡消失、原先被它隔开的工作行连成大组并被 `WorkRunGroup` 折叠，
+    ///   看上去像「输出被隐藏」。
+    ///
+    /// 模型不可见：`project_messages` 跳过该变体（见 derive.rs）。
+    /// 时间在此定格——派生条目与实时 timeline 条目据此对齐。
+    fn emit_narration(&self, session_id: &str, branch_id: &str, content: &str) {
+        if content.trim().is_empty() {
+            return;
+        }
+        let timestamp = chrono::Utc::now().timestamp();
+        self.trunk
+            .append_event(echo_session::SessionEvent::Narration(
+                echo_session::event::NarrationEvent {
+                    content: content.to_string(),
+                    timestamp,
+                    session: Some(session_id.to_string()),
+                },
+            ));
+        self.emit(BackendEvent::AgentNarration {
+            session_id: session_id.to_string(),
+            team_id: None, // 由 annotate_team 统一注入
+            branch_id: branch_id.to_string(),
+            content: content.to_string(),
+            timestamp,
+        });
     }
 
     pub async fn active_model(&self) -> String {

@@ -117,6 +117,7 @@ impl EventLog {
                         SessionEvent::ToolCall(_)
                             | SessionEvent::ToolResult(_)
                             | SessionEvent::Reasoning(_)
+                            | SessionEvent::Narration(_)
                             | SessionEvent::ModelStep(_)
                     )
                 {

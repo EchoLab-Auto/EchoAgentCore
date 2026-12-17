@@ -149,6 +149,12 @@ impl Agent {
             self.emit_reasoning(&sid, branch_id, &Some(text));
         };
 
+        // 中间叙述回调（与推理同构，生命周期 = run 调用作用域）：
+        // 同一步里「正文 + 工具调用」的正文——落事件日志 + 发 AgentNarration。
+        let narration_cb = |sid: String, text: String| {
+            self.emit_narration(&sid, branch_id, &text);
+        };
+
         // ── 模型往返观测（2026-10-19 审计缺口修复）──
         // 每步落一条 `ModelStep` 事件：step_index / 模型 / token /
         // 请求→响应耗时 / 本步工具调用 id。此前日志只有逐个 ToolCall，
@@ -362,6 +368,7 @@ impl Agent {
             let extras = crate::runner::RunExtras {
                 tools: Some(tools),
                 on_reasoning: Some(&reasoning_cb),
+                on_narration: Some(&narration_cb),
                 model: Some(model),
                 chat: Some(chat_executor),
                 turn_id: Some(branch_id.to_string()),

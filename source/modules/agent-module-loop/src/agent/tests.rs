@@ -3063,6 +3063,82 @@ async fn tool_calling_loop_executes_and_finishes() {
     assert_eq!(provider.call_count(), 2);
 }
 
+/// 中间叙述（同一步「正文 + 工具调用」的正文）必须落事件日志并发出
+/// `AgentNarration`（2026-12 根治）：否则它只活在实时流式窗口，刷新后
+/// 从派生历史消失（气泡没了，工作行连成大组被折叠）。
+#[tokio::test]
+async fn mid_turn_narration_is_persisted_and_emitted() {
+    let script = vec![
+        tool_call("call_1", "mock_tool"),
+        ChatResponse {
+            stop_reason: None,
+            content: Some("final answer".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+            usage: Usage::default(),
+        },
+    ];
+    let provider = Arc::new(ScriptedProvider::new(script));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(MockTool {
+        name: "mock_tool",
+        result: "tool output".into(),
+    }));
+    let agent = Arc::new(Agent::new(
+        provider.clone(),
+        AgentConfig::default(),
+        SkillRegistry::new(),
+        tools,
+        Arc::new(InstanceRegistry::new()),
+    ));
+    let runner = Arc::new(crate::runner::TurnRunner::new(
+        Arc::new(echo_context::EventBus::default()),
+        provider.clone(),
+        Arc::new(crate::ToolPipeline::new()),
+        crate::LoopOptions::default(),
+    ));
+    agent.set_loop_runner(runner);
+    let (bridge, handle) = crate::create_bridge();
+    agent.attach(Arc::new(handle));
+    let session = agent
+        .trunk
+        .get_or_create(&SessionKey::local_tui(), "user".into(), None);
+    assert_eq!(
+        agent
+            .process_message(&session, "use the tool")
+            .await
+            .unwrap(),
+        "final answer"
+    );
+
+    // 事件日志：恰好一条 Narration（第一步的正文）；最终回答走 AssistantMessage。
+    let narrations: Vec<_> = agent
+        .trunk
+        .event_log()
+        .into_iter()
+        .filter_map(|event| match event {
+            echo_session::SessionEvent::Narration(narration) => Some(narration),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(narrations.len(), 1, "只应有中间那一步的叙述");
+    assert_eq!(narrations[0].content, "calling mock_tool");
+
+    // 线上：AgentNarration 与落盘的时间戳一致（派生历史与实时条目靠它对齐）。
+    let events = drain_bridge_events(&bridge).await;
+    let (content, timestamp) = events
+        .into_iter()
+        .find_map(|event| match event {
+            BackendEvent::AgentNarration {
+                content, timestamp, ..
+            } => Some((content, timestamp)),
+            _ => None,
+        })
+        .expect("AgentNarration must be emitted");
+    assert_eq!(content, "calling mock_tool");
+    assert_eq!(timestamp, narrations[0].timestamp);
+}
+
 #[tokio::test]
 async fn tool_loop_replays_reasoning_content_on_the_next_request() {
     let mut first = tool_call("call_1", "mock_tool");

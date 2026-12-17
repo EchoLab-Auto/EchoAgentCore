@@ -133,6 +133,27 @@ impl EntryTracker {
                 Some(id)
             }
 
+            // ── 中间叙述：与 `AgentOutput` 同构（终值封口当前正文条目）──
+            //
+            // 一段「正文 + 工具调用」的流式增量已拿到 `backend:<s>:<b>:<n>`；
+            // 叙述终值必须和它们同 id（Panel 的 `settleStream` 靠 entry 精确
+            // 命中那一行），算完即封口——随后到达的 `ToolCall` 本就会封口，
+            // 这里先封一次让语义不依赖到达顺序。
+            BackendEvent::AgentNarration {
+                session_id,
+                branch_id,
+                ..
+            } => {
+                let branch = if branch_id.is_empty() {
+                    self.last_backend.get(session_id).map(|(b, _)| b.clone())?
+                } else {
+                    branch_id.clone()
+                };
+                let id = self.live(session_id, &branch, KIND_BACKEND);
+                self.backend.remove(&(session_id.clone(), branch));
+                Some(id)
+            }
+
             // ── 推理流：同上 ──
             BackendEvent::AgentReasoningDelta {
                 session_id,
@@ -206,6 +227,16 @@ mod tests {
             session_id: session.into(),
             branch_id: Some(branch.into()),
             content: text.into(),
+            team_id: None,
+        }
+    }
+
+    fn narration(session: &str, branch: &str, text: &str) -> BackendEvent {
+        BackendEvent::AgentNarration {
+            session_id: session.into(),
+            branch_id: branch.into(),
+            content: text.into(),
+            timestamp: 0,
             team_id: None,
         }
     }
@@ -382,6 +413,21 @@ mod tests {
                 team_id: None,
             })
             .is_none());
+    }
+
+    /// 中间叙述与它的流式增量共享同一个 entry（Panel 的 settleStream 靠它
+    /// 收敛成同一行），叙述之后条目即封口（下一步的增量开新行）。
+    #[test]
+    fn narration_shares_and_seals_the_backend_entry() {
+        let mut t = EntryTracker::new();
+        let streamed = t.observe(&delta("s", "b", "接下来重写")).unwrap();
+        let fin = t
+            .observe(&narration("s", "b", "接下来重写 actor.py"))
+            .unwrap();
+        assert_eq!(fin, streamed);
+        // 已封口：后续增量必须拿新条目（否则下一段叙述会并进同一行）
+        let next = t.observe(&delta("s", "b", "下一步")).unwrap();
+        assert_ne!(next, streamed);
     }
 
     #[test]

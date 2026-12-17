@@ -15,6 +15,7 @@ y: 6720
 ## 及时性（实时渲染，不缓冲）
 
 `AgentReasoning` / `ToolCall` / `ToolResult` / `AgentOutput` 事件到达即渲染进主时间线，**不得**等回复完成后一次性写入；推理是独立 `reasoning` 角色消息按序插入，不缓冲到回复尾部。**真流式**：模型增量经 `AgentContentDelta` / `AgentReasoningDelta` 逐段到达（~40ms 合并批），逐段实时生长；终值 `AgentOutput` / `AgentReasoning`（全量）到达时**对账替换**流式行内容（丢帧/乱序自愈，展示以终值为准）。分步切分：`ToolCall` 到达 = 该步为中间叙述（冻结当前行保留文本）；下一步增量新建一行，终值只替换最新流式行。取消/错误冻结流式行（保留已显示部分）。
+**中间叙述落盘**（2026-12 根治）：同一步里「正文 + 工具调用」的正文（实时时经 `AgentContentDelta` 流式显示、工具开始即冻结的那段）由 `AgentNarration`（全量，与前段增量共享 `entry`）收敛，并落事件日志 `SessionEvent::Narration`——`history.rs` 派生为 backend 条目、`timeline.rs` 投影同形状的 backend 条目（时间同取事件 timestamp）。否则它只活在实时流式窗口，刷新后派生历史里整条消失（气泡没了），原先被它隔开的工作行连成大组、越过 `WorkRunGroup` 折叠阈值，看上去像「输出被隐藏」。模型投影跳过该事件（`derive.rs`，与推理同口径）。
 
 ## 时序表现（还原真实顺序）
 
