@@ -27,6 +27,7 @@
 //! `SkillSink` 从未实例化、`register_skill_dir` 无调用方），而两个 trait
 //! 把应用领域词汇带进了框架层。随 `MountContext.tools/.skills` 一并删除。
 
+pub mod repo_origin;
 pub mod scope;
 
 pub use scope::{kind_is_classified, persona_scoped_ids, scope_of_kind, ModuleScope, KIND_SCOPE};
@@ -1658,6 +1659,8 @@ impl ModuleHost {
             .map(|d| {
                 // 作用域由 kind 派生（宿主算一次，Panel 只显示）。
                 let gating = scope::scope_of_kind(&d.kind).as_str().to_string();
+                // 代码归属的仓库（「外部来源」判据：本仓 self / 仓库外 external）。
+                let repo_origin = repo_origin::of(&d.id, d.builtin).to_string();
                 agent_module_management::protocol::ModuleInfo {
                     id: d.id,
                     name: d.name,
@@ -1668,6 +1671,7 @@ impl ModuleHost {
                     author: d.author,
                     builtin: d.builtin,
                     runtime: d.runtime,
+                    repo_origin,
                     package: d.package,
                     gating,
                     error: d.error,
@@ -1691,6 +1695,8 @@ impl ModuleHost {
             })
             .collect()
     }
+
+    /// 重载一个模块（卸下 → 重新挂载）。
 
     /// 重载一个模块（卸下 → 重新挂载）。
     ///

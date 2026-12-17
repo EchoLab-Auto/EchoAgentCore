@@ -875,6 +875,26 @@ mod tests {
         );
     }
 
+    /// 「外部来源」判据（`repo_origin`）的外部仓清单要与真实 crate 常量一致。
+    ///
+    /// `agent-module-host::repo_origin` 不能依赖 `agent-module-panel`（Panel 仓的
+    /// crate），那里的 `echo-agent.panel.web` 只能写字面量——这条测试盯住它与
+    /// 真实 `MODULE_ID` 不漂移（三个 git 依赖仓的 id 用的是各自 crate 的常量）。
+    #[test]
+    fn external_repo_origin_list_matches_crate_constants() {
+        use agent_module_host::repo_origin::{of, EXTERNAL, SELF};
+        for id in [
+            agent_module_workspace::MODULE_ID,
+            agent_module_prodoc::MODULE_ID,
+            agent_module_subagent::MODULE_ID,
+            agent_module_panel::MODULE_ID,
+        ] {
+            assert_eq!(of(id, true), EXTERNAL, "{id} 应归仓库外");
+        }
+        // 本仓的 stdio 模块（mcp 客户端）不是外部来源。
+        assert_eq!(of("echo-agent.mcp", false), SELF);
+    }
+
     /// 声明宿主保留命令 → 装配期失败（分发器永远不会路由给它）。
     #[test]
     fn reserved_command_declarations_are_rejected() {

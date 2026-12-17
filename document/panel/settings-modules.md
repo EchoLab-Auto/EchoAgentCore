@@ -57,7 +57,7 @@ y: 5376
 
 `ModuleInfo.runtime`（`in_process` / `subprocess`，缺失 = 进程内）与 `ModuleInfo.builtin`（manifest 是否编译进 Core，缺失按 `true` 兼容）均由 Core 回推、彼此正交；来源分组（`moduleSource`）与运行形态标签（`moduleRuntimeLabel`，`MODULE_RUNTIME_LABELS`：独立进程 / 进程内）同源于这两个字段，Panel 不做推断性改写。
 
-`builtin` 是**另一个维度**（manifest 从哪来），面板用 `moduleOrigin` 单独呈现：`false` → 行卡「外部来源」徽标 + 技术信息「来源：外部来源」；`true` → 技术信息「随二进制发布」（行卡不出徽标，默认情况不占视觉）。这条与分组正交——`builtin = false` + `runtime = in_process` 的**数据模块**（模块目录发现的 `module.toml`）留在「内部模块」组里，但来源一眼可见，不会被分组吞掉。
+`ModuleInfo.repo_origin`（`self` = 本仓 EchoAgentCore；`external` = 仓库外／独立仓；旧 Core 缺省空串）是**代码归属**维度，面板用 `moduleOrigin` 单独呈现（2026-12 改口径——此前读 `builtin`，把本仓的 `echo-agent.mcp` 也标成了外部来源）：`external` → 行卡「外部来源」徽标 + 技术信息「来源：外部来源」；`self` → 技术信息「来源：本仓」（行卡不出徽标，默认情况不占视觉）；旧 Core 空串 → 回落 `builtin` 判据（`false` → 外部来源）。判据由 Core 的 `agent-module-host::repo_origin` 出：仓库外 = git 依赖编入的 workspace / prodoc / subagent、EchoAgentPanel 仓的 `panel.web`、平台实例（`echo-agent.instance.*`）与其余 `modules.toml` stdio 条目（checklist 等）；其余编译内置 + 本仓 stdio（`echo-agent.mcp`）算本仓。与 `builtin` / `runtime` / `tag` 正交：`echo-agent.mcp` 是 `builtin = false`、`runtime = subprocess`、`tag = outside`，但 `repo_origin = self`（本仓 `source/modules/agent-module-mcp`）——不再被标成外部来源。
 
 三个较新的可选字段（旧 Core 不发 → 空值，面板降级但不报错）：
 

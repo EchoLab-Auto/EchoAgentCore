@@ -1507,6 +1507,25 @@ pub struct ModuleInfo {
     /// 旧 Core 不发该字段 → 空串，Panel 按 `in_process` 兼容。
     #[serde(default)]
     pub runtime: String,
+    /// **代码归属的仓库**：`self` = 本仓（EchoAgentCore，`source/modules/*`）；
+    /// `external` = 仓库外（独立仓）。
+    ///
+    /// 与 `builtin`（manifest 是否编译进本二进制）、`runtime`（实现在不在本进程）
+    /// 是三个正交维度，不能互相推断（2026-12「外部来源」判据改口径）：
+    /// - `echo-agent.mcp`：本仓代码，但走 `modules.toml` stdio 条目 →
+    ///   `builtin=false`、`runtime=subprocess`、`repo_origin=self`；
+    /// - `echo-agent.workspace` / `.prodoc` / `.subagent`：独立仓的 crate 以
+    ///   git 依赖编进二进制 → `builtin=true`、`runtime=in_process`、
+    ///   `repo_origin=external`；
+    /// - `echo-agent.panel.web`：EchoAgentPanel 仓的 agent-module-panel 编进来；
+    /// - `echo-agent.instance.<平台>`：门控壳在本仓，实现进程 `echo-adapter-*`
+    ///   在独立仓；
+    /// - `echo-agent.checklist`：独立仓 + stdio 条目。
+    ///
+    /// 面板「外部来源」徽标读它（此前读 `builtin`——把本仓的 mcp 客户端也
+    /// 标成了外部来源）。旧 Core 不发该字段 → 空串，Panel 回落 `builtin` 判据。
+    #[serde(default)]
+    pub repo_origin: String,
     /// 所属包 id（横跨 module+tool+skill 的组合标签；未声明 = 模块 id）。
     #[serde(default)]
     pub package: String,
