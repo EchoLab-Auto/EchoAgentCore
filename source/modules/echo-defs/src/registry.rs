@@ -442,7 +442,9 @@ impl ToolRegistry {
         // 1) 摘掉上一批模块工具（含包标签）。
         let previous: Vec<String> = match self.module_tool_names.try_write() {
             Ok(mut names) => names.drain().collect(),
-            Err(_) => blocking_section(|| self.module_tool_names.blocking_write().drain().collect()),
+            Err(_) => {
+                blocking_section(|| self.module_tool_names.blocking_write().drain().collect())
+            }
         };
         if !previous.is_empty() {
             for name in &previous {
@@ -488,7 +490,9 @@ impl ToolRegistry {
                         map.insert(name.clone(), pkg.clone());
                     }
                     Err(_) => blocking_section(|| {
-                        self.packages.blocking_write().insert(name.clone(), pkg.clone());
+                        self.packages
+                            .blocking_write()
+                            .insert(name.clone(), pkg.clone());
                     }),
                 }
             }

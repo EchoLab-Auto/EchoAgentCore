@@ -69,9 +69,8 @@ pub struct ModuleAdminHost {
 /// （`HOST_RESERVED_COMMANDS`），实现细节（哪里读配置、怎么对账）属于
 /// 组合根；这里只要一个可调用的钩子。
 pub type ModuleReloadFn = Arc<
-    dyn Fn() -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<String, String>> + Send>,
-        > + Send
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+        + Send
         + Sync,
 >;
 

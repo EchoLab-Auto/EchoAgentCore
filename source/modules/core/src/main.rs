@@ -1228,24 +1228,24 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // 共用同一脱敏器实例。
     let module_runtime: Option<std::sync::Arc<modules_runtime::ModuleRuntime>> =
         modules_runtime::start_with_specs_and_secrets(
-        &args.config_path(),
-        |services| {
-            if let Some(redactor) = &redactor {
-                services.register(
-                    agent_module_sanitize::SERVICE_KEY,
-                    std::sync::Arc::new(crate::security::SanitizerHostService::new(
-                        redactor.clone(),
-                    )),
-                );
-            }
-        },
-        platform_module_specs,
-        // 同一台脱敏器：模块经 `secrets.set` 收下的凭证，从那一刻起在工具结果 /
-        // LLM 请求 / 平台外发里都会被替换成占位符。
-        redactor.clone(),
-    )
-    .await
-    .map(std::sync::Arc::new);
+            &args.config_path(),
+            |services| {
+                if let Some(redactor) = &redactor {
+                    services.register(
+                        agent_module_sanitize::SERVICE_KEY,
+                        std::sync::Arc::new(crate::security::SanitizerHostService::new(
+                            redactor.clone(),
+                        )),
+                    );
+                }
+            },
+            platform_module_specs,
+            // 同一台脱敏器：模块经 `secrets.set` 收下的凭证，从那一刻起在工具结果 /
+            // LLM 请求 / 平台外发里都会被替换成占位符。
+            redactor.clone(),
+        )
+        .await
+        .map(std::sync::Arc::new);
     // P1（2026-10 实例模块化）：把模块的模块实例贡献注册进
     // `InstanceRegistry`（与内置模块实例同册）。
     let module_instances: Vec<modules_runtime::RemoteInstanceHandle> = module_runtime
@@ -2745,8 +2745,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                             let mut known = module_shell_ids
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let removed: Vec<String> =
-                                known.difference(&wanted).cloned().collect();
+                            let removed: Vec<String> = known.difference(&wanted).cloned().collect();
                             for id in removed {
                                 let _ = module_host.registry.unmount(&id);
                                 module_host.registry.unregister(&id);
@@ -2802,10 +2801,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                                 }),
                         );
                         module_host.set_module_errors(entries.iter().filter_map(|entry| {
-                            entry
-                                .error
-                                .clone()
-                                .map(|error| (entry.id.clone(), error))
+                            entry.error.clone().map(|error| (entry.id.clone(), error))
                         }));
                         module_host.set_config_origins(crate::modules_runtime::config_origins(
                             &config_path,
@@ -2885,7 +2881,10 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                                 })
                                 .collect::<Vec<_>>()
                                 .join("；");
-                            Err(format!("{summary} · 失败 {}：{detail}", report.failed.len()))
+                            Err(format!(
+                                "{summary} · 失败 {}：{detail}",
+                                report.failed.len()
+                            ))
                         }
                     })
                 });

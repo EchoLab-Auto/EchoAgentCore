@@ -38,11 +38,12 @@ y: 5376
 
 - **行卡标记**：`独立进程`（`moduleIsSubprocess`，与外部组等价）· 包规模徽标（`N 工具 · M 技能`，经 `moduleMembers` → `packageMembers` 从 `state.modules` 与 `state.tools`/`state.skills` 反查——这两份是单份状态、只随管理目标节点更新，故切到非管理目标节点时徽标仍按管理目标口径统计）· `🔒 受保护`（management.panel，**行内渲染锁标记而不给开关**）· `模式`（loop.*）
 - **状态筛选**：全部、就绪、未确认、失败；状态计数来自当前节点的同一份模块清单。
-- **通用在线启停不存在**：没有 `ToggleModule`。修改 `modules.toml` 后重启 Core；人格白名单是能力授权，不是模块进程开关。
+- **没有逐条的在线启停命令**（没有 `ToggleModule`）：启停一个条目 = 改 `modules.toml` 的启用位 + 点「重载模块配置」（`ReloadModules`，运行期对账，不重启 Core）；人格白名单是能力授权，不是模块进程开关。
 - **运行态证据**：外部进程 `ready` 表示就绪；`pending` / `draining` / `stopped` 表示未就绪。`error` 或 `failed` 显示失败；缺少运行态只表示未观测。Core 不下发禁用条目，但条目出现也不证明挂载成功。
 - **操作回执**：`ModuleOpResult { id, op, ok, message }` 区分重启是否成功。
 - **重启**：`RestartModule` 不改变启用配置。进程内重启为重新挂载；静态外部条目要求 `ready`，走热替换。管理入口受保护，不允许在线重启。
-- **排障**：静态外部条目在未就绪时不能热替换；排除启动配置错误后，可通过重启 Core 恢复。
+- **排障**：静态外部条目在未就绪时不能热替换；改好配置后点「重载模块配置」（`ReloadModules`）——对账会重试启动失败的条目（不必重启 Core）。
+- **重载模块配置**（`ReloadModules`，模块页筛选栏右侧的按钮）：重读 `modules.toml` 并与当前模块集对账——新增的起、删掉的停、只改 `config` 的热替换、改启动形态的停旧起新；Core 回一条 `Notice` 并重发 `ModulesList`（清单随之刷新）。配置写错时现状不动。
 
 ## 详情分区
 
@@ -68,6 +69,7 @@ y: 5376
 | `state` / `restarts` / `generation` | 子进程运行态（空 = 未观测） | 行卡异常态徽标 + 技术信息「运行态」行 |
 | `source_path` / `command` / `args` / `env_keys` | 定义文件与启动方式（env 只给键名） | 技术信息「定义文件 / 启动命令 / 环境变量」 |
 | — | `RestartModule { id }` 命令（**写命令**，不进可广播只读清单） | 行内图标按钮 / 详情按钮 |
+| — | `ReloadModules` 命令（同上，宿主保留命令） | 模块页筛选栏「重载模块配置」按钮 |
 | — | `ModuleOpResult { id, op, ok, message }` 事件（操作回执） | toast（success / error 分流） |
 
 ## 交叉跳转
