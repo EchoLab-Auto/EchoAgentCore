@@ -128,7 +128,73 @@ mode = "fast"
 - 自更新的模块替换是**版本化**的：旧二进制留成 `<二进制>.rollback`，任何后续步骤失败（含健康检查）都会把全部模块还原回上一版，不留"Core 新 / 模块旧"的半新组合。
 - 自己的模块可以放在同一目录下（`modules/<你>/<二进制>`），`modules.toml` 的 `command` 指过去即可；自更新不会碰清单外的目录。
 
-改完 `modules.toml` **重启 Core 生效**（热替换尚未落地，暂不免重启）。
+改完 `modules.toml` 后在面板模块页点「重载模块配置」（`ReloadModules`）生效，不必重启 Core。
+
+### 模块包：打包与从面板安装（2026-12）
+
+外部进程模块可以打成**模块包**，由面板「设置 → 模块 → 添加模块」安装、详情页「卸载」移除——不必手改 `modules.toml`，也不必重启 Core。
+
+包就是一个目录（`module.toml` 是清单）：
+
+```text
+<包根>/
+  module.toml                      # 包清单：身份 + version + [[target]] + [panel_ui]
+  bin/linux-x86_64/<二进制>         # 每平台入口（[[target]].entry，带 sha256）
+  panel-ui/index.js                # 可选：面板扩展 bundle
+```
+
+`module.toml` 的包字段（在源码清单的身份字段之上补充）：
+
+```toml
+schema = 1
+id = "echo-agent.checklist"
+name = "任务清单"
+version = "0.1.0"                  # 取自 Cargo.toml
+kind = "tool"
+description = "…"
+tag = "outside"
+
+[[target]]
+os = "linux"
+arch = "x86_64"
+entry = "bin/linux-x86_64/agent-module-checklist"
+sha256 = "…"                       # 入口文件 sha256（小写十六进制）
+
+[panel_ui]                         # 可选
+bundle = "panel-ui/index.js"
+sdk_version = "1"
+```
+
+打包（会跑 `cargo build --release`；`panel-ui/dist/index.js` 存在时一并打进包）：
+
+```bash
+echo-agent-core module-pack --crate crates/<crate> --out dist
+# 或独立小工具（同一个实现）：
+cargo run -p echo-module-pack -- --crate crates/<crate> --out dist
+```
+
+产物：`dist/<id>-<version>-<os>-<arch>.tar.gz` 与同名包目录。
+
+面板「添加模块」支持三种来源：
+
+| 来源 | 说明 |
+| --- | --- |
+| 本地文件夹 | 已打包目录（`module.toml` 带 `[[target]]`）直接安装；模块源码仓先构建、打包再安装 |
+| Git 仓库 | 浅克隆后按源码构建安装（可选分支 / 标签） |
+| 二进制包 | 上传 `.tar.gz`（≤20 MB，base64 内嵌在命令帧里）或填 Core 所在机器上的包路径 |
+
+安装落点与语义：
+
+- 包存储区：`<data>/echo-agent-core/module-store/<id>/<version>/`（与模块**数据目录**
+  `<data>/echo-agent-core/modules/<id>/` 分开——卸载只删程序，配置 / 凭证保留）；
+- `modules.toml` 里按 id 登记 / 更新 `[[module]]` 行（只改 `command` 与空 `name`，
+  用户注释与 `[module.config]` 原样保留）；
+- 带 `panel_ui` 的包把 bundle 拷到 Panel 的 `panel-extensions/<id>/index.js`；
+- 装完自动走 `ReloadModules` 的对账重载（起新模块，不重启 Core）。构建可能数分钟，
+  进度用 `ModuleInstallProgress` 事件上报；同一时刻只允许一个安装 / 卸载任务；
+- **卸载**（面板模块详情「卸载」= `UninstallModule`）：删登记行、包存储区与面板扩展，
+  再重载。内置模块（`kind = "builtin"`）拒绝卸载；只在 `modules.toml` 登记而未经
+  面板安装的条目只删行（不动磁盘其它文件）。
 
 ### 同一个文件也管内置模块
 
@@ -177,7 +243,7 @@ processes = 64         # 子进程数；超限 → fork 失败（按 uid 计，�
 
 ### 写完怎么确认它在跑
 
-外部条目（`kind = "stdio"`）会出现在面板「设置 → 模块 → 外部模块」组里，带运行形态 `独立进程`；没起来的话行卡有红色「失败」徽标，详情里给启动失败原因（命令不存在 / 握手失败）。**改 `command` 或换二进制必须重启 Core**（配置在启动期读取）；但**启停与重载进程**可以在面板直接做——「禁用」会排空并退出该模块的子进程，「启用」会重新拉起并握手，「重启」= stop + start，都立即生效、不需要重启 Core。
+外部条目（`kind = "stdio"`）会出现在面板「设置 → 模块 → 外部模块」组里，带运行形态 `独立进程`；没起来的话行卡有红色「失败」徽标，详情里给启动失败原因（命令不存在 / 握手失败）。改 `modules.toml`（含换 `command` / 换二进制）后在面板点「重载模块配置」（`ReloadModules`）即可生效，不必重启 Core；「重启」= stop + start，立即生效。
 
 `echo-agent-core dump-config` 能看到分层合成后的最终样子（含每行来自哪一层）；两者同源，排查顺序建议：`dump-config` 看配置 → 面板看状态 → 日志看 `module start failed`。
 
