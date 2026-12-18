@@ -24,6 +24,45 @@ pub struct PendingFile {
     pub data: String,
 }
 
+/// 「添加模块」的来源（`InstallModule.source`）。
+///
+/// 对应面板「添加模块」的三个入口：本地文件夹（[`ModuleSource::Dir`]）、
+/// git 仓库（[`ModuleSource::Git`]）、二进制包（[`ModuleSource::Package`]
+/// 是 Core 所在机器上的文件路径，[`ModuleSource::PackageUpload`] 是浏览器
+/// 选择文件后随命令上传的字节）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModuleSource {
+    /// 本地文件夹：已打包的模块目录，或模块源码仓（由 Core 构建后安装）。
+    Dir {
+        /// Core 所在机器上的目录路径。
+        path: String,
+    },
+    /// git 仓库地址：浅克隆后按源码构建安装。
+    Git {
+        /// 仓库 URL（https / ssh / 本地路径）。
+        url: String,
+        /// 分支 / 标签（缺省 = 仓库默认分支）。
+        #[serde(default)]
+        #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+        branch: Option<String>,
+    },
+    /// 二进制包（`.tar.gz`）：Core 所在机器上的文件路径。
+    Package {
+        /// 包文件路径。
+        path: String,
+    },
+    /// 二进制包（`.tar.gz`）：浏览器上传的字节（base64），与 `PendingFile`
+    /// 同一条链路约定（Core 只有 WS 入口，上传只能内嵌在命令帧里）。
+    PackageUpload {
+        /// 原文件名（仅用于展示与临时文件命名，不可信）。
+        name: String,
+        /// base64 字节（接受 `data:...;base64,` 前缀）。
+        data: String,
+    },
+}
+
 /// Commands from the frontend to the agent backend.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
@@ -339,6 +378,27 @@ pub enum BackendCommand {
     /// 宿主自管命令（`HOST_RESERVED_COMMANDS`）：由 `ModuleAdminHost` 在命令泵
     /// 最前面处理，不归属任何人格。结果以 `Notice` 回报，随后重发 `ModulesList`。
     ReloadModules,
+    /// **安装一个外部模块**（面板「添加模块」）：校验包 → 落存储区 →
+    /// 写 `modules.toml` → 对账重载。
+    ///
+    /// 耗时可能数分钟（git clone + cargo build），所以由宿主**后台执行**：
+    /// 进度经 `BackendEvent::ModuleInstallProgress` 上报，结束后回 `Notice`
+    /// 并重发 `ModulesList`。同一时刻只允许一个安装任务。
+    ///
+    /// 宿主自管命令（`HOST_RESERVED_COMMANDS`）。
+    InstallModule {
+        /// 来源（本地目录 / git / 二进制包路径 / 上传的二进制包）。
+        source: ModuleSource,
+    },
+    /// **卸载一个外部模块**：删掉 `modules.toml` 里的行（+ 删除包存储区与
+    /// 面板扩展），随后对账重载。
+    ///
+    /// 内置模块（`kind = "builtin"`）拒绝卸载；只登记了 `modules.toml` 行、
+    /// 不是面板安装的条目，只删行（不动磁盘上的其它文件）。宿主自管命令。
+    UninstallModule {
+        /// 模块 id。
+        id: String,
+    },
     /// Request a snapshot of a conversation context (`BackendEvent::ContextSnapshot`).
     ///
     /// 多会话（2026-09）：`session_id` 指定要查看的会话上下文；缺省回退
@@ -909,6 +969,8 @@ impl BackendCommand {
             Self::DeleteTeam { .. } => "DeleteTeam",
             Self::RestartModule { .. } => "RestartModule",
             Self::ReloadModules => "ReloadModules",
+            Self::InstallModule { .. } => "InstallModule",
+            Self::UninstallModule { .. } => "UninstallModule",
             Self::RequestContext { .. } => "RequestContext",
             Self::CancelRequestedWork { .. } => "CancelRequestedWork",
             Self::InstallSkillFromGit { .. } => "InstallSkillFromGit",

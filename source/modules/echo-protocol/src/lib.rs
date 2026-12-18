@@ -46,7 +46,7 @@ pub mod ts_bindings;
 pub use api_channels::{
     ApiBalanceCapability, ApiChannelCategory, ApiChannelDefaults, ApiChannelInfo, ApiFieldRule,
 };
-pub use command::{BackendCommand, PendingFile};
+pub use command::{BackendCommand, ModuleSource, PendingFile};
 pub use echo_defs::{ReasoningEffort, ThinkingMode};
 pub use emit::Emit;
 pub use envelope::{

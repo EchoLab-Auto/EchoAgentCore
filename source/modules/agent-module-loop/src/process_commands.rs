@@ -56,7 +56,13 @@ pub struct ModuleAdminHost {
     pub modules: Option<Arc<agent_module_host::ModuleHost>>,
     /// 运行期重载模块配置的回调（`ReloadModules`）：由组合根注入（读
     /// `modules.toml` → 与当前模块集对账 → 回填宿主各处）。`None` = 未接线。
+    /// 运行期重载模块配置的回调（`ReloadModules`）：由组合根注入（读
+    /// `modules.toml` → 与当前模块集对账 → 回填宿主各处）。`None` = 未接线。
     pub reload: Option<ModuleReloadFn>,
+    /// 模块安装（`InstallModule`）：后台任务本体，由组合根注入。
+    pub install: Option<ModuleInstallFn>,
+    /// 模块卸载（`UninstallModule`）：后台任务本体，由组合根注入。
+    pub uninstall: Option<ModuleUninstallFn>,
 }
 
 /// 运行期重载模块配置的回调（`ReloadModules` 命令的实现）。
@@ -72,6 +78,24 @@ pub type ModuleReloadFn = Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
         + Send
         + Sync,
+>;
+
+/// 模块安装任务的回调（`InstallModule` 命令的实现）。
+///
+/// 由组合根注入，返回的 future 会被 `tokio::spawn` 成后台任务（git clone /
+/// cargo build 可能持续数分钟，不能占住命令泵）。进度、最终 `Notice` 与
+/// `ModulesList` 刷新都由这个任务自己发。
+pub type ModuleInstallFn = Arc<
+    dyn Fn(
+            agent_module_management::protocol::ModuleSource,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// 模块卸载任务的回调（`UninstallModule` 命令的实现）。同 [`ModuleInstallFn`]。
+pub type ModuleUninstallFn = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
 >;
 
 impl ModuleAdminHost {
@@ -99,6 +123,24 @@ impl ModuleAdminHost {
             }
             BackendCommand::ReloadModules => {
                 self.reload_modules().await;
+                true
+            }
+            BackendCommand::InstallModule { source } => {
+                match &self.install {
+                    Some(install) => {
+                        tokio::spawn(install(source.clone()));
+                    }
+                    None => self.error("安装模块命令未在进程级被处理（模块包管理未接线）"),
+                }
+                true
+            }
+            BackendCommand::UninstallModule { id } => {
+                match &self.uninstall {
+                    Some(uninstall) => {
+                        tokio::spawn(uninstall(id.clone()));
+                    }
+                    None => self.error("卸载模块命令未在进程级被处理（模块包管理未接线）"),
+                }
                 true
             }
             _ => false,
@@ -586,6 +628,8 @@ mod tests {
                 emitter: agent,
                 modules,
                 reload: None,
+                install: None,
+                uninstall: None,
             },
             seen,
         )
@@ -710,5 +754,69 @@ mod tests {
             matches!(seen.lock().as_slice(), [BackendEvent::Error { .. }]),
             "未接线应回 Error"
         );
+    }
+
+    /// 安装 / 卸载命令：由本层认领并 spawn 后台任务（不阻塞命令泵）。
+    #[tokio::test]
+    async fn install_and_uninstall_commands_are_dispatched_in_background() {
+        let (agent, _seen) = capturing_agent();
+        let installed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let uninstalled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let install: ModuleInstallFn = {
+            let installed = installed.clone();
+            Arc::new(move |_source| {
+                let installed = installed.clone();
+                Box::pin(async move {
+                    installed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            })
+        };
+        let uninstall: ModuleUninstallFn = {
+            let uninstalled = uninstalled.clone();
+            Arc::new(move |_id| {
+                let uninstalled = uninstalled.clone();
+                Box::pin(async move {
+                    uninstalled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            })
+        };
+        let host = ModuleAdminHost {
+            emitter: agent,
+            modules: None,
+            reload: None,
+            install: Some(install),
+            uninstall: Some(uninstall),
+        };
+        assert!(
+            host.try_handle(&BackendCommand::InstallModule {
+                source: agent_module_management::protocol::ModuleSource::Dir {
+                    path: "/tmp/x".into()
+                },
+            })
+            .await
+        );
+        assert!(
+            host.try_handle(&BackendCommand::UninstallModule { id: "x".into() })
+                .await
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(installed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(uninstalled.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// 未接线时安装命令回明确错误（不是静默成功）。
+    #[tokio::test]
+    async fn install_without_wiring_errors() {
+        let (host, seen) = host_with(None);
+        assert!(
+            host.try_handle(&BackendCommand::InstallModule {
+                source: agent_module_management::protocol::ModuleSource::Dir { path: "/x".into() },
+            })
+            .await
+        );
+        assert!(matches!(
+            seen.lock().as_slice(),
+            [BackendEvent::Error { .. }]
+        ));
     }
 }

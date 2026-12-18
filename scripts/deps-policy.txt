@@ -72,7 +72,8 @@ modules/agent-module-loop                    agent-module-host echo-config echo-
 modules/agent-module-session                 echo-context echo-defs echo-module agent-module-management echo-session
 modules/agent-module-sanitize                echo-context echo-defs echo-module
 modules/agent-module-transcript              echo-context echo-defs echo-module agent-module-management echo-session
-
+# 外部模块的包格式 / 打包 / 安装存储（2026-12）：零 echo-* 依赖（只用 serde / toml / tar）。
+modules/echo-module-package
 # ── 业务库与组合根（同处 modules/，但不是能力模块）─────────────────────────────────────────────────────
 # echo-agent 是业务 crate：**只有组合根可以依赖它**。
-modules/core agent-module-host agent-module-loop agent-module-proxy echo-config echo-context agent-module-shell echo-defs agent-module-shell agent-module-tools agent-module-federation echo-module agent-module-federation echo-module-host echo-module-loader agent-module-loop agent-module-management agent-module-panel agent-module-provider-llm agent-module-sanitize agent-module-session agent-module-transcript agent-module-self-update agent-module-skills agent-module-subagent agent-module-tools agent-module-workspace agent-module-management echo-session agent-module-prodoc
+modules/core agent-module-host agent-module-loop agent-module-proxy echo-config echo-context agent-module-shell echo-defs agent-module-shell agent-module-tools agent-module-federation echo-module agent-module-federation echo-module-host echo-module-loader agent-module-loop agent-module-management agent-module-panel agent-module-provider-llm agent-module-sanitize agent-module-session agent-module-transcript agent-module-self-update agent-module-skills agent-module-subagent agent-module-tools agent-module-workspace agent-module-management echo-session agent-module-prodoc echo-module-package

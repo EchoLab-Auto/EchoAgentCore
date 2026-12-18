@@ -36,6 +36,7 @@ mod instance_manifests;
 mod instance_tools;
 mod logging;
 mod module_config;
+mod module_package;
 mod module_tag;
 mod module_upgrade_cmd;
 mod modules_runtime;
@@ -145,6 +146,24 @@ enum SubCommand {
         #[arg(long, default_value_t = 30)]
         timeout: u64,
     },
+    /// 把模块源码 crate 打成可安装的模块包（`module.toml` 包清单 + 平台入口 + tar.gz）。
+    ///
+    /// 产物交给面板「设置 → 模块 → 添加模块 → 二进制包」（路径填 Core 所在机器上的文件路径），或把 `.tar.gz` 上传。打包只搬运已构建好的 `panel-ui/dist/index.js`（若存在）。
+    #[command(name = "module-pack")]
+    ModulePack {
+        /// 模块 crate 目录（含 `module.toml` 与 `Cargo.toml` 的那一层）。
+        #[arg(long = "crate", value_name = "DIR")]
+        crate_dir: PathBuf,
+        /// 输出目录（缺省 `dist`）。
+        #[arg(long, default_value = "dist", value_name = "DIR")]
+        out: PathBuf,
+        /// 目标平台（形如 `linux-x86_64`；缺省 = 当前主机）。
+        #[arg(long)]
+        target: Option<String>,
+        /// 跳过 `cargo build --release`（复用已有 release 产物）。
+        #[arg(long)]
+        no_build: bool,
+    },
 }
 
 impl Args {
@@ -184,11 +203,52 @@ async fn main() -> Result<()> {
                 )
                 .await
             }
+            SubCommand::ModulePack {
+                crate_dir,
+                out,
+                target,
+                no_build,
+            } => return module_pack_command(crate_dir, out, target.as_deref(), no_build),
         }
     }
     let path = args.config_path();
     let cfg = CoreConfig::load(&path)?;
     run_core(args, cfg).await
+}
+
+/// `echo-agent-core module-pack`：调用 `echo-module-package` 的打包实现。
+fn module_pack_command(
+    crate_dir: PathBuf,
+    out: PathBuf,
+    target: Option<&str>,
+    no_build: bool,
+) -> Result<()> {
+    use echo_module_package::manifest::{host_arch, host_os};
+    use echo_module_package::pack::{pack_crate, PackOptions};
+    let (os, arch) = match target {
+        Some(target) => match target.split_once('-') {
+            Some((os, arch)) if !os.is_empty() && !arch.is_empty() => {
+                (os.to_string(), arch.to_string())
+            }
+            _ => anyhow::bail!("--target 需要形如 linux-x86_64 的值，收到：{target}"),
+        },
+        None => (host_os().to_string(), host_arch().to_string()),
+    };
+    let output = pack_crate(&PackOptions {
+        crate_dir,
+        out_dir: out,
+        os,
+        arch,
+        build: !no_build,
+    })
+    .map_err(|error| anyhow::anyhow!(error))?;
+    println!(
+        "module : {} v{}",
+        output.manifest.id, output.manifest.version
+    );
+    println!("package: {}", output.package_dir.display());
+    println!("archive: {}", output.archive_path.display());
+    Ok(())
 }
 
 /// `echo-agent-core login-chatgpt`：走一遍 OAuth + PKCE 登录并落盘令牌。
@@ -1268,7 +1328,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         // 实例匹配放宽（泛化 S6 / 01b §D.4）：命中实例表 → 用其归属人格；
         // 未命中（其他平台的实例模块 / 未登记实例）→ 默认人格，仍注册
         // 入站 worker 与消息工具，不再跳过。
-        let configured = platform_instances.iter().find(|instance| instance.id == name);
+        let configured = platform_instances
+            .iter()
+            .find(|instance| instance.id == name);
         let persona = match configured {
             Some(instance) => instance.persona.clone(),
             // 实例贡献自报的归属人格（`InstanceContribution.persona`）：模块
@@ -1463,12 +1525,14 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                     // 两处解析走同一套键（2026-12 能力统一）：定义层的
                     // `ToolSet<Ctx>` 契约 + `echo-agent.toolset.<短名>` 键。
                     // 未挂载 = 这个 persona 没有对应工具，正是想要的效果。
-                    echo_defs::capability::resolve_tool_set::<
-                        agent_module_tools::ToolsHostCtx,
-                    >(&tool_ctx, agent_module_tools::SERVICE_KEY),
-                    echo_defs::capability::resolve_tool_set::<
-                        agent_module_shell::ShellHostCtx,
-                    >(&tool_ctx, agent_module_shell::SERVICE_KEY),
+                    echo_defs::capability::resolve_tool_set::<agent_module_tools::ToolsHostCtx>(
+                        &tool_ctx,
+                        agent_module_tools::SERVICE_KEY,
+                    ),
+                    echo_defs::capability::resolve_tool_set::<agent_module_shell::ShellHostCtx>(
+                        &tool_ctx,
+                        agent_module_shell::SERVICE_KEY,
+                    ),
                     // 外发文件闸门（`share_file`）：与模块实例的 `send_file`
                     // 同一份名单——配置目录与常见凭据目录禁止整文件外发。
                     sensitive_dirs2.clone(),
@@ -2890,10 +2954,50 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                 });
             reloader
         });
+    // ── 模块包安装 / 卸载（`InstallModule` / `UninstallModule`）：包管理面 ──
+    //
+    // 与 `ReloadModules` 同一条链路：安装 = 落存储区 + 写 modules.toml + 调同一个
+    // 重载器；卸载 = 删行 / 删存储区 + 重载。两个操作都是后台任务（git clone +
+    // cargo build 可能持续数分钟，不能占住串行的命令泵），进度经
+    // `ModuleInstallProgress` 上报、结束时回 `Notice` 并重发 `ModulesList`。
+    let (module_installer, module_uninstaller) = match module_reloader.as_ref() {
+        Some(reloader) => {
+            let emit_events: Arc<
+                dyn Fn(agent_module_management::protocol::BackendEvent) + Send + Sync,
+            > = {
+                let emitter = pump_core.clone();
+                Arc::new(move |event| emitter.emit(event))
+            };
+            let service = crate::module_package::ModulePackageService::new(
+                args.config_path(),
+                reloader.clone(),
+                module_host.clone(),
+                emit_events,
+            );
+            let installer: agent_module_loop::process_commands::ModuleInstallFn = {
+                let service = service.clone();
+                Arc::new(move |source| {
+                    let service = service.clone();
+                    Box::pin(async move { service.install(source).await })
+                })
+            };
+            let uninstaller: agent_module_loop::process_commands::ModuleUninstallFn = {
+                let service = service.clone();
+                Arc::new(move |id| {
+                    let service = service.clone();
+                    Box::pin(async move { service.uninstall(id).await })
+                })
+            };
+            (Some(installer), Some(uninstaller))
+        }
+        None => (None, None),
+    };
     let pump_module_admin = agent_module_loop::process_commands::ModuleAdminHost {
         emitter: pump_core.clone(),
         modules: Some(module_host.clone()),
         reload: module_reloader,
+        install: module_installer,
+        uninstall: module_uninstaller,
     };
     // 凭证命令（2026-12）：与上面同一条理由——**不需要人格管理器**。用户的
     // 第一次配置往往发生在这个窗口里（装上就配），让它落到 agent 上会因为

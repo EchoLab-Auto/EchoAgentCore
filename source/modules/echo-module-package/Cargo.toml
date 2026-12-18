@@ -1,0 +1,31 @@
+[package]
+name = "echo-module-package"
+description = "外部模块的包格式（module.toml 包清单 + tar.gz 分发）与安装存储"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "echo_module_package"
+path = "src/lib.rs"
+
+# 打包工具：`echo-module-pack --crate <模块 crate 目录> [--out dist]`
+# 也可经 `echo-agent-core module-pack` 子命令调用同一份实现。
+[[bin]]
+name = "echo-module-pack"
+path = "src/bin/echo-module-pack.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+anyhow.workspace = true
+sha2.workspace = true
+hex.workspace = true
+flate2.workspace = true
+tar.workspace = true
+walkdir.workspace = true
+clap.workspace = true

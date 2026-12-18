@@ -963,6 +963,24 @@ pub enum BackendEvent {
         /// 人读说明（成功也带一句，便于 toast 直接显示）。
         message: String,
     },
+    /// **模块安装任务进度**（`InstallModule`；后台执行）。
+    ///
+    /// 安装可能数分钟（git clone + cargo build），而 `Notice` 只在结束时发
+    /// 一条——面板靠这条事件显示「现在走到哪一步」。`done = true` 表示本次
+    /// 任务结束（`ok` 给出成败），之后照旧有一条 `Notice` 作为全局回执。
+    ModuleInstallProgress {
+        /// 任务来源描述（路径 / URL；前端据此展示与配对）。
+        source: String,
+        /// 阶段标识：`resolve` / `clone` / `build` / `verify` / `install` /
+        /// `reload` / `done`。
+        stage: String,
+        /// 人读进度说明。
+        message: String,
+        /// 是否已结束（成功或失败）。
+        done: bool,
+        /// 结束时的成败（`done = false` 时恒为 true）。
+        ok: bool,
+    },
     /// **通用模块调用回执**（`InvokeModuleOp` 的结构化结果）。
     ///
     /// 为什么单开一个变体而不是扩 `ModuleOpResult`：那个是启停/重启的**宿主
@@ -2066,6 +2084,7 @@ impl BackendEvent {
             Self::ToolsList { .. } => "ToolsList",
             Self::ModulesList { .. } => "ModulesList",
             Self::ModuleOpResult { .. } => "ModuleOpResult",
+            Self::ModuleInstallProgress { .. } => "ModuleInstallProgress",
             Self::ModuleInvokeResult { .. } => "ModuleInvokeResult",
             Self::ServiceInvokeResult { .. } => "ServiceInvokeResult",
             Self::ModuleEvent { .. } => "ModuleEvent",

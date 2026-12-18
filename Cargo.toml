@@ -23,6 +23,7 @@ members = [
     "source/modules/echo-protocol",
     "source/modules/agent-module-tools",
     "source/modules/agent-module-mcp",
+    "source/modules/echo-module-package",
 ]
 
 [workspace.package]
@@ -107,6 +108,9 @@ agent-module-subagent = { git = "https://github.com/EchoLab-Auto/agent-module-su
 # Core 只做通用接线）；crate 名保持 agent-module-workspace 不变。
 agent-module-workspace = { git = "https://github.com/EchoLab-Auto/agent-module-workspace", rev = "0b224bb" }
 agent-module-management = { package = "agent-module-management", path = "source/modules/agent-module-management" }
+# 外部模块的包格式（`module.toml` 包清单 + tar.gz 分发）与安装存储：
+# 打包工具（`echo-module-pack`）与 Core 的安装/卸载共用这一份实现。
+echo-module-package = { path = "source/modules/echo-module-package" }
 agent-module-panel = { git = "https://github.com/EchoLab-Auto/EchoAgentPanel", rev = "7940aafa9f2acb1a71047cb71404d13f55dbb0d6" }
 agent-module-session = { path = "source/modules/agent-module-session" }
 agent-module-prodoc = { git = "https://github.com/EchoLab-Auto/agent-module-prodoc", branch = "main" }
@@ -150,6 +154,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # config
 toml = "0.8"
+# modules.toml 的保格式编辑（安装/卸载模块只动目标行，保留用户注释与其它行）。
+toml_edit = "0.22"
 clap = { version = "4", features = ["derive"] }
 
 # concurrency / misc
@@ -164,6 +170,8 @@ base64 = "0.22"
 chrono = "0.4"
 # 日志归档压缩（日志轮转器用；纯 Rust 后端，无系统 zlib 依赖）。
 flate2 = "1"
+# 模块包分发：tar.gz 打包 / 解包（`echo-module-package`）。
+tar = "0.4"
 sha2 = "0.10"
 # ChatGPT 订阅登录（PKCE 挑战的随机 verifier / 授权 URL 拼装）
 rand = "0.8"

@@ -93,6 +93,8 @@ pub fn declarations() -> String {
     out.push_str(&decl::<super::TimelineMessage>());
     out.push_str(&decl::<super::IncomingFile>());
     out.push_str(&decl::<super::PendingFile>());
+    // 模块安装来源（2026-12）：`InstallModule.source` 的载荷类型。
+    out.push_str(&decl::<super::ModuleSource>());
     out.push_str(&decl::<super::BrowseRoot>());
     out.push_str(&decl::<super::SkillInfo>());
     out.push_str(&decl::<super::ToolInfo>());

@@ -159,7 +159,11 @@ pub fn command_clearance(cmd: &BackendCommand) -> CommandClearance {
         | BackendCommand::SubmitCredential { .. }
         | BackendCommand::CancelCredential { .. }
         | BackendCommand::RequestCredentialList
-        | BackendCommand::DeleteCredential { .. } => CommandClearance::Frontend,
+        | BackendCommand::DeleteCredential { .. }
+        // 模块包安装 / 卸载（2026-12）：人在环的管理面操作——装什么模块
+        // 等于决定宿主跑什么代码，模型绝不可触发。
+        | BackendCommand::InstallModule { .. }
+        | BackendCommand::UninstallModule { .. } => CommandClearance::Frontend,
         _ => CommandClearance::Agent,
     }
 }
