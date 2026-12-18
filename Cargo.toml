@@ -111,7 +111,7 @@ agent-module-management = { package = "agent-module-management", path = "source/
 # 外部模块的包格式（`module.toml` 包清单 + tar.gz 分发）与安装存储：
 # 打包工具（`echo-module-pack`）与 Core 的安装/卸载共用这一份实现。
 echo-module-package = { path = "source/modules/echo-module-package" }
-agent-module-panel = { git = "https://github.com/EchoLab-Auto/EchoAgentPanel", rev = "7940aafa9f2acb1a71047cb71404d13f55dbb0d6" }
+agent-module-panel = { git = "https://github.com/EchoLab-Auto/EchoAgentPanel", rev = "0562222f2f0bc6170bf120ab28d172c9fcd91b0e" }
 agent-module-session = { path = "source/modules/agent-module-session" }
 agent-module-prodoc = { git = "https://github.com/EchoLab-Auto/agent-module-prodoc", branch = "main" }
 agent-module-transcript = { path = "source/modules/agent-module-transcript" }
