@@ -3,7 +3,7 @@ prodoc: true
 id: modules
 title: "模块化设计"
 x: 648
-y: 2604
+y: 2772
 link: ["kernel | 运行地基", "tools | 工具集", "shell | Shell 会话", "workspace | 工作区", "prodoc | 文档群", "subagent | Subagent", "skills | 技能目录", "provider-llm | LLM Provider", "loop | 循环", "sanitize | 脱敏", "session | 会话", "transcript | 显示层", "management-panel | 管理面", "panel-service | 面板服务", "federation | 联邦", "selfupdate | 自更新", "proxy | 出口代理", "module-authoring | 模块开发"]
 ---
 
@@ -234,7 +234,7 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
 
 > **框架侧实现位置**：每个内置模块都是一个独立 crate（`source/modules/echo-module-*`），上表第一列的链接即它的契约文档。工具子系统的跨包机制（`ToolRegistry`）在 `agent-module-tools`，Shell 机制在 `agent-module-shell`——**机制层**放词汇与通用实现，**模块 crate** 放「这台部署上要不要装、装了之后给谁用」。
 >
-> **仍内联在 echo-agent 的**只剩三个包：`packages/tools_builtin`（**只剩端口接线**——工具清单的所有权已在模块，`build_registry` 只做「给端口、拿工具箱」）、`packages/instance_ops`（入站 hook 桥 + 通用实例命令域）、`packages/federation`（远程代理工具与查询适配）。公开路径保持原样（`echo_agent::subagent::…` 等经 lib.rs 兼容 re-export 指向新 crate）。
+> **仍内联在 agent-module-loop 的**只剩三个包（`source/modules/agent-module-loop/src/packages/`）：`packages/tools_builtin`（**只剩端口接线**——工具清单的所有权已在模块，`build_registry` 只做「给端口、拿工具箱」）、`packages/instance_ops`（入站 hook 桥 + 通用实例命令域）、`packages/federation`（远程代理工具与查询适配）。公开路径保持原样（`echo_agent::subagent::…` 等经 lib.rs 兼容 re-export 指向新 crate）。
 >
 > QQ 工具（`send_*`/`get_*` 共 11 个）**不再由 Core 实现**：它们作为 `ToolContribution` 由模块进程申报（模块仓库 `crates/agent-module-adapter-qq/src/tools.rs`），Core 只做注册与门控（`packages/instance_ops` 的入站/出站桥）。去适配器化时 `source/modules/core/src/qq_tools.rs` 已删除——模块实例本就能声明工具，没有留给组合根的特例。
 

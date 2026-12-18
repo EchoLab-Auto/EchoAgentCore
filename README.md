@@ -309,8 +309,8 @@ cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 | 文档 | 内容 |
 |---|---|
 | [modules/modules.md](document/modules/modules.md) | 模块化设计：模型、内置清单、进程外模块 |
-| [modules/module-authoring.md](document/modules/module-authoring.md) | **模块开发指南**（外部作者入口） |
-| [modules/tools.md](document/modules/tools.md) | 工具系统：注册分发、路径约定、调用治理 |
+| [modules/module-authoring.md](document/modules/module-authoring.md) | **模块开发指南**（外部作者入口 · 进程外） |
+| [modules/module-inprocess.md](document/modules/module-inprocess.md) | 进程内模块（一个 crate 编进 Core） |
 | [modules/skills.md](document/modules/skills.md) | 技能系统：分层、SKILL.md、热重载、Git 安装 |
 | [modules/subagent.md](document/modules/subagent.md) | Subagent 模块 |
 

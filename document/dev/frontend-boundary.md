@@ -3,7 +3,7 @@ prodoc: true
 id: frontend-boundary
 title: "前后端职责边界"
 x: 648
-y: 8064
+y: 8400
 ---
 
 # 前后端职责边界（Panel 只渲染）

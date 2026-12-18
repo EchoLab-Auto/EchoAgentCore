@@ -3,13 +3,13 @@ prodoc: true
 id: documentation-guide
 title: "文档规范"
 x: 648
-y: 8400
+y: 8736
 ---
 
 # 文档规范
 
 > **定位**：本目录（`document/`）是一个 ProDoc 文档群。本文规定**文档该怎么分层、每层怎么写**——写任何文档前先读本文。读者：维护本仓库文档的开发者（含 Agent）。
-> 框架语法（参数区、link 连线、坐标与流向）属 ProDoc 渲染器规范，见 ProDoc 仓库的《规则定义》；本文只管**内容与结构约定**。
+> 框架语法（参数区、link 连线、坐标与流向）属 ProDoc 渲染器规范，权威副本在 `.claude/skills/prodoc-format/SKILL.md`（渲染器侧规则见 DocRenderer 仓库的《规则定义》）；本文只管**内容与结构约定**。
 
 ## 文档分层（从机制到细节）
 
@@ -129,7 +129,7 @@ y: 8400
 
 ### 参数区与 link 语义（速查）
 
-- **参数区**（frontmatter）：`id` / `title` / `x` / `y` / `link`；坐标由画布拖拽或按下面的树规则手改
+- **参数区**（frontmatter）：`prodoc: true`（文档群声明）/ `id` / `title` / `x` / `y` / `link`；坐标由画布拖拽或按下面的树规则手改
 - **link 条目**支持 `目标 | 标签 | 源边>目标边`（`t/r/b/l`，`_` 为自动）；标签与连接边可在画布图编辑模式可视化修改
 - 新增文档：补参数区 → 放入对应分层目录 → 从父文档 `link` 挂入 → 跑一遍 `prodoc_layout.py --write` → 正文用本规范模板
 
@@ -180,7 +180,7 @@ python3 tools/prodoc_layout.py --verify          # 校验「按规则重排后�
 python3 tools/prodoc_layout.py --verify --from-disk   # 校验磁盘上的现有坐标
 ```
 
-四项检查：框重叠、组区域相交、连线穿框、边贴线（两条边长时间重合、视觉上分不清谁连谁）。几何一律取自 DocRenderer 的 `prodoc-core` 源码——贝塞尔路由、分层布局的长边拐点、组区域 padding 都用它的真实实现，脚本里没有第二份算法。所以脚本需要一份 [DocRenderer](https://github.com/EchoLab-Auto/DocRenderer) 检出（`--docrenderer` 或 `PRODOC_RENDERER` 环境变量指定）；找不到就**直接失败**而不降级——复写一份路由算法必然与渲染器漂移，那样的「通过」比不校验更有害。
+三项检查：框重叠、连线穿框、边贴线（两条边长时间重合、视觉上分不清谁连谁）。几何一律取自 DocRenderer 的 `prodoc-core` 源码——贝塞尔路由、分层布局的长边拐点都用它的真实实现，脚本里没有第二份算法。所以脚本需要一份 [DocRenderer](https://github.com/EchoLab-Auto/DocRenderer) 检出（`--docrenderer` 或 `PRODOC_RENDERER` 环境变量指定）；找不到就**直接失败**而不降级——复写一份路由算法必然与渲染器漂移，那样的「通过」比不校验更有害。
 
 ## 写作细则：代码引用与生成文件
 
@@ -218,10 +218,10 @@ python3 tools/prodoc_layout.py --verify --from-disk   # 校验磁盘上的现有
 # 结构校验（断链 / 环 / 孤立文档 / 缺参数区；CI 可加 --no-fail-on-warn 只报告）
 echo-prodoc check ./document
 
-# 几何自检（框重叠 / 组区域相交 / 连线穿框 / 边贴线）
+# 几何自检（框重叠 / 连线穿框 / 边贴线）
 python3 tools/prodoc_layout.py --verify
 
-# 重排坐标（规则见「坐标：一组一带，组内网格」）
+# 重排坐标（规则见「坐标：一棵自左向右的树」）
 python3 tools/prodoc_layout.py --write --verify
 
 # 本机预览
@@ -237,5 +237,5 @@ echo-prodoc view ./document --host 0.0.0.0 --port 3344 --no-open
 
 ### 参考
 
-- 画布渲染工具：ProDoc（`echo-prodoc`，源码仓库 DocRenderer）；**格式权威定义**见 `.claude/skills/prodoc-format/SKILL.md`（同样的内容也随技能分发在 `skills/skill-echo-prodoc/SKILL.md`，两者 name 同为 `prodoc-format`），渲染器交互细节见 DocRenderer 的《ProDoc 规则定义》
+- 画布渲染工具：ProDoc（`echo-prodoc`，源码仓库 DocRenderer）；**格式权威定义**见 `.claude/skills/prodoc-format/SKILL.md`（与 prodoc 模块随附的技能同源，name 同为 `prodoc-format`），渲染器交互细节见 DocRenderer 的《ProDoc 规则定义》
 - 体例来源：ui-frame 仓库《文档分层与撰写规范》（`ui-frame:document/develop/documentation-guide.md`，**不在本仓**）

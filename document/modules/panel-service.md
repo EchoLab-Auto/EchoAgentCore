@@ -3,7 +3,7 @@ prodoc: true
 id: panel-service
 title: "面板服务"
 x: 948
-y: 3360
+y: 3528
 ---
 
 # 面板服务（Panel Service）

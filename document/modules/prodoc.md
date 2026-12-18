@@ -3,7 +3,7 @@ prodoc: true
 id: prodoc
 title: "ProDoc 文档群模块"
 x: 948
-y: 1848
+y: 2016
 ---
 
 # ProDoc 文档群模块
@@ -136,7 +136,7 @@ max_total_bytes = 33554432
 
 冲突后的合并**留在前端**：CLI 用的是 `prodoc-core/merge.ts` 的 265 行 hunk 级 diff3，在 Rust 里复刻必然与它语义分叉，结果是"面板说合并成功、命令行说冲突"。所以前端拿到 `disk` 后跑 vendored 的同一份 `merge3`，干净就以 `base = disk` 重发一次；有重叠才报冲突块数交给用户。两次往返换来两端行为一致，是刻意的取舍。
 
-## 文档图检查（`prodoc_check` 工具 / `ProDocCheck` 命令）
+## 文档图检查（`mcp__prodoc__prodoc_check` 工具 / `ProDocCheck` 命令）
 
 检查在 Rust 里重新实现了一遍**图结构**那部分（`check.rs`），因为 agent 不能起一个
 Node 进程去跑 CLI。复刻就有分叉风险，所以：
@@ -148,14 +148,16 @@ Node 进程去跑 CLI。复刻就有分叉风险，所以：
    需要 `PRODOC_FIXTURE`），文件头记录了 2026-11 的实测结果——10 篇文档 / 6 条
    连线 / 3 个错误 / 7 条警告，两边逐项一致。
 
-模型侧入口是宿主注册的 `prodoc_check` 工具（`agent-module-loop` 的
-`agent/prodoc_tool.rs`，与 `workspace` 工具同一种代理形态）：工具在宿主注册表里，
-检查逻辑在模块，中间只传 `team_id` 与 `root`。面板侧是画布工具栏的「检查」按钮，
-报告按错误 / 警告 / 提示分组展示。
+模型侧入口是 **MCP 工具 `mcp__prodoc__prodoc_check`**：Core 的 `echo-agent.mcp` 客户端模块
+按 `modules.toml` 里 `name = "prodoc"` 的 server 拉起 `agent-module-prodoc --mcp`（`--config`
+指向同一份 `modules.toml`，白名单复用本模块的 `roots`），工具名是 `mcp__<server>__<tool>`。
+server 内直接调模块的 `ProDocCheck` 命令（参数声明与命令侧校验共用 `tool_schema`）。面板侧
+是画布工具栏的「检查」按钮，报告按错误 / 警告 / 提示分组展示。
+（此前那份宿主转发壳 `agent-module-loop` 的 `agent/prodoc_tool.rs` 已删除。）
 
-## 在对话里指路：定位链接（`prodoc_docs` 工具 / `ProDocDocs` 命令）
+## 在对话里指路：定位链接（`mcp__prodoc__prodoc_docs` 工具 / `ProDocDocs` 命令）
 
-agent 想让用户"去看某一篇文档"时，不必只报路径——`prodoc_docs` 取一条链接，用户点一下
+agent 想让用户"去看某一篇文档"时，不必只报路径——`mcp__prodoc__prodoc_docs` 取一条链接，用户点一下
 就从聊天跳到面板的「文档」视图，那篇的框在画布上居中高亮。
 
 ```text

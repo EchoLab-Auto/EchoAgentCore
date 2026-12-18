@@ -3,7 +3,7 @@ prodoc: true
 id: federation
 title: "联邦（多机去中心化）"
 x: 948
-y: 3528
+y: 3696
 link: ["federation-reusable | 通用联邦连接模块"]
 ---
 
@@ -16,7 +16,7 @@ Core↔Core 对等链路：每台机器运行完整、平等的 Core 节点，ag
 （A 机改代码、B 机起服务）、跨机部署验证、能力互补（GPU/专有环境）。
 
 实现分布：`source/modules/agent-module-federation`（通用连接 + Core 帧与身份适配 + 执行层）+
-`source/modules/echo-agent/src/packages/federation`（执行层）+
+`source/modules/agent-module-loop/src/packages/federation`（执行层）+
 `source/modules/core/src/federation_rt.rs`（路由泵 `federation_router_pump` + 代理注册 + 状态快照）、`source/modules/core/src/federation_import.rs`（迁移导入）；`source/modules/core/src/main.rs` 只做装配与 `tokio::spawn`。
 
 ## 设计原则

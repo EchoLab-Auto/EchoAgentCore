@@ -3,8 +3,8 @@ prodoc: true
 id: panel
 title: "Panel 前端"
 x: 348
-y: 5224
-link: ["desktop-layout | 桌面端布局", "mobile-layout | 移动端布局", "icons | 图标体系", "constants | 常量与边界", "interaction | 交互定义"]
+y: 6132
+link: ["desktop-layout | 桌面端布局", "mobile-layout | 移动端布局", "icons | 图标体系", "constants | 常量与边界", "interaction | 交互定义", "ui-contract | 模块的面板 UI 契约"]
 ---
 
 # Panel 前端

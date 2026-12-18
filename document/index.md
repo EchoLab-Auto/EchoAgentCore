@@ -3,7 +3,7 @@ prodoc: true
 id: index
 title: "EchoAgent 文档总览"
 x: 48
-y: 4116
+y: 4284
 link: ["architecture | 架构总览", "core | Core 后端", "panel | Panel 前端", "protocol | 协议与数据流", "deploy | 部署与自更新", "guide | 开发指南"]
 ---
 
@@ -48,7 +48,8 @@ EchoAgent 是运行在本机的 **Agent 核心服务 + Web 管理面板**框架�
 - [tool-catalog.md](./modules/tool-catalog.md) — 内置工具目录（**自动生成**：加/改工具后由门禁校验新鲜度）
 - [skills.md](./modules/skills.md) — 技能系统：分层、SKILL.md、热重载、系统提示词技能
 - [subagent.md](./modules/subagent.md) — Subagent 模块：异步委派、隔离上下文、完成回报
-- [module-authoring.md](./modules/module-authoring.md) — 模块开发指南：快速上手、装载、协议约定与本地验证
+- [module-authoring.md](./modules/module-authoring.md) — 模块开发指南（进程外）：快速上手、装载、协议约定与本地验证
+- [module-inprocess.md](./modules/module-inprocess.md) — 进程内模块（编进 Core）：选型判据、最小形状、`MountContext`、贡献面与依赖、挂载与验证
 - [federation.md](./federation/federation.md) — 联邦（多机去中心化）：链路协议、安全模型、远程工具与调度
 
 **协议层**
@@ -77,7 +78,7 @@ EchoAgent 是运行在本机的 **Agent 核心服务 + Web 管理面板**框架�
 - [testing.md](./dev/testing.md) — 测试策略：测试分层、Mock 与夹具、质量门禁
 - [documentation-guide.md](./documentation-guide.md) — 文档规范：目录分层、单篇体例、模板与放置规则
 
-**调研稿**（`source/research/`，非文档群成员，过程材料不进本目录）
+**调研稿**（`research/`，非文档群成员，过程材料不进本目录）
 
 - [system-audit-2026-10](../research/system-audit-2026-10/README.md)、[compat-audit-2026-10](../research/compat-audit-2026-10/core-compat-audit.md)（[panel 侧](../research/compat-audit-2026-10/panel-compat-audit.md)）
 - [workspace-conversations-2026-10](../research/workspace-conversations-2026-10/design.md)、[opencode-context-compaction](../research/opencode-context-compaction/README.md)
@@ -104,23 +105,29 @@ graph LR
   Frame --> Persist[配置持久化|/core/config-persistence.md]
   Frame --> Logging[日志与可观测性|/core/logging.md]
   Frame --> Security[敏感信息隔离|/core/security-redaction.md]
+  Frame --> Credentials[凭证库（第三方登录态）|/core/credentials.md]
   Modules --> Kernel[运行地基|/modules/kernel.md]
   Modules --> Tools[工具集|/modules/tools.md]
   Tools --> ToolCat[内置工具目录|/modules/tool-catalog.md]
   Modules --> ShellModule[Shell 会话|/modules/shell.md]
   Modules --> WsModule[工作区|/modules/workspace.md]
+  Modules --> ProDoc[ProDoc 文档群|/modules/prodoc.md]
   Modules --> Subagent[Subagent|/modules/subagent.md]
   Modules --> Skills[技能目录|/modules/skills.md]
   Modules --> ProvModule[LLM Provider|/modules/provider-llm.md]
+  ProvModule --> ChatGptSub[ChatGPT 订阅接入|/core/chatgpt-subscription.md]
   Modules --> LoopModule[循环|/modules/loop.md]
   Modules --> Sanitize[脱敏|/modules/sanitize.md]
   Modules --> SessModule[会话|/modules/session.md]
   Modules --> TransModule[显示层|/modules/transcript.md]
   Modules --> MgmtModule[管理面|/modules/management-panel.md]
+  Modules --> PanelService[面板服务|/modules/panel-service.md]
   Modules --> Fed[联邦|/federation/federation.md]
   Fed --> Reusable[通用联邦连接模块|/federation/reusable.md]
   Modules --> SelfUpd[自更新|/modules/selfupdate.md]
+  Modules --> ProxyModule[出口代理|/modules/proxy.md]
   Modules --> Author[模块开发指南|/modules/module-authoring.md]
+  Author --> AuthorIn[进程内模块|/modules/module-inprocess.md]
   Panel --> Desk[桌面端布局|/panel/desktop-layout.md]
   Desk --> DeskOv[桌面端模态与覆盖层|/panel/desktop-overlays.md]
   Panel --> Mobile[移动端布局|/panel/mobile-layout.md]
@@ -128,6 +135,17 @@ graph LR
   Panel --> Icons[图标体系|/panel/icons.md]
   Panel --> Consts[关键常量与设计边界|/panel/constants.md]
   Panel --> Inter[Panel 交互定义|/panel/interaction.md]
+  Panel --> UiContract[模块的面板 UI 契约|/panel/ui-contract.md]
+  Inter --> Set[设置视图|/panel/settings.md]
+  Set --> SetApi[设置 · API|/panel/settings-api.md]
+  Set --> SetSk[设置 · 技能|/panel/settings-skills.md]
+  Set --> SetTo[设置 · 工具|/panel/settings-tools.md]
+  Set --> SetPl[设置 · 模块|/panel/settings-modules.md]
+  Set --> SetAg[设置 · 智能体|/panel/settings-agents.md]
+  Set --> SetCo[设置 · Core 与联邦|/panel/settings-cores.md]
+  Set --> SetLo[设置 · 日志与系统|/panel/settings-logs.md]
+  Inter --> Tasks[实例管理·任务·Shell|/panel/instance-tasks.md]
+  Inter --> Sys[系统反馈|/panel/system.md]
   Inter --> Chat[会话视图|/panel/chat.md]
   Chat --> ChatMsg[会话消息区|/panel/chat-messages.md]
   ChatMsg --> ChatList[消息列表与滚动|/panel/chat-list.md]
@@ -139,16 +157,6 @@ graph LR
   Chat --> ChatInp[输入区|/panel/chat-input.md]
   Chat --> ChatEnt[入口行|/panel/chat-entry.md]
   Chat --> ChatRail[双侧边栏|/panel/chat-rail.md]
-  Inter --> Set[设置视图|/panel/settings.md]
-  Set --> SetApi[设置 · API|/panel/settings-api.md]
-  Set --> SetSk[设置 · 技能|/panel/settings-skills.md]
-  Set --> SetTo[设置 · 工具|/panel/settings-tools.md]
-  Set --> SetPl[设置 · 模块|/panel/settings-modules.md]
-  Set --> SetAg[设置 · 智能体|/panel/settings-agents.md]
-  Set --> SetCo[设置 · Core 与联邦|/panel/settings-cores.md]
-  Set --> SetLo[设置 · 日志与系统|/panel/settings-logs.md]
-  Inter --> Tasks[实例管理·任务·Shell|/panel/instance-tasks.md]
-  Inter --> Sys[系统反馈|/panel/system.md]
   Dev --> Test[测试策略|/dev/testing.md]
   Dev --> DocGuide[文档规范|/documentation-guide.md]
 ```

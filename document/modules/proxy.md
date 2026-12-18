@@ -1,8 +1,9 @@
 ---
+prodoc: true
 id: proxy
 title: "出口代理（echo-agent.proxy）"
 x: 948
-y: 3864
+y: 4032
 ---
 
 # 出口代理（`echo-agent.proxy`）

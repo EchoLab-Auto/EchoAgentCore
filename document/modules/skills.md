@@ -3,7 +3,7 @@ prodoc: true
 id: skills
 title: "技能系统"
 x: 948
-y: 2184
+y: 2352
 ---
 
 # 技能系统

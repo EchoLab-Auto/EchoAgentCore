@@ -3,7 +3,7 @@ prodoc: true
 id: chatgpt-subscription
 title: "ChatGPT 订阅接入"
 x: 1248
-y: 2352
+y: 2520
 ---
 
 # ChatGPT 订阅接入（`openai-chatgpt`）

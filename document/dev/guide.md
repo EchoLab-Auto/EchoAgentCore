@@ -3,7 +3,7 @@ prodoc: true
 id: guide
 title: "开发指南"
 x: 348
-y: 8232
+y: 8568
 link: ["frontend-boundary | 前后端职责边界", "testing | 测试策略", "documentation-guide | 文档规范"]
 ---
 

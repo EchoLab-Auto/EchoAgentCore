@@ -103,7 +103,6 @@ async fn render_tool_catalog() -> String {
     out.push_str("prodoc: true\n");
     out.push_str("id: tool-catalog\n");
     out.push_str("title: \"内置工具目录\"\n");
-    out.push_str("group: Core\n");
     // `x` / `y` 归 `tools/prodoc_layout.py`（画布坐标的唯一写者），这里不写：
     // 两个写者争同一字段时，刷新一次就把布局改回去，再跑布局又变回来，永远
     // 在两者之间来回。`assert_fresh` 比对时也剥掉这两行。
@@ -175,8 +174,22 @@ fn assert_fresh(relative: &str, generated: String) {
         return;
     }
     if std::env::var_os("UPDATE_DOCS").is_some() {
+        let coords: Vec<&str> = current
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start();
+                line.starts_with("x: ") || line.starts_with("y: ")
+            })
+            .collect();
+        let mut fresh = generated;
+        if !coords.is_empty() {
+            if let Some(pos) = fresh.find("\n---\n") {
+                let (head, tail) = fresh.split_at(pos + 1);
+                fresh = format!("{head}{}\n{tail}", coords.join("\n"));
+            }
+        }
         std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
-        std::fs::write(&path, &generated).expect("write doc");
+        std::fs::write(&path, &fresh).expect("write doc");
         eprintln!("已刷新 {}", path.display());
         return;
     }

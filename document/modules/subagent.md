@@ -3,7 +3,7 @@ prodoc: true
 id: subagent
 title: "Subagent 模块"
 x: 948
-y: 2016
+y: 2184
 ---
 
 # Subagent
@@ -73,7 +73,7 @@ y: 2016
   构建独立 provider（经计量 + 脱敏装饰，与主 provider 同标准；计量归属 =
   profile 名，余额/用量图表可直接看到子代理消耗）。池以**共享 ConfigStore
   （core.toml）为首选事实源**读取（管理面每次变更都会写回；persona 侧
-  启动快照可能过期——见 `echo-agent/src/api_pool.rs` 模块文档），文件读不到
+  启动快照可能过期——见 `agent-module-loop/src/api_pool.rs` 模块文档），文件读不到
   时回退本 agent 配置快照。解析失败在**执行前**被拒绝：store 落 `Failed`、
   通知对端（联邦下同时销账聚合组）、emit `SubagentCompleted{success:false}`、
   经 `<subagent_event>` 回报——与正常完成同一条收尾链，面板委派行不会悬挂

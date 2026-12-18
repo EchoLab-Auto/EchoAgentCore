@@ -3,7 +3,7 @@ prodoc: true
 id: management-panel
 title: "管理面模块"
 x: 948
-y: 3192
+y: 3360
 ---
 
 # 管理面模块

@@ -3,8 +3,7 @@ prodoc: true
 id: credentials
 title: "凭证库（第三方登录态）"
 x: 948
-y: 1220
-link: ['security-redaction | 敏感信息隔离（凭证的上游）', 'chatgpt-subscription | ChatGPT 订阅（另一条人在环取证道路径）']
+y: 1176
 ---
 
 # 凭证库（第三方登录态）

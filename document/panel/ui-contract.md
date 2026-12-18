@@ -2,14 +2,14 @@
 prodoc: true
 id: ui-contract
 title: "模块的面板 UI 契约"
-x: 1040
-y: 7480
-link: ["panel | Panel 前端", "desktop-layout | 桌面端布局"]
+x: 648
+y: 7896
 ---
 
 # 模块的面板 UI 契约
 
 > **定位**：进程**外**模块（`kind = "stdio"` / `"socket"` / `"dylib"`）把自己的前端 bundle 交给面板的完整约定——payload 形状、bundle 路径规则、SDK 版本握手、扩展点清单、失败语义。读者：想给自己的模块加面板入口的模块作者（**只看这一篇就够，不必读 Core 源码**）；以及改这份契约的 Core/Panel 维护者。
+> 相关：[Panel 前端](./panel.md)（面板本身的结构）、[桌面端布局](./desktop-layout.md)（入口按钮出现在哪）。
 
 ## 为什么需要契约
 

@@ -3,7 +3,7 @@ prodoc: true
 id: tools
 title: "工具系统"
 x: 948
-y: 1344
+y: 1512
 link: ["tool-catalog | 内置工具目录"]
 ---
 
@@ -19,7 +19,7 @@ link: ["tool-catalog | 内置工具目录"]
 > 更新会在门禁红：`source/modules/core/tests/doc_catalog.rs` 的 `tool_catalog_is_fresh`）。
 > 本文只讲机制与门控，不复述清单，避免两处漂移。
 
-- `Tool` trait 定义在 echo-defs（Service Definition 层）；`ToolRegistry`（`agent-module-tools` crate；`echo-agent` 保留 `echo_agent::tool::…` 兼容路径）按名注册，启停热切换（`disabled_tools` 持久化于 `[agent]`）
+- `Tool` trait 定义在 echo-defs（Service Definition 层）；`ToolRegistry`（`agent-module-tools` crate；`agent-module-loop` 经 `tool::…` 保留兼容路径）按名注册，启停热切换（`disabled_tools` 持久化于 `[agent]`）
 - 注册是可逆副作用：`register_reversible` 返回 `Disposer`，模块卸载即撤销
 - 分派入口有两条：turn 内走 agent-module-loop 的工具管线（`spawn_subagent` 经其异步 hook 通道，见 [Subagent 模块](./subagent.md)）；集成测试与直接调用走 `run_tool`（对 `spawn_subagent` 同样特判）。其余工具一律走注册表
 
@@ -309,7 +309,7 @@ data_dir = "/home/me/.local/share/echo-agent-core/checklists"
 
 ## 后台 Shell 会话（持久 bash）
 
-进程级 `ShellManager`（机制 crate `agent-module-shell`；`modules/echo-agent/src/shell.rs` 只是兼容 re-export）管理**持久 bash 会话**：
+进程级 `ShellManager`（机制 crate `agent-module-shell`；`agent-module-loop/src/shell.rs` 只是兼容 re-export）管理**持久 bash 会话**：
 与 Panel Shell 面板共用同一会话，LLM 与用户看到的是同一终端上下文。
 
 - **会话模型**：每个会话 = 一个 `bash --noprofile --norc` 子进程（stdin/stdout/stderr 管道），

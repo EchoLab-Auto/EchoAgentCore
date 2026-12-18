@@ -253,5 +253,5 @@ ports = { reverse_ws = 3131, onebot_http = 3000, webui = 6099 }
   命中」与实测相反，已按实测口径更正）。
 - **协议**：`QueryApiMetrics{name}`（空 = 默认 + 全部 profile）→ `ApiMetrics`
   事件（`entries: [{name, balance[], usage[], cost_currency}]`；`usage` 按
-  小时 × 模型聚合）。实现：`agent-module-provider-llm` 的 `metrics.rs`（存储/剪枝/定价；`echo-agent/src/metrics.rs` 只留 re-export）+
+  小时 × 模型聚合）。实现：`agent-module-provider-llm` 的 `metrics.rs`（存储/剪枝/定价；`agent-module-loop/src/metrics.rs` 只留 re-export）+
   `agent/api_admin.rs`（查询响应 / 周期任务）。
