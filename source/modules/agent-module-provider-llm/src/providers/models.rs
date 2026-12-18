@@ -102,13 +102,20 @@ fn target_of(cfg: &ProviderConfig) -> (Flavor, String) {
             }
         }
         Flavor::OpenAi => {
-            // DeepSeek 的 Messages 端点（`…/anthropic`）不实现列表——回到它的
-            // OpenAI 兼容根。这样「用 /anthropic 聊天 + 列模型」也能工作。
-            let base = base.strip_suffix("/anthropic").unwrap_or(base);
-            let base = if base.is_empty() {
-                "https://api.openai.com/v1"
+            // OpenCode 网关（Go 订阅 / Zen 按量）的各种 base_url 写法要与聊天
+            // 请求同一口径归一化：`…/inference/go` 会拼出 `…/inference/go/models`
+            // （404），空值更会落到 api.openai.com——列模型与聊天不能各走一条路。
+            let base = if is_opencode(&cfg.provider) {
+                crate::opencode_base_url(base)
             } else {
-                base
+                // DeepSeek 的 Messages 端点（`…/anthropic`）不实现列表——回到它的
+                // OpenAI 兼容根。这样「用 /anthropic 聊天 + 列模型」也能工作。
+                let base = base.strip_suffix("/anthropic").unwrap_or(base);
+                if base.is_empty() {
+                    "https://api.openai.com/v1".to_string()
+                } else {
+                    base.to_string()
+                }
             };
             // base 已带 `/v1` 时直接拼 `/models`；纯 host（如 api.deepseek.com）
             // 也直接拼 `/models`（那是它的 OpenAI 兼容根）。
@@ -116,6 +123,26 @@ fn target_of(cfg: &ProviderConfig) -> (Flavor, String) {
         }
     };
     (flavor, url)
+}
+
+/// 这条 provider 是不是 OpenCode 网关（Go 订阅 / Zen 按量共用一套网关规则）。
+fn is_opencode(provider: &str) -> bool {
+    matches!(provider, "opencode-go" | "opencode")
+}
+
+/// 条目是不是**对话**模型。
+///
+/// OpenAI 官方的 `/models` 与多数兼容网关不带 `type` 字段 → 一律视为对话模型。
+/// OpenCode 的 `/models` 明确写了 `type`：`chat` 之外还有 `decision`（判定模型）
+/// 与 `embedding`（向量模型）——混进下拉只会让用户选到之后请求报错。
+fn is_chat_model(item: &serde_json::Value) -> bool {
+    match item.get("type").and_then(|v| v.as_str()) {
+        // 没有 `type`（OpenAI 官方与多数兼容网关）。
+        None => true,
+        // `chat` 是 OpenCode 的对话模型；`model` 是 Anthropic 列表里的对象类型
+        // （`{"type":"model","id":…}`），不是"非对话"的意思。
+        Some(kind) => matches!(kind, "chat" | "model"),
+    }
 }
 
 /// 解析 OpenAI / Anthropic 同形的 `{"data":[{"id":…}]}`。
@@ -128,12 +155,13 @@ fn parse_openai_style(text: &str) -> Result<Vec<String>, String> {
         .ok_or_else(|| "模型列表缺少 data 数组".to_string())?;
     let models: Vec<String> = data
         .iter()
+        .filter(|item| is_chat_model(item))
         .filter_map(|item| item.get("id").and_then(|id| id.as_str()))
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty())
         .collect();
     if models.is_empty() {
-        return Err("上游返回了模型列表，但里面没有任何模型名".into());
+        return Err("上游返回了模型列表，但里面没有任何可对话的模型".into());
     }
     Ok(models)
 }
@@ -190,6 +218,14 @@ pub async fn list_models(cfg: &ProviderConfig) -> Result<Vec<String>, String> {
     match flavor {
         Flavor::OpenAi => {
             request = request.header("authorization", format!("Bearer {}", cfg.api_key));
+            if is_opencode(&cfg.provider) {
+                // 与聊天请求同一口径：OpenCode 网关要求自报 UA，并把会话身份
+                // 放在 `x-opencode-session` 头里（列模型当前不校验，但两条路
+                // 不能一套带、一套不带）。
+                request = request
+                    .header("x-opencode-session", crate::new_session_id())
+                    .header("user-agent", crate::client_user_agent());
+            }
         }
         Flavor::Anthropic => {
             request = request
@@ -271,6 +307,114 @@ mod tests {
         assert_eq!(url, "https://api.deepseek.com/models");
     }
 
+    /// OpenCode 网关的 base_url 归一化与聊天请求同口径：各种写法都落到
+    /// `…/v1/models`，不会拼出 `…/inference/go/models` 这种 404 地址。
+    #[test]
+    fn opencode_target_normalizes_base_url() {
+        for configured in [
+            "",
+            "https://opencode.ai/inference",
+            "https://opencode.ai/inference/go",
+            "https://opencode.ai/inference/go/",
+            "https://opencode.ai/inference/go/openai/v1/chat/completions",
+            "https://opencode.ai/inference/go/openai/v1",
+        ] {
+            let (flavor, url) = target_of(&cfg("opencode-go", configured, "k"));
+            assert_eq!(flavor, Flavor::OpenAi);
+            assert_eq!(
+                url, "https://opencode.ai/inference/go/openai/v1/models",
+                "configured={configured}"
+            );
+        }
+        let (_, url) = target_of(&cfg(
+            "opencode",
+            "https://opencode.ai/inference/openai/v1",
+            "k",
+        ));
+        assert_eq!(url, "https://opencode.ai/inference/openai/v1/models");
+    }
+
+    /// opencode 的 `/models` 响应带 `type`：决策 / 向量模型不能进对话模型清单；
+    /// 没带 `type` 的（OpenAI 官方与多数兼容网关）照旧全收。
+    #[test]
+    fn opencode_type_filters_out_non_chat_models() {
+        let models = parse_openai_style(
+            r#"{"data":[
+                {"id":"deepseek-v4.1-flash","type":"chat"},
+                {"id":"jev-1.14","type":"decision"},
+                {"id":"text-embedding-3-small","type":"embedding"},
+                {"id":"plain-no-type"}
+            ]}"#,
+        )
+        .expect("解析");
+        assert_eq!(
+            models,
+            vec!["deepseek-v4.1-flash".to_string(), "plain-no-type".to_string()]
+        );
+        // 全是非对话模型 → 报错，而不是回一个空清单。
+        assert!(parse_openai_style(r#"{"data":[{"id":"e","type":"embedding"}]}"#).is_err());
+        // Anthropic 列表的对象自带 `{"type":"model"}`：那是对象类型，不是模态，
+        // 必须照常保留（否则 Anthropic / Kimi 的清单会被整张滤空）。
+        let anthropic = parse_openai_style(r#"{"data":[{"type":"model","id":"claude-x"}]}"#)
+            .expect("Anthropic 风格列表必须能解析");
+        assert_eq!(anthropic, vec!["claude-x".to_string()]);
+    }
+
+    /// 起一个最小的 HTTP 测试端：记下收到的请求头，回固定 JSON。
+    async fn spawn_models_server(
+        body: &'static str,
+        captured: std::sync::Arc<std::sync::Mutex<String>>,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 4096];
+            let mut req = Vec::new();
+            loop {
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            *captured.lock().unwrap() = String::from_utf8_lossy(&req).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// OpenCode 列模型与聊天同口径：带 `x-opencode-session` 与自报 UA，
+    /// 并把响应里的非对话模型滤掉。
+    #[tokio::test]
+    async fn opencode_listing_sends_gateway_headers_and_filters_models() {
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let base = spawn_models_server(
+            r#"{"data":[{"id":"deepseek-v4.1-flash","type":"chat"},{"id":"text-embedding-3-small","type":"embedding"}]}"#,
+            std::sync::Arc::clone(&captured),
+        )
+        .await;
+        let models = list_models(&cfg("opencode-go", &base, "sk-test"))
+            .await
+            .expect("列模型成功");
+        assert_eq!(models, vec!["deepseek-v4.1-flash".to_string()]);
+        let req = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(req.contains("x-opencode-session:"), "缺会话头: {req}");
+        assert!(req.contains("user-agent:"), "缺自报 UA: {req}");
+    }
     /// Anthropic：`{base}/v1/models`，base 带 /v1 时不重复。
     #[test]
     fn anthropic_target_appends_v1_models() {

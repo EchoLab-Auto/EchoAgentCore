@@ -457,7 +457,7 @@ pub fn opencode_base_url(configured: &str) -> String {
 }
 
 /// 客户端自报 UA（OpenCode 官方要求"用自己的名字"，而不是通用 SDK 名）。
-fn client_user_agent() -> String {
+pub(crate) fn client_user_agent() -> String {
     format!("echo-agent/{}", env!("CARGO_PKG_VERSION"))
 }
 
@@ -468,7 +468,7 @@ fn client_user_agent() -> String {
 /// `ChatRequest` 不携带对话身份，无法做到逐对话；共用 id 只影响网关侧的
 /// 路由与 prompt cache 复用率（功能不受影响），比把对话 id 一路穿到
 /// 35 处构造函数里划算。
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()

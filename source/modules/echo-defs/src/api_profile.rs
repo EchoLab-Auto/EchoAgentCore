@@ -140,30 +140,24 @@ impl ApiProfile {
         self.adopt_current_model();
     }
 
-    /// 合并一次**拉取结果**进清单。
+    /// 用一次**拉取结果**替换清单（刷新模型列表）。
     ///
-    /// 规则（顺序即优先级）：
+    /// 规则：
     /// 1. 上游返回的顺序原样保留——那是它推荐的排列；
-    /// 2. 其余既有的手填项追加在后面（用户自己加的要留着，否则下次还得再敲）；
-    /// 3. 当前选中的模型若两边都没有，**也要留下来**（配置不能因为一次刷新就
-    ///    失效：上游临时抽风返回半张表时，正在用的模型不该消失）。
-    pub fn merge_models(&mut self, fetched: Vec<String>) {
-        fn push(list: &mut Vec<String>, item: &str) {
-            let item = item.trim();
-            if !item.is_empty() && !list.iter().any(|m| m == item) {
-                list.push(item.to_string());
+    /// 2. 上游这次没给的旧项**清掉**（2026-12 用户要求：留在清单里只是死名字，
+    ///    选它必报 HTTP 400 / 404）；
+    /// 3. 去重、去空白；
+    /// 4. 当前选中的模型**不**强行留在清单里——`model` 字段本身不动（刷新只改
+    ///    清单），界面会把它单独补成「当前值，不在清单里」的一项。
+    pub fn replace_models(&mut self, fetched: Vec<String>) {
+        let mut next: Vec<String> = Vec::new();
+        for model in fetched {
+            let model = model.trim();
+            if !model.is_empty() && !next.iter().any(|m| m == model) {
+                next.push(model.to_string());
             }
         }
-        let mut merged: Vec<String> = Vec::new();
-        for model in fetched {
-            push(&mut merged, &model);
-        }
-        for old in std::mem::take(&mut self.models) {
-            push(&mut merged, &old);
-        }
-        let current = self.model.clone();
-        push(&mut merged, &current);
-        self.models = merged;
+        self.models = next;
     }
 
     /// 配置名 + 当前模型的可读描述（事件 / 工具 / 日志共用一种写法）。
@@ -363,40 +357,25 @@ model = "m"
         assert!(profile.lists_model());
     }
 
-    /// 拉取结果合并：上游顺序在前、手填项保留、当前项兜底。
+    /// 刷新清单 = 用上游结果替换：旧项清掉、上游顺序保留、当前模型字段不动。
     #[test]
-    fn merge_models_keeps_fetched_order_current_and_manual() {
-        let mut profile = ApiProfile::new("a", "openai", "current");
-        profile.models = vec!["manual".into(), "current".into()];
-        profile.merge_models(vec!["up-1".into(), "up-2".into(), "manual".into()]);
+    fn replace_models_drops_stale_entries_but_keeps_selected_model() {
+        let mut profile = ApiProfile::new("a", "openai", "stale-current");
+        profile.models = vec!["manual".into(), "stale-current".into()];
+        profile.replace_models(vec!["up-1".into(), "up-2".into()]);
         assert_eq!(
             profile.models,
-            vec![
-                "up-1".to_string(),
-                "up-2".to_string(),
-                "manual".to_string(),
-                "current".to_string(),
-            ],
-            "上游顺序在前、手填项保留、当前项（上游没给）补在末尾"
+            vec!["up-1".to_string(), "up-2".to_string()],
+            "上游没给的旧项（含当前项）不进清单；当前值由 model 字段承载"
         );
-    }
-
-    /// 上游返回里没有当前模型时，它也必须留下（不能因为刷新就丢掉配置）。
-    #[test]
-    fn merge_models_keeps_current_when_upstream_drops_it() {
-        let mut profile = ApiProfile::new("a", "openai", "in-use");
-        profile.merge_models(vec!["other".into()]);
-        assert_eq!(
-            profile.models,
-            vec!["other".to_string(), "in-use".to_string()]
-        );
+        assert_eq!(profile.model, "stale-current", "刷新只改清单，不改当前模型");
     }
 
     /// 上游重复项只留一次，空串丢掉。
     #[test]
-    fn merge_models_dedupes_upstream_noise() {
+    fn replace_models_dedupes_upstream_noise() {
         let mut profile = ApiProfile::new("a", "openai", "");
-        profile.merge_models(vec!["x".into(), "x".into(), " y ".into(), "".into()]);
+        profile.replace_models(vec!["x".into(), "x".into(), " y ".into(), "".into()]);
         assert_eq!(profile.models, vec!["x".to_string(), "y".to_string()]);
     }
 

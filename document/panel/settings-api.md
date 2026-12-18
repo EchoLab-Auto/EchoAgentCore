@@ -3,7 +3,7 @@ prodoc: true
 id: settings-api
 title: "设置 · API"
 x: 1248
-y: 4872
+y: 5040
 ---
 
 # 设置 · API
@@ -90,7 +90,7 @@ y: 4872
 | `QueryApiBalance` | 余额查询 + 快照落盘 |
 | `QueryApiMetrics` | 余额/用量时间序列，回 `ApiMetrics` |
 | `QueryApiChannels` | 供应商通道能力表（无载荷），回 `ApiChannels`；进设置页与连接建立时各发一次，老 Core 不回则该事件缺席（面板降级见下） |
-| `RefreshApiModels` | 刷新某条供应商配置的**可用模型清单**（`name` 空 = 默认配置），回 `ApiModels`；只改清单，不改当前模型、不重建 provider |
+| `RefreshApiModels` | 刷新某条供应商配置的**可用模型清单**（`name` 空 = 默认配置），回 `ApiModels`；**用上游结果替换清单**（上游已不提供的旧项清掉），只改清单，不改当前模型、不重建 provider。面板在进入设置页与保存配置后各自动发一次 |
 
 `SwitchApi` 保留协议但 UI 不再暴露（persona 级选用取代全局激活）。
 
@@ -101,7 +101,7 @@ y: 4872
 | 字段 | 含义 |
 | --- | --- |
 | `provider` / `base_url` / `api_key` / `proxy_mode` / `thinking` / `reasoning_effort` | 这条通道的接入方式与策略 |
-| `models` | **可用模型清单**（`RefreshApiModels` 拉取或手填；空 = 还没拉过） |
+| `models` | **可用模型清单**（`RefreshApiModels` 拉取，或当前手填模型保存时自动入清单；空 = 还没拉过；刷新按上游结果整体替换） |
 | `model` | 这一家**当前选中**的模型 |
 
 顶层默认配置（`[agent]` 那一段）同理：它多了 `[agent].models`（同一语义，只是

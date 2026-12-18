@@ -812,21 +812,17 @@ impl Agent {
             let mut cfg = self.model.config.write().await;
             if target.is_empty() {
                 // 顶层默认：清单存在 `[agent].models`（与 `ApiProfile::models`
-                // 同义，只是这条配置没有名字）。
-                let mut merged = cfg.models.clone();
+                // 同义，只是这条配置没有名字）。与 `record_models` 同规则：
+                // 用上游结果**替换**（上游已不提供的旧项清掉），`model` 字段不动。
+                let mut replaced: Vec<String> = Vec::new();
                 for model in &fetched {
                     let model = model.trim();
-                    if !model.is_empty() && !merged.iter().any(|m| m == model) {
-                        merged.push(model.to_string());
+                    if !model.is_empty() && !replaced.iter().any(|m| m == model) {
+                        replaced.push(model.to_string());
                     }
                 }
-                // 当前模型也要在清单里，否则下拉会显示成空（像配置丢了）。
-                let current = cfg.model.trim().to_string();
-                if !current.is_empty() && !merged.iter().any(|m| m == &current) {
-                    merged.push(current);
-                }
-                cfg.models = merged.clone();
-                (merged, cfg.clone())
+                cfg.models = replaced.clone();
+                (replaced, cfg.clone())
             } else {
                 let crate::config::AgentConfig {
                     api_profiles,

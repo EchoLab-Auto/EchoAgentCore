@@ -338,8 +338,9 @@ pub fn validate_profile_name(name: &str) -> Result<(), String> {
 /// provider / base_url / key，也不该因为"没传模型"而把当前模型清掉。
 /// 把两件事塞进同一个入口，迟早会有人写错其中一半。
 ///
-/// 规则：合并进清单（[`ApiProfile::merge_models`]）——上游新项进、上游已下
-/// 线的项出、用户手填过的项**留着**（它们可能是私有部署的型号，上游不认识）。
+/// 规则：**替换**清单（[`ApiProfile::replace_models`]）——以上游这次返回的为准，
+/// 上游已下线的旧项清掉（2026-12 用户要求：旧名字留在清单里只会让人选到之后
+/// 报 HTTP 400 / 404）。当前选中的模型字段不动，界面会把它单独标成「不在清单里」。
 pub fn record_models(
     state: &mut PoolState<'_>,
     name: &str,
@@ -347,7 +348,7 @@ pub fn record_models(
 ) -> Option<Vec<PoolEffect>> {
     let (name, _) = parse_ref(name);
     let profile = state.profiles.iter_mut().find(|p| p.name == name)?;
-    profile.merge_models(models);
+    profile.replace_models(models);
     Some(vec![
         PoolEffect::Persist,
         PoolEffect::BroadcastApiConfig,
@@ -497,7 +498,35 @@ mod tests {
         assert!(effects.contains(&PoolEffect::Persist));
         assert_eq!(profiles[0].model, "k3", "刷新清单不得改变当前模型");
         assert_eq!(profiles[0].api_key, "sk-secret", "更不得动密钥");
-        assert_eq!(profiles[0].models.len(), 2, "上游新项已合并");
+        assert_eq!(profiles[0].models.len(), 2, "上游新项已写入");
+    }
+
+    /// 刷新是**替换**：上游这次没给的旧项必须清掉（2026-12 用户要求）。
+    #[test]
+    fn record_models_drops_stale_entries() {
+        let mut profiles = vec![ApiProfile {
+            name: "opencode go".into(),
+            provider: "opencode-go".into(),
+            model: "deepseek-v4.1-flash".into(),
+            models: vec!["deepseek-flash".into(), "deepseek-v4.1-flash".into()],
+            ..Default::default()
+        }];
+        let mut active = String::new();
+        record_models(
+            &mut state(&mut profiles, &mut active),
+            "opencode go",
+            vec!["deepseek-v4.1-flash".into()],
+        )
+        .expect("命中");
+        assert_eq!(
+            profiles[0].models,
+            vec!["deepseek-v4.1-flash".to_string()],
+            "上游已不提供的 deepseek-flash 不得留在清单里"
+        );
+        assert_eq!(
+            profiles[0].model, "deepseek-v4.1-flash",
+            "当前模型字段不因刷新改变"
+        );
     }
 
     /// 未知名字回 `None`（宿主据此回 not found 且**不落盘**）。
