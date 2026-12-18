@@ -1594,31 +1594,10 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                     ),
                 ));
                 t.set_package("workspace", agent_module_host::WORKSPACE_MODULE_ID);
-                // ProDoc 文档群检查（prodoc 模块）：同一种代理形态——工具在宿主
-                // 注册表里，检查逻辑在模块（`ProDocCheck` 命令）。不注册的话
-                // 「模型能不能查文档图」就取决于有没有人记得加这一段，
-                // 而模块本身已经挂上了。
-                t.register(std::sync::Arc::new(
-                    agent_module_loop::agent::prodoc_tool::ProDocCheckTool::new(
-                        shared_module_host.clone(),
-                    ),
-                ));
-                // 文档清单 / 定位链接（同一模块的另一条命令）：agent 要"给出
-                // 一个点一下就跳到文档图某个节点的入口"，就得有人替它拼 href
-                // 并校验那篇文档真的存在——这两件事都不能交给模型的记忆。
-                t.register(std::sync::Arc::new(
-                    agent_module_loop::agent::prodoc_tool::ProDocDocsTool::new(
-                        shared_module_host.clone(),
-                    ),
-                ));
-                t.set_package(
-                    agent_module_loop::agent::prodoc_tool::DOCS_TOOL_NAME,
-                    agent_module_prodoc::MODULE_ID,
-                );
-                t.set_package(
-                    agent_module_loop::agent::prodoc_tool::TOOL_NAME,
-                    agent_module_prodoc::MODULE_ID,
-                );
+                // ProDoc 的两个工具（prodoc_check / prodoc_docs）**不在这里注册**：
+                // 它们经 `echo-agent.mcp` 的 `prodoc` server 接入（modules.toml 的
+                // [[module.config.servers]]），模型看到的名字是
+                // mcp__prodoc__prodoc_check / mcp__prodoc__prodoc_docs。
                 // 技能正文按需读取（2026-11 用量修复）：长技能不再全文内联进
                 // 系统提示（那会被每一步重发），提示里只留索引 + 开头预览，
                 // 完整正文由 `read_skill` 在此按需取。

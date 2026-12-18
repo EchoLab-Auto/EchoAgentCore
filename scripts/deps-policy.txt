@@ -68,7 +68,7 @@ modules/agent-module-federation              echo-defs echo-context echo-module 
 # loop 不再依赖 proxy / self-update / sanitize 的生产面：模块宿主（含 `proxied`
 # 配置回灌、模块清单、事件回流）已搬去 `agent-module-host`。sanitize 只剩
 # dev-dependency（测试里的 `RegistryRedactor`）。
-modules/agent-module-loop                    agent-module-host echo-config echo-context echo-defs echo-module echo-module-api agent-module-federation agent-module-management agent-module-provider-llm agent-module-sanitize agent-module-session agent-module-shell agent-module-skills agent-module-subagent agent-module-tools agent-module-transcript agent-module-workspace echo-session echo-test-utils echo-module-host agent-module-prodoc
+modules/agent-module-loop                    agent-module-host echo-config echo-context echo-defs echo-module echo-module-api agent-module-federation agent-module-management agent-module-provider-llm agent-module-sanitize agent-module-session agent-module-shell agent-module-skills agent-module-subagent agent-module-tools agent-module-transcript agent-module-workspace echo-session echo-test-utils echo-module-host
 modules/agent-module-session                 echo-context echo-defs echo-module agent-module-management echo-session
 modules/agent-module-sanitize                echo-context echo-defs echo-module
 modules/agent-module-transcript              echo-context echo-defs echo-module agent-module-management echo-session

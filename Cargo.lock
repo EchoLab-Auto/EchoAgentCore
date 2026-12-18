@@ -108,7 +108,6 @@ dependencies = [
  "agent-module-federation",
  "agent-module-host",
  "agent-module-management",
- "agent-module-prodoc",
  "agent-module-provider-llm",
  "agent-module-sanitize",
  "agent-module-session",
@@ -202,7 +201,7 @@ dependencies = [
 [[package]]
 name = "agent-module-prodoc"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/agent-module-prodoc?branch=main#c9ffe37c50a48b9268ca91022bbd4a2f5722f354"
+source = "git+https://github.com/EchoLab-Auto/agent-module-prodoc?branch=main#ff031cd5cacf7eb069d5da2bd2e4a61482fe68ee"
 dependencies = [
  "echo-defs",
  "echo-module",

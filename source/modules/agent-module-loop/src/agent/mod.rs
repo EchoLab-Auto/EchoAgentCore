@@ -10,7 +10,6 @@ pub(crate) mod groups;
 mod inbound;
 mod module_reload;
 pub mod persona_hosts;
-pub mod prodoc_tool;
 pub(crate) mod prompt;
 pub mod provider_host;
 pub mod registry;

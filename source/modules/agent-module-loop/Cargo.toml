@@ -21,7 +21,6 @@ agent-module-provider-llm = { workspace = true }
 agent-module-shell = { workspace = true }
 agent-module-federation = { workspace = true }
 agent-module-session = { workspace = true }
-agent-module-prodoc = { workspace = true }
 agent-module-transcript = { workspace = true }
 agent-module-skills = { workspace = true }
 agent-module-tools = { workspace = true }
