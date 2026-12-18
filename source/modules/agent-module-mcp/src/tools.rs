@@ -138,10 +138,7 @@ impl ToolTable {
         let mut entries = Vec::new();
         // `per_server` 是 BTreeMap，迭代顺序即 server 名字典序；每个 server 内
         // 再按工具名排序。两层排序让同一份输入永远产出同一张表。
-        for (server, _) in self.per_server.iter() {
-            let Some((_, raw)) = self.per_server.get(server) else {
-                continue;
-            };
+        for (server, (_, raw)) in self.per_server.iter() {
             let mut sorted: Vec<&RawTool> = raw.iter().collect();
             sorted.sort_by(|a, b| a.name.cmp(&b.name));
             for tool in sorted {

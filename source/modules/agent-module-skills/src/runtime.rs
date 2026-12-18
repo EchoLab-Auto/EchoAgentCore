@@ -95,12 +95,6 @@ impl SkillsRuntime {
         Ok(())
     }
 
-    /// 撤销登记后让表生效。
-    pub fn unregister_and_reload(self: &Arc<Self>, owner: &str) {
-        echo_defs::skill::SkillRegistrar::unregister(self.as_ref(), owner);
-        self.reload_now("unregister");
-    }
-
     /// 重载：文件层重新发现 + 模块贡献层重新拉取 + 主动登记层合并。
     ///
     /// 返回 `true` = 注册表确实变了（调用方据此决定是否广播列表刷新）。

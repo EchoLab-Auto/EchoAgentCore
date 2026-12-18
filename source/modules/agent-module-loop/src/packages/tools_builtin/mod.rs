@@ -28,8 +28,6 @@ pub use agent_module_shell::{
 pub use agent_module_tools::instance_commands::{
     InstanceCommandHandler, InstanceCommandHost as InstanceCommandHostAlias,
 };
-/// 服务表解析（工具集）：模块挂上了就有，没挂上返回 `None`。
-pub use agent_module_tools::module::standalone_tool_set as standalone_builtin_tool_set;
 /// 工具管理面命令域的宿主接缝。
 pub use agent_module_tools::tool_commands::{
     ToolsCommandHandler, ToolsCommandHost as ToolsCommandHostAlias,

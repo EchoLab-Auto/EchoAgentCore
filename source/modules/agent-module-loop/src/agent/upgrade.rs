@@ -129,14 +129,6 @@ impl WriterPauseStatus {
     pub fn writers_stopped(&self) -> bool {
         matches!(self, Self::Stopped)
     }
-
-    /// `Unsupported` 时的原因（`Stopped` 时为 `None`）。
-    pub fn unsupported_reason(&self) -> Option<&'static str> {
-        match self {
-            Self::Stopped => None,
-            Self::Unsupported { reason, .. } => Some(reason),
-        }
-    }
 }
 
 /// checked flush 的结论。

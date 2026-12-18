@@ -186,12 +186,6 @@ pub struct IncomingMessage {
     pub files: Vec<Value>,
 }
 
-/// 外部模块贡献的**技能**（SKILL.md 形态的能力包）。
-///
-/// 同样是定义层类型的别名（见 [`ToolContribution`] 的说明）。正文是权威、
-/// 其余字段只在正文缺 frontmatter 时补位——合并规则归技能模块的解析器。
-pub type SkillContribution = SkillDecl;
-
 /// 解一条贡献里的**能力声明**（工具 / 技能）。
 ///
 /// 这是"模块创建工具和技能"的唯一解码入口。`None` = 这条贡献不是能力

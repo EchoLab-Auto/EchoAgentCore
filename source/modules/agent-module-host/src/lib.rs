@@ -81,18 +81,17 @@ pub use agent_module_shell::MODULE_ID as SHELL_MODULE_ID;
 /// 同 [`WORKSPACE_MODULE_ID`]：别名，词表归模块。
 pub use agent_module_subagent::MODULE_ID as SUBAGENT_MODULE_ID;
 
-/// persona 门控**已经不再是一张模块 id 清单**——判据是 manifest 的 `kind`。
-///
-/// 历史：这里曾有 `GATED_MODULE_IDS: [&str; N]`，按模块 id 维护。它错过三轮
-/// （`adapter`→`instance` 改名漏改 → 实例模块永远不被门控；`shell` 从
-/// `tools.builtin` 拆出时 Panel 没同步 → 面板上没有 shell 开关；
-/// `session`/`transcript` 跨仓不一致 → 两个勾了不生效的假开关）。
-///
-/// 现在只有一条规则：**`kind` 定作用域**（见 [`scope::KIND_SCOPE`]）。
-/// 新增一个 `tool`/`skill` 模块不需要改任何清单；只有引入新 kind 时才要登记，
-/// 而 `core::builtin_modules` 的 `every_catalog_kind_is_classified` 会在
-/// 装配期强制这件事。
-pub use scope::persona_scoped_ids as gated_module_ids;
+// persona 门控**已经不再是一张模块 id 清单**——判据是 manifest 的 `kind`。
+//
+// 历史：这里曾有 `GATED_MODULE_IDS: [&str; N]`，按模块 id 维护。它错过三轮
+// （`adapter`→`instance` 改名漏改 → 实例模块永远不被门控；`shell` 从
+// `tools.builtin` 拆出时 Panel 没同步 → 面板上没有 shell 开关；
+// `session`/`transcript` 跨仓不一致 → 两个勾了不生效的假开关）。
+//
+// 现在只有一条规则：**`kind` 定作用域**（见 [`scope::KIND_SCOPE`]）。
+// 新增一个 `tool`/`skill` 模块不需要改任何清单；只有引入新 kind 时才要登记，
+// 而 `core::builtin_modules` 的 `every_catalog_kind_is_classified` 会在
+// 装配期强制这件事。
 
 /// LLM Provider 模块 id（名义挂载，重启生效）。
 pub const PROVIDER_LLM_MODULE_ID: &str = "echo-agent.provider.llm";
@@ -1059,15 +1058,6 @@ impl ModuleHost {
         self.registry.set_event_sink(sink);
     }
 
-    /// 把一条**模块事件**投递给订阅了它的已挂载模块（返回成功投递数）。
-    ///
-    /// 这是**模块自己发的**事件（`MountContext::emit`）的回流路径：一个模块
-    /// emit 的东西，其他订阅了同名事件的模块也能看到。宿主领域事件走
-    /// [`Self::deliver_backend_event`]。
-    pub fn deliver_module_event(&self, event: &echo_module::ModuleEvent) -> usize {
-        self.deliver_guarded(event)
-    }
-
     /// 把一条**宿主领域事件**（`BackendEvent`）转投给订阅了它的模块。
     ///
     /// ## 谁调、什么时候
@@ -1420,7 +1410,7 @@ impl ModuleHost {
             for handle in &handles {
                 for contribution in handle.contributions() {
                     if let echo_module_host::api::Contribution::Events(events) = contribution {
-                        subscriptions.extend(events.subscribe.into_iter());
+                        subscriptions.extend(events.subscribe);
                     }
                 }
             }
@@ -1568,22 +1558,6 @@ impl ModuleHost {
             .into_iter()
             .find(|d| d.id == id)
             .is_some_and(|d| d.runtime == "subprocess" && !d.builtin)
-    }
-
-    /// 停止一个外部条目（可逆）。
-    pub async fn stop_subprocess(&self, id: &str) -> Result<(), String> {
-        let control = self
-            .subprocess_control()
-            .ok_or_else(|| format!("{id}: 子进程控制面未接线"))?;
-        control.stop(id).await
-    }
-
-    /// 拉起一个已停止的外部条目。
-    pub async fn start_subprocess(&self, id: &str) -> Result<(), String> {
-        let control = self
-            .subprocess_control()
-            .ok_or_else(|| format!("{id}: 子进程控制面未接线"))?;
-        control.start(id).await
     }
 
     /// 热替换一个运行中的外部条目；握手失败不会停止旧实例。
@@ -1937,8 +1911,6 @@ mod tests {
             seen,
         })
     }
-    /// 最小 provider：作用域测试不跑模型，只要一个合法的 `LlmProvider`。
-
     // ── persona 作用域的机制（S10：对齐 `ctx.fork()`）──────────────────
 
     /// 换了令牌（= 人格重启 / 运行期重建）→ 作用域重建，适配器改绑新实例。
@@ -2483,30 +2455,6 @@ mod tests {
         assert_eq!(d.error.as_deref(), Some("boom"));
     }
 
-    /// stop / start 转发到控制面；未接线时给可读错误而不是静默 no-op。
-    #[tokio::test]
-    async fn subprocess_stop_and_start_forward_to_control() {
-        let host = ModuleHost::new();
-        register_module(
-            &host,
-            "ext.entry",
-            false,
-            echo_module::ModuleRuntime::Subprocess,
-        );
-        // 未接线：明确报错（不是"成功但什么都没做"）。
-        let err = host
-            .stop_subprocess("ext.entry")
-            .await
-            .expect_err("no control");
-        assert!(err.contains("未接线"), "{err}");
-
-        let control = MockControl::new(None, false);
-        host.set_subprocess_control(control.clone());
-        host.stop_subprocess("ext.entry").await.expect("stop ok");
-        host.start_subprocess("ext.entry").await.expect("start ok");
-        assert_eq!(control.calls(), vec!["stop:ext.entry", "start:ext.entry"]);
-    }
-
     /// 热替换走 supervisor upgrade，而不是退化成 stop/start 中断服务。
     #[tokio::test]
     async fn subprocess_upgrade_uses_hot_replacement() {
@@ -2719,7 +2667,7 @@ mod tests {
         .expect("mount ok");
 
         assert_eq!(
-            host.deliver_module_event(&echo_module::ModuleEvent::host(
+            host.deliver_guarded(&echo_module::ModuleEvent::host(
                 "tool.called",
                 serde_json::Value::Null
             )),
@@ -2901,7 +2849,7 @@ mod tests {
         let host = ModuleHost::new();
         host.set_mount_ctx(echo_module::MountContext::new());
         let seen = subscribe_probe(&host, "obs.listener", &["custom.ping"]);
-        host.deliver_module_event(&echo_module::ModuleEvent::new(
+        host.deliver_guarded(&echo_module::ModuleEvent::new(
             "obs.emitter",
             "custom.ping",
             serde_json::json!({"n": 1}),

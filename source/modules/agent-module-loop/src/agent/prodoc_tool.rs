@@ -206,9 +206,6 @@ impl Tool for ProDocDocsTool {
     }
 }
 
-/// 曝光给模型的工具名（与 `prodoc_check` 同一条注册路径）。
-pub const TOOL_NAMES: [&str; 2] = [TOOL_NAME, DOCS_TOOL_NAME];
-
 /// 把清单 / 链接回执排版成给人/模型读的文本。
 ///
 /// ## 为什么清单也要排版，而不是直接把 JSON 丢过去

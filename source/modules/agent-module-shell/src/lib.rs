@@ -175,7 +175,6 @@ mod tests {
     /// 之后工具仍然可见可调（2026-10 那类静默失效的形状）。
     #[tokio::test]
     async fn tools_are_registered_and_tagged_with_this_module() {
-        use echo_defs::capability::ToolSet as _;
         let provider = standalone_tool_set();
         let registry = provider.registry(&ShellHostCtx {
             shell: ShellHandle::new(),
@@ -203,7 +202,6 @@ mod tests {
     /// 同时看到两个等价工具，选择退化成掷骰子。
     #[tokio::test]
     async fn legacy_shell_exec_name_is_gone() {
-        use echo_defs::capability::ToolSet as _;
         let registry = standalone_tool_set().registry(&ShellHostCtx {
             shell: ShellHandle::new(),
             guard: None,

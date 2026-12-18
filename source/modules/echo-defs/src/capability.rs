@@ -15,7 +15,6 @@
 //! - [`ToolDecl`]：工具的元数据（名字 / 说明 / 参数 schema / 包标签 / 超时 / 可见输出）；
 //! - [`SkillDecl`]：技能正文 + 兜底名；
 //! - [`CapabilityDecl`]：两者之一，跨进程交换的载荷单位；
-//! - [`CapabilityRegistrar`]：同进程的登记接缝（`owner` 整体替换 + 撤销）；
 //! - [`CAPABILITY_KIND`]：进程外模块一个贡献装全部能力的分类名。
 //!
 //! ## 只统一"声明"，不统一"执行"
@@ -49,7 +48,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::registry::ToolRegistry;
-use crate::tool::Tool;
 
 /// 统一能力分类：一个 `Contribution::Custom` 装该模块的**全部**能力。
 ///
@@ -81,16 +79,14 @@ pub fn deprecated_kind_hint(kind: &str) -> Option<&'static str> {
              请把该模块升级到 `echo-agent.capability`（一个贡献装全部能力）。",
         ),
         _ => None,
-    }
-}
+    }}
 
 /// 工具展示分类的缺省值（面板「模块」分组）。
 ///
 /// 与历史 `ToolContribution` 的缺省一致：外部模块的工具默认归「模块」，
 /// 内置工具自己声明 `builtin`。
 fn default_category() -> String {
-    "module".to_string()
-}
+    "module".to_string()}
 
 /// 一条工具声明：模型看得到、面板管得住的那部分元数据。
 ///
@@ -117,8 +113,7 @@ pub struct ToolDecl {
     pub timeout_hint_secs: Option<u64>,
     #[serde(default)]
     /// 成功调用是否即产生**平台可见输出**（抑制「临时等待回复」用）。
-    pub visible_reply: bool,
-}
+    pub visible_reply: bool,}
 
 impl ToolDecl {
     /// 只给名字与说明的最小声明（参数 schema 为空）。
@@ -150,36 +145,6 @@ impl ToolDecl {
     pub fn with_timeout_hint(mut self, seconds: u64) -> Self {
         self.timeout_hint_secs = Some(seconds);
         self
-    }
-
-    /// 标记「成功即产生平台可见输出」。
-    pub fn with_visible_reply(mut self) -> Self {
-        self.visible_reply = true;
-        self
-    }
-
-    /// 换个展示分类。
-    pub fn with_category(mut self, category: impl Into<String>) -> Self {
-        self.category = category.into();
-        self
-    }
-
-    /// 从 `impl Tool` 的元数据生成声明（同进程模块把 trait 对象交给宿主时的
-    /// 伴生声明）。
-    ///
-    /// 参数 schema 由调用方给（`Tool::parameters` 需要 `&self`，但 trait 对象
-    /// 已经能自己回答——这里留参数是为了让 `Arc<dyn Tool>` 的调用点少一次
-    /// 反向查询）。
-    pub fn of_tool(tool: &dyn Tool, parameters: Value) -> Self {
-        Self {
-            name: tool.name().to_string(),
-            description: tool.description().to_string(),
-            parameters,
-            category: tool.category().to_string(),
-            package: None,
-            timeout_hint_secs: None,
-            visible_reply: tool.produces_visible_output(),
-        }
     }
 }
 
@@ -213,8 +178,7 @@ pub struct SkillDecl {
     /// 所属包 id（包级门控按它聚合技能）。
     pub package: Option<String>,
     /// **SKILL.md 全文**（含可选 frontmatter）。
-    pub body: String,
-}
+    pub body: String,}
 
 impl SkillDecl {
     /// 正文 + 兜底名（其余镜像字段取缺省）。
@@ -241,25 +205,9 @@ impl SkillDecl {
         self
     }
 
-    /// 补触发词。
-    pub fn with_keywords<I, S>(mut self, keywords: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.keywords = keywords.into_iter().map(Into::into).collect();
-        self
-    }
-
     /// 打上包标签。
     pub fn with_package(mut self, package: impl Into<String>) -> Self {
         self.package = Some(package.into());
-        self
-    }
-
-    /// 面板分组标签。
-    pub fn with_category(mut self, category: impl Into<String>) -> Self {
-        self.category = category.into();
         self
     }
 
@@ -273,8 +221,7 @@ impl SkillDecl {
     pub fn system(mut self) -> Self {
         self.system = true;
         self
-    }
-}
+    }}
 
 /// 一条能力声明（跨进程交换的单位，可序列化）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -283,122 +230,13 @@ pub enum CapabilityDecl {
     /// 工具声明。
     Tool(ToolDecl),
     /// 技能声明。
-    Skill(SkillDecl),
-}
-
-/// 一次登记的载荷单位。
-///
-/// 与 [`CapabilityDecl`] 的差别只在一处：[`Capability::Implemented`] 带执行体，
-/// 因此**不可序列化**、只在同进程有效。进程外模块用 `Declared`（执行由它按
-/// 名字承接）；内置模块想交一个自足的工具就交 `Implemented`。
-#[derive(Clone)]
-pub enum Capability {
-    /// 只有声明；执行由模块按 `name` 承接（跨进程 / 实例寻址）。
-    Declared(CapabilityDecl),
-    /// 声明与执行一并交出（同进程内置模块）。
-    Implemented(Arc<dyn Tool>),
-}
-
-impl Capability {
-    /// 声明型工具。
-    pub fn tool(decl: ToolDecl) -> Self {
-        Self::Declared(CapabilityDecl::Tool(decl))
-    }
-
-    /// 声明型技能。
-    pub fn skill(decl: SkillDecl) -> Self {
-        Self::Declared(CapabilityDecl::Skill(decl))
-    }
-
-    /// 实现型工具（同进程）。
-    pub fn implemented<T: Tool + 'static>(tool: T) -> Self {
-        Self::Implemented(Arc::new(tool))
-    }
-
-    /// 实现型工具（已有 `Arc`）。
-    pub fn implemented_arc(tool: Arc<dyn Tool>) -> Self {
-        Self::Implemented(tool)
-    }
-
-    /// 名字：工具名 / 技能兜底名（日志与面板展示用）。
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Declared(CapabilityDecl::Tool(decl)) => &decl.name,
-            Self::Declared(CapabilityDecl::Skill(decl)) => &decl.name,
-            Self::Implemented(tool) => tool.name(),
-        }
-    }
-
-    /// 纯声明视图（`Implemented` 生成伴生声明；技能原样返回）。
-    ///
-    /// 消费侧（面板 / 门控 / 工具表）只读声明，这个视图让它们不必分支。
-    /// 实现型工具的 `parameters` 由 trait 自己回答。
-    pub fn as_decl(&self) -> CapabilityDecl {
-        match self {
-            Self::Declared(decl) => decl.clone(),
-            Self::Implemented(tool) => {
-                CapabilityDecl::Tool(ToolDecl::of_tool(tool.as_ref(), tool.parameters()))
-            }
-        }
-    }
-}
-
-impl std::fmt::Debug for Capability {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Declared(decl) => f.debug_tuple("Declared").field(decl).finish(),
-            Self::Implemented(tool) => f
-                .debug_struct("Implemented")
-                .field("name", &tool.name())
-                .finish(),
-        }
-    }
-}
-
-/// 能力登记接缝：模块在自己的 `mount` 里把能力交出去。
-///
-/// ## 为什么是"推"而不是"拉"
-///
-/// 拉模型的后果是明确的：宿主得持有一张"谁提供什么"的清单，清单不看挂载
-/// 状态，于是**模块被禁用、能力还在**——提示词里教着一个本部署没有的工具。
-/// 推模型下没挂载就没有能力，卸载时 [`CapabilityRegistrar::unregister`] 撤销，
-/// 归属与生存期都由模块说话。
-///
-/// ## 替换语义
-///
-/// [`CapabilityRegistrar::register`] 按 `owner` **整体替换**：模块重启后上报
-/// 的是它当前的完整能力集，上一轮有、这一轮没有的必须消失——追加会让已下线
-/// 的工具永远留在工具表里。
-///
-/// ## 键名为什么在定义层
-///
-/// 提供方是能力聚合模块（技能 / 工具目录），消费方是任意能力型模块。键与
-/// trait 同住定义层，两侧只引用 [`CAPABILITY_REGISTRAR`]，谁都不写第二份字面
-/// 量——键名漂移的表现是"注册静默失效"，只有一份才防得住。
-pub trait CapabilityRegistrar: Send + Sync {
-    /// 用 `owner`（模块 id）**整体替换**它贡献的能力集。
-    ///
-    /// 解析 / 装配失败的条目跳过并记 warn（一个坏声明不该让整批消失），
-    /// 只有"整体不可用"才返回 `Err`。
-    fn register(&self, owner: &str, capabilities: &[Capability]) -> Result<(), String>;
-
-    /// 撤销某个 `owner` 的全部能力（模块卸载 / 被禁用时由 disposer 调用）。
-    ///
-    /// 不存在的 `owner` 是空操作——卸载路径可以无脑调用。
-    fn unregister(&self, owner: &str);
-}
-
-/// 服务键：能力登记接缝（提供方 = 能力聚合模块，消费方 = 任意能力型模块）。
-///
-/// 与 [`CapabilityRegistrar`] 同住定义层：两侧都引用这一个常量。
-pub static CAPABILITY_REGISTRAR: ServiceKey<Arc<dyn CapabilityRegistrar>> =
-    ServiceKey::new("echo-agent.host.capability_registrar");
+    Skill(SkillDecl),}
 
 // ── 进程内工具集：同一套"交出来"的纪律 ──────────────────────────────────
 
 /// 进程内工具集：端口进，配好的工具箱出。
 ///
-/// ## 为什么还需要它（已经有了 registrar）
+/// ## 为什么需要它
 ///
 /// 进程外模块的工具执行在**它自己的进程**里，宿主只需要一份声明（按名字
 /// `invoke` 就行）。进程内模块不一样：工具的执行体就在同一地址空间，宿主必须
@@ -413,26 +251,24 @@ pub static CAPABILITY_REGISTRAR: ServiceKey<Arc<dyn CapabilityRegistrar>> =
 ///
 /// | 进程内模块交出 | 形态 | 谁调用 |
 /// | --- | --- | --- |
-/// | 技能正文 | 数据（`SkillDecl`） | registrar 立即收下 |
+/// | 技能正文 | 数据（`SkillDecl`） | 随 `Register` 上报，宿主按 owner 收下 |
 /// | 工具集 | 契约（`ToolSet<Ctx>`） | 宿主人格装配时 `registry(&cx)` |
 ///
-/// 两者都在**模块的 `mount`** 里交出去，都由 `owner` 归属、都随卸载撤销——
-/// 这是"统一"的实际含义。形状不同是因为一个能立刻收下、一个必须等到有端口。
+/// 两者都由 `owner` 归属、都随卸载撤销——这是"统一"的实际含义。形状不同
+/// 是因为一个能立刻收下、一个必须等到有端口。
 pub trait ToolSet<Ctx>: Send + Sync {
     /// 用宿主递来的端口造一份工具注册表。
     ///
     /// 实现方**自己**给工具打包标签（`ToolRegistry::set_package`）：哪些工具
     /// 属于这个包是模块的知识，宿主不该持清单。
-    fn registry(&self, cx: &Ctx) -> ToolRegistry;
-}
+    fn registry(&self, cx: &Ctx) -> ToolRegistry;}
 
 /// 工具集的服务键。`name` 用完整键名（约定 `echo-agent.toolset.<短名>`）。
 ///
 /// 键必须由**模块和宿主编译期共享的同一个常量**生成，所以 `name` 是
 /// `&'static str`：接口名属于静态契约，不属于运行期数据。
 pub fn tool_set_key<Ctx>(name: &'static str) -> ServiceKey<Arc<dyn ToolSet<Ctx>>> {
-    ServiceKey::new(name)
-}
+    ServiceKey::new(name)}
 
 /// 登记一份工具集（模块 `mount` 里一行）。
 ///
@@ -451,8 +287,7 @@ where
         &tool_set_key::<Ctx>(name),
         Arc::new(T::default()) as Arc<dyn ToolSet<Ctx>>,
     )
-    .map_err(|error| error.to_string())
-}
+    .map_err(|error| error.to_string())}
 
 /// 解析一份工具集；`None` = 模块未挂载（禁用了 / 还没挂上）。
 ///
@@ -462,8 +297,7 @@ pub fn resolve_tool_set<Ctx: 'static>(
     ctx: &echo_context::Ctx,
     name: &'static str,
 ) -> Option<Arc<dyn ToolSet<Ctx>>> {
-    ctx.service(&tool_set_key::<Ctx>(name))
-}
+    ctx.service(&tool_set_key::<Ctx>(name))}
 
 /// `Custom.payload` 的键：能力数组。
 pub const PAYLOAD_CAPABILITIES: &str = "capabilities";
@@ -473,8 +307,7 @@ pub const PAYLOAD_CAPABILITIES: &str = "capabilities";
 /// 包一层 `{"capabilities": [...]}` 而不是裸数组：协议要能加字段（将来加
 /// 版本号、来源标签）而不破坏旧解析。
 pub fn encode(decls: &[CapabilityDecl]) -> Value {
-    serde_json::json!({ PAYLOAD_CAPABILITIES: decls })
-}
+    serde_json::json!({ PAYLOAD_CAPABILITIES: decls })}
 
 /// 解一条 [`CAPABILITY_KIND`] 载荷。
 ///
@@ -499,8 +332,7 @@ pub fn decode(payload: &Value) -> Result<Vec<CapabilityDecl>, String> {
                 format!("能力声明不合法（{error}）：{}", truncate(&item))
             })
         })
-        .collect()
-}
+        .collect()}
 
 /// 错误信息里引用载荷时的截断（避免把整个 schema 塞进日志）。
 fn truncate(value: &Value) -> String {
@@ -509,8 +341,7 @@ fn truncate(value: &Value) -> String {
     if text.chars().count() > 160 {
         out.push('…');
     }
-    out
-}
+    out}
 
 impl CapabilityDecl {
     /// 工具视图（不是工具就是 `None`）。
@@ -519,18 +350,8 @@ impl CapabilityDecl {
             Self::Tool(decl) => Some(decl),
             Self::Skill(_) => None,
         }
-    }
+    }}
 
-    /// 技能视图（不是技能就是 `None`）。
-    pub fn as_skill(&self) -> Option<&SkillDecl> {
-        match self {
-            Self::Skill(decl) => Some(decl),
-            Self::Tool(_) => None,
-        }
-    }
-}
-
-#[cfg(test)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,45 +448,5 @@ mod tests {
     fn unknown_capability_tag_is_an_error() {
         let payload = serde_json::json!({"capabilities": [{"capability": "sill"}]});
         assert!(decode(&payload).is_err());
-    }
-
-    /// 实现型工具的伴生声明与 trait 自己的回答一致（消费侧只读声明）。
-    #[test]
-    fn implemented_tool_exposes_its_own_declaration() {
-        use crate::tool::{ToolError, ToolResult};
-        use async_trait::async_trait;
-
-        struct Echo;
-        #[async_trait]
-        impl Tool for Echo {
-            fn name(&self) -> &str {
-                "echo"
-            }
-            fn description(&self) -> &str {
-                "回显"
-            }
-            fn parameters(&self) -> Value {
-                serde_json::json!({"type": "object", "properties": {"t": {"type": "string"}}})
-            }
-            fn produces_visible_output(&self) -> bool {
-                true
-            }
-            async fn execute(&self, _arguments: Value) -> Result<String, ToolError> {
-                Ok(String::new())
-            }
-            async fn execute_rich(&self, _arguments: Value) -> Result<ToolResult, ToolError> {
-                Ok(ToolResult::text(String::new()))
-            }
-        }
-
-        let capability = Capability::implemented(Echo);
-        assert_eq!(capability.name(), "echo");
-        let CapabilityDecl::Tool(decl) = capability.as_decl() else {
-            panic!("实现型工具必须给出工具声明");
-        };
-        assert_eq!(decl.name, "echo");
-        assert_eq!(decl.description, "回显");
-        assert!(decl.visible_reply);
-        assert_eq!(decl.parameters["properties"]["t"]["type"], "string");
     }
 }

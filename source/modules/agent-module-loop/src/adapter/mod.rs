@@ -10,9 +10,7 @@ pub use contract::{
     capability_contribution, decls_from_custom, IncomingMessage, InstanceCapabilities,
     InstanceContribution, CAPABILITY_KIND,
 };
-pub use echo_defs::capability::{
-    Capability, CapabilityDecl, CapabilityRegistrar, SkillDecl, ToolDecl, CAPABILITY_REGISTRAR,
-};
+pub use echo_defs::capability::{CapabilityDecl, SkillDecl, ToolDecl};
 pub use echo_module_host::api::Contribution;
 pub use instance::{
     message_to_incoming, CoreApiService, InstanceStateChange, InstanceUiStateChange,

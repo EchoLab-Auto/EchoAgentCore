@@ -63,7 +63,7 @@ impl Host {
 
     async fn send(&mut self, message: &HostToModule) {
         let body = serde_json::to_vec(message).expect("帧体序列化");
-        let mut stdin = self.child.stdin.as_mut().expect("stdin");
+        let stdin = self.child.stdin.as_mut().expect("stdin");
         stdin
             .write_all(&(body.len() as u32).to_le_bytes())
             .await

@@ -32,7 +32,6 @@
 //! 旧路径一律保留（都是再导出，不是拷贝）：
 //! - `agent_module_management::protocol::{command, event, bridge, ts_bindings, …}`
 //! - `agent_module_federation::{FederationPeerInfo, FederatedNodeInfo, FederationLinkState}`
-//! - `echo_protocol::module::MODULE_ID`（协议模块 id）
 
 pub mod api_channels;
 pub mod command;
@@ -69,11 +68,6 @@ pub const PROTOCOL_MODULE_ID: &str = "echo-agent.kernel.protocol";
 
 /// 协议模块的声明（**单一真值**：身份），由组合根解析成 manifest。
 pub const PROTOCOL_MANIFEST_TOML: &str = include_str!("../module.protocol.toml");
-
-/// 兼容别名：旧 facade 的 `echo_protocol::module::MODULE_ID`。
-pub mod module {
-    pub const MODULE_ID: &str = super::PROTOCOL_MODULE_ID;
-}
 
 #[cfg(test)]
 #[path = "ratchet.rs"]

@@ -72,7 +72,6 @@ mod packages;
 // ── 包（模块）实现的兼容 re-export：公开路径保持重组前原样，避免破坏
 //    core 组合根与既有引用（`echo_agent::subagent::…` 等）。──
 pub use agent_module_skills as skill;
-pub use agent_module_skills::install as skill_install;
 pub use agent_module_subagent as subagent;
 pub use agent_module_workspace as workspace;
 pub use packages::federation;

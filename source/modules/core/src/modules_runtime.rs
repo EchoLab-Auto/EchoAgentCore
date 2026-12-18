@@ -263,7 +263,6 @@ pub async fn start_with_specs_and_secrets(
     }
     // 启动失败原因回填到静态条目：模块清单里能直接看到「为什么没起来」。
     // 只认静态条目 id——动态实例（平台实例）的失败另有实例状态通道上报。
-    let mut entries = entries;
     for entry in &mut entries {
         if let Some((_, error)) = snapshot.errors.iter().find(|(id, _)| id == &entry.id) {
             entry.error = Some(error.clone());

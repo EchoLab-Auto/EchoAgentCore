@@ -261,11 +261,6 @@ impl SkillRegistry {
         self.contributed.keys().cloned().collect()
     }
 
-    /// 某个 `owner` 贡献了多少个技能。
-    pub fn contributed_count(&self, owner: &str) -> usize {
-        self.contributed.get(owner).map(Vec::len).unwrap_or(0)
-    }
-
     pub fn get(&self, name: &str) -> Option<&Skill> {
         self.skills.get(name)
     }

@@ -6617,12 +6617,14 @@ async fn api_config_events_use_global_pool_not_persona_effective() {
 /// `ConfigStore`），走不到"读盘 → 还原"这一路；而这条路才是生产路径。
 #[test]
 fn resolve_global_api_restores_store_defaults_when_no_active_profile() {
-    let mut cfg = crate::config::AgentConfig::default();
     // persona 改写过的值（`apply_persona_api` 之后本 agent 的形态）。
-    cfg.provider = "deepseek".into();
-    cfg.model = "deepseek-v4-flash".into();
-    cfg.base_url = "https://api.deepseek.com/anthropic".into();
-    cfg.active_api = "kimi".into(); // persona 之外，本 agent 快照里的旧值
+    let cfg = crate::config::AgentConfig {
+        provider: "deepseek".into(),
+        model: "deepseek-v4-flash".into(),
+        base_url: "https://api.deepseek.com/anthropic".into(),
+        active_api: "kimi".into(), // persona 之外，本 agent 快照里的旧值
+        ..Default::default()
+    };
     let pool = crate::api_pool::PoolSnapshot {
         profiles: vec![crate::config::ApiProfile::new("kimi", "openai", "k3")],
         // 全局"未指定 profile"：生效值必须回落顶层默认，而不是 persona 值。
@@ -6642,10 +6644,12 @@ fn resolve_global_api_restores_store_defaults_when_no_active_profile() {
 /// 全局激活项命中 profile 时，三件套一律取该 profile（不残留 persona 值）。
 #[test]
 fn resolve_global_api_prefers_global_active_profile() {
-    let mut cfg = crate::config::AgentConfig::default();
-    cfg.provider = "deepseek".into();
-    cfg.model = "deepseek-v4-flash".into();
-    cfg.base_url = "https://api.deepseek.com/anthropic".into();
+    let cfg = crate::config::AgentConfig {
+        provider: "deepseek".into(),
+        model: "deepseek-v4-flash".into(),
+        base_url: "https://api.deepseek.com/anthropic".into(),
+        ..Default::default()
+    };
     let mut kimi = crate::config::ApiProfile::new("kimi", "openai", "k3");
     kimi.base_url = "http://kimi.test".into();
     let pool = crate::api_pool::PoolSnapshot {

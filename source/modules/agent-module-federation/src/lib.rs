@@ -22,7 +22,6 @@ pub mod remote_tool;
 pub mod router;
 
 pub use admin::{Emit as FederationEmit, FederationAdminHost};
-pub use commands::COMMANDS as FEDERATION_COMMANDS;
 pub use connection::{decode_invite, encode_invite, generate_token, InvitePayload, INVITE_SCHEME};
 /// 工具定义（握手能力通告的载荷形状；与工具层同一词汇，不另造 wire 类型）。
 pub use echo_defs::tool::ToolDefinition;

@@ -43,22 +43,6 @@ impl SessionHeader {
         }
     }
 
-    /// Build a subagent child header, inheriting lineage from `parent`.
-    pub fn child_of(id: impl Into<String>, parent: &SessionHeader) -> Self {
-        Self {
-            id: id.into(),
-            created_at: chrono::Utc::now().timestamp_millis(),
-            parent_session: Some(parent.id.clone()),
-            seed_length: None,
-            origin: Some("subagent".into()),
-            delegation_depth: parent.delegation_depth + 1,
-        }
-    }
-
-    /// Whether this header records any lineage (forked/resumed).
-    pub fn has_lineage(&self) -> bool {
-        self.parent_session.is_some() || self.seed_length.is_some()
-    }
 }
 
 #[cfg(test)]
@@ -68,23 +52,38 @@ mod tests {
     #[test]
     fn top_level_has_no_lineage() {
         let header = SessionHeader::top_level("qq:dm::123");
-        assert!(!header.has_lineage());
+        assert!(header.parent_session.is_none());
+        assert!(header.seed_length.is_none());
         assert_eq!(header.delegation_depth, 0);
     }
 
     #[test]
     fn child_inherits_lineage_and_increments_depth() {
         let parent = SessionHeader::top_level("parent");
-        let child = SessionHeader::child_of("child", &parent);
+        let child = SessionHeader {
+            id: "child".into(),
+            created_at: parent.created_at,
+            parent_session: Some(parent.id.clone()),
+            seed_length: None,
+            origin: Some("subagent".into()),
+            delegation_depth: parent.delegation_depth + 1,
+        };
         assert_eq!(child.parent_session.as_deref(), Some("parent"));
         assert_eq!(child.origin.as_deref(), Some("subagent"));
         assert_eq!(child.delegation_depth, 1);
-        assert!(child.has_lineage());
     }
 
     #[test]
     fn header_roundtrips_through_json() {
-        let header = SessionHeader::child_of("child", &SessionHeader::top_level("parent"));
+        let parent = SessionHeader::top_level("parent");
+        let header = SessionHeader {
+            id: "child".into(),
+            created_at: parent.created_at,
+            parent_session: Some(parent.id.clone()),
+            seed_length: None,
+            origin: Some("subagent".into()),
+            delegation_depth: 1,
+        };
         let json = serde_json::to_string(&header).unwrap();
         let back: SessionHeader = serde_json::from_str(&json).unwrap();
         assert_eq!(back, header);

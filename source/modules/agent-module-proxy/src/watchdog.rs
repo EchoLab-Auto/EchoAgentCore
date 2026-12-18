@@ -149,20 +149,17 @@ pub fn check_once(state: &Arc<ProxyState>, consecutive: u32) -> (Verdict, u32) {
     //
     // 没有成员 = 订阅没拉到（`proxy-providers` 的首次拉取失败 / 订阅地址失效）。
     // 空组下"探测失败"是必然的，此时切节点没有意义——先同步订阅。
-    match supervisor::wait_provider(&settings, config::GROUP, Duration::from_secs(1)) {
-        Ok(0) => {
-            let outcome = super::refresh_proxy(state);
-            return match outcome {
-                Ok(_) => (Verdict::Refreshed, 0),
-                Err(error) => {
-                    state.set_error(Some(error.clone()));
-                    (Verdict::Failed(error), 0)
-                }
-            };
-        }
-        // 有成员（或超时但组存在）→ 继续探测。
-        _ => {}
+    if let Ok(0) = supervisor::wait_provider(&settings, config::GROUP, Duration::from_secs(1)) {
+        let outcome = super::refresh_proxy(state);
+        return match outcome {
+            Ok(_) => (Verdict::Refreshed, 0),
+            Err(error) => {
+                state.set_error(Some(error.clone()));
+                (Verdict::Failed(error), 0)
+            }
+        };
     }
+    // 有成员（或超时但组存在）→ 继续探测。
 
     // ── 3. 当前节点还能用吗 ──
     let allowed = settings.allowed_country_codes();
@@ -295,13 +292,17 @@ mod tests {
     use crate::settings;
 
     fn state(auto_heal: bool, subscription: bool) -> Arc<ProxyState> {
-        let mut settings = settings::Settings::default();
-        settings.auto_heal = auto_heal;
-        if subscription {
-            settings.subscription_url = "https://example.com/sub".into();
-        }
-        // 用一个不存在的单元名：`supervisor::state` 回默认空状态（running=false）。
-        settings.unit_name = "echo-agent-proxy-watchdog-test-nonexistent".into();
+        let settings = settings::Settings {
+            auto_heal,
+            subscription_url: if subscription {
+                "https://example.com/sub".into()
+            } else {
+                String::new()
+            },
+            // 用一个不存在的单元名：`supervisor::state` 回默认空状态（running=false）。
+            unit_name: "echo-agent-proxy-watchdog-test-nonexistent".into(),
+            ..Default::default()
+        };
         ProxyState::new(std::env::temp_dir().join("echo-proxy-watchdog"), settings)
     }
 

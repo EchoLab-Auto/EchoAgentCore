@@ -59,8 +59,6 @@ pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 /// 换取 / 刷新令牌的端点。
 pub const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
-/// 吊销端点（登出时尽力调用，失败不阻塞本地清理）。
-pub const REVOKE_URL: &str = "https://auth.openai.com/oauth/revoke";
 /// ChatGPT 认证后的 Responses API 根（`+ /responses`）。
 pub const API_BASE: &str = "https://chatgpt.com/backend-api/codex";
 /// 授权 scope。`offline_access` 是 refresh_token 的前提。

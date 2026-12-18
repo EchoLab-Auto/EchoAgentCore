@@ -66,7 +66,7 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
 
 - **装载**：`modules_runtime::start_with_specs` 把装载器筛出的每条 `LaunchSpec`（module_id / command / args / env / config）交给独立 `ModuleSupervisor` 拉起，工具与实例贡献再接入 Core；Core 侧对这类模块只保留启停门控，不持有实现
 - **进模块清单**：每个**静态**条目（动态的 QQ 实例 `LaunchSpec` 除外，它们另有实例门控壳）会在模块宿主里注册一个门控壳——`runtime = subprocess` + `builtin = false`，`enabled` 取配置值，启动失败原因填进 `error`。此前它们从不注册，面板的「外部模块」组因此只剩实例壳，用户装的外部模块完全不可见
-- **运行期只能重启，不能启停**：门控壳的 mount 仍是 no-op。`RestartModule` 对这类条目走**子进程控制面**（独立 trait `SubprocessModuleControl`，经 `ModuleHost::set_subprocess_control` 注入；组合根用 supervisor 的 `ModuleHandle` 实现它）的 `upgrade` = supervisor **热替换**：先拉新进程 + 握手，成功才原子切换流量并排空旧进程，握手失败时旧实例继续服务。`stop` / `start` 仍留在控制面上（`ModuleHost::stop_subprocess` / `start_subprocess`），但**生产路径已无调用者**（只有测试用）——协议里没有 `ToggleModule`，所以「排空退出 / 重新拉起」这两件事现在只能由重启 Core 触发
+- **运行期只能重启，不能启停**：门控壳的 mount 仍是 no-op。`RestartModule` 对这类条目走**子进程控制面**（独立 trait `SubprocessModuleControl`，经 `ModuleHost::set_subprocess_control` 注入；组合根用 supervisor 的 `ModuleHandle` 实现它）的 `upgrade` = supervisor **热替换**：先拉新进程 + 握手，成功才原子切换流量并排空旧进程，握手失败时旧实例继续服务。`stop` / `start` 仍留在控制面 trait 上，但宿主侧已没有转发入口——协议里没有 `ToggleModule`，「排空退出 / 重新拉起」现在只能靠改 `modules.toml` 的启用位 + `ReloadModules`（或重启 Core）触发
 - **入站频率限额**（宿主保护）：`Emit` / `Log` 超每秒配额即丢弃并计数，`HostCall` 超限回 `rate_limited` 错误回执（模块能感知背压），`InvokeResult` 永不丢（丢了调用挂死）。缺省 2000 / 500 / 200 每秒——合法模块远够不到，失控循环会被挡住
 - **与可逆停止的区别**：supervisor 的 `Control::Stop` 保留监督任务（可再 `Start`），`Control::Drain` 是终态（任务退出）。前者曾服务面板的在线启停（该入口已从协议移除，控制面方法目前只有测试在调），后者服务关停 / 热替换。停止期间调用立刻失败（不排队、不挂死）
 - **与来源维度无关**：进程外可以是「manifest 编译内置 + 实现独立进程」（`instance.qq`），也可以是 manifest 与实现都来自外部；判据是 `runtime`，不是 `builtin`
@@ -127,8 +127,8 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
 **已知限制（写在这里免得反复当 bug 报）**：
 
 1. **没有逐条的 ToggleModule 命令**：启停一个条目 = 改 `modules.toml` 的
-   启用位 + `ReloadModules`（不需要重启 Core）。控制面上的 `stop_subprocess`
-   / `start_subprocess` 目前**只有测试在调**。
+   启用位 + `ReloadModules`（不需要重启 Core）。控制面 trait 上的 `stop` /
+   `start` 没有宿主侧转发入口。
 2. **外部条目失败后可以靠 `ReloadModules` 在线拉起**（对账会重试启动失败的
    条目）——但「单点重启失败条目」仍不行：热替换需要一个在跑的子进程，而失败
    条目没有（面板把按钮置灰而不是发一条注定失败的命令）。

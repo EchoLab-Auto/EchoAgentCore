@@ -80,20 +80,6 @@ pub fn render_index_block(
     out
 }
 
-/// 为当前 turn 生成全部技能提示词块（缺省内联上限）。
-pub fn prompt_blocks(
-    skills: &crate::SkillRegistry,
-    content: &str,
-    persona_system_skills: &[String],
-) -> Vec<PromptBlock> {
-    prompt_blocks_with(
-        skills,
-        content,
-        persona_system_skills,
-        DEFAULT_INLINE_MAX_CHARS,
-    )
-}
-
 /// 同上，可指定正文内联上限（`0` = 全部全文）。
 pub fn prompt_blocks_with(
     skills: &crate::SkillRegistry,
@@ -190,35 +176,6 @@ pub fn prompt_blocks_with(
         });
     }
     blocks
-}
-
-/// 通用模块文本接口只返回一个 JSON 块；Agent 负责展开为多个通用块。
-pub fn prompt_json(
-    skills: &crate::SkillRegistry,
-    content: &str,
-    persona_system_skills: &[String],
-) -> Option<String> {
-    prompt_json_with(
-        skills,
-        content,
-        persona_system_skills,
-        DEFAULT_INLINE_MAX_CHARS,
-    )
-}
-
-/// 同上，可指定正文内联上限。
-pub fn prompt_json_with(
-    skills: &crate::SkillRegistry,
-    content: &str,
-    persona_system_skills: &[String],
-    inline_max_chars: usize,
-) -> Option<String> {
-    let blocks = prompt_blocks_with(skills, content, persona_system_skills, inline_max_chars);
-    if blocks.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&blocks).ok()
-    }
 }
 
 /// skills 模块的通用刷新器：Agent 只提供自由 JSON，不接触技能概念。

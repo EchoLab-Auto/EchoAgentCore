@@ -257,7 +257,7 @@ fn splice(current: &str, block: &str) -> String {
             // 首次生成：追加到文末，前面留一个空行与正文分开。
             let mut text = current.trim_end_matches('\n').to_string();
             text.push_str("\n\n");
-            text.push_str(&block);
+            text.push_str(block);
             text
         }
     }
