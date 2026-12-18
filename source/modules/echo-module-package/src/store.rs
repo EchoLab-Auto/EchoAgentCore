@@ -30,6 +30,73 @@ use sha2::{Digest, Sha256};
 
 use crate::manifest::{host_arch, host_os, PackageManifest};
 
+/// 安装来源（结构化）：`kind` ∈ `dir` / `git` / `package` / `upload`。
+///
+/// 为什么不用一个 `"dir:/path"` 字符串：协议（`ModuleInfo.install`）要把
+/// 「怎么装的」拆开给面板显示（方式 + 详情 + 分支），而 URL 里的 `@`
+/// （`git@github.com:...`）让字符串解析不可靠。结构化存、按字段读。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallSource {
+    /// 安装方式：`dir`（本地文件夹）/ `git`（Git 仓库）/ `package`（二进制包
+    /// 路径）/ `upload`（上传的二进制包）。
+    pub kind: String,
+    /// 来源详情：本地路径 / 仓库 URL / 包路径 / 上传文件名。
+    #[serde(default)]
+    pub detail: String,
+    /// git 分支 / 标签（仅 `git` 有值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+impl InstallSource {
+    /// 本地文件夹。
+    pub fn dir(path: impl Into<String>) -> Self {
+        Self {
+            kind: "dir".to_string(),
+            detail: path.into(),
+            branch: None,
+        }
+    }
+
+    /// Git 仓库（可选分支 / 标签）。
+    pub fn git(url: impl Into<String>, branch: Option<String>) -> Self {
+        Self {
+            kind: "git".to_string(),
+            detail: url.into(),
+            branch: branch.filter(|branch| !branch.trim().is_empty()),
+        }
+    }
+
+    /// 二进制包（Core 所在机器上的路径）。
+    pub fn package(path: impl Into<String>) -> Self {
+        Self {
+            kind: "package".to_string(),
+            detail: path.into(),
+            branch: None,
+        }
+    }
+
+    /// 上传的二进制包（文件名）。
+    pub fn upload(name: impl Into<String>) -> Self {
+        Self {
+            kind: "upload".to_string(),
+            detail: name.into(),
+            branch: None,
+        }
+    }
+
+    /// 人读描述（进度事件的 `source` 字段用）：`dir:/path` / `git:url@branch` 等。
+    pub fn label(&self) -> String {
+        match self.kind.as_str() {
+            "git" => match &self.branch {
+                Some(branch) => format!("git:{}@{}", self.detail, branch),
+                None => format!("git:{}", self.detail),
+            },
+            other => format!("{other}:{}", self.detail),
+        }
+    }
+}
+
 /// 一次安装的记录（`install.json`）——也是「这个模块归面板安装管」的凭据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallRecord {
@@ -48,9 +115,9 @@ pub struct InstallRecord {
     /// 面板扩展 bundle（相对包根）——卸载时据此清理扩展目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panel_ui: Option<String>,
-    /// 人读的来源描述（路径 / URL）。
+    /// 安装来源（结构化：方式 + 详情 + 分支）。
     #[serde(default)]
-    pub source: String,
+    pub source: InstallSource,
     /// 安装时间（unix 秒）。
     #[serde(default)]
     pub installed_at: u64,
@@ -113,7 +180,7 @@ impl ModuleStore {
     pub fn install_package(
         &self,
         package_root: &Path,
-        source: &str,
+        source: InstallSource,
     ) -> Result<InstallRecord, String> {
         let manifest = PackageManifest::load(&package_root.join("module.toml"))?;
         manifest.validate_package()?;
@@ -183,7 +250,7 @@ impl ModuleStore {
             entry: entry.display().to_string(),
             sha256: actual_sha,
             panel_ui: manifest.panel_ui.as_ref().map(|ui| ui.bundle.clone()),
-            source: source.to_string(),
+            source,
             installed_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|duration| duration.as_secs())
@@ -345,11 +412,16 @@ mod tests {
         let pkg = build_package(&root, "echo-agent.demo", "0.1.0");
 
         let store = ModuleStore::new(root.join("store"));
-        let record = store.install_package(&pkg, "dir:/tmp/demo").unwrap();
+        let record = store
+            .install_package(&pkg, InstallSource::dir("/tmp/demo"))
+            .unwrap();
         assert_eq!(record.id, "echo-agent.demo");
         assert_eq!(record.version, "0.1.0");
         assert!(Path::new(&record.entry).is_file());
         assert_eq!(record.panel_ui.as_deref(), Some("panel-ui/index.js"));
+        assert_eq!(record.source.kind, "dir");
+        assert_eq!(record.source.detail, "/tmp/demo");
+        assert_eq!(record.source.label(), "dir:/tmp/demo");
         assert_eq!(store.records().len(), 1);
 
         let removed = store.uninstall("echo-agent.demo").unwrap();
@@ -370,7 +442,7 @@ mod tests {
         std::fs::write(pkg.join(&entry), b"tampered").unwrap();
         let store = ModuleStore::new(root.join("store"));
         let error = store
-            .install_package(&pkg, "x")
+            .install_package(&pkg, InstallSource::upload("x.tar.gz"))
             .expect_err("sha 不符必须拒绝");
         assert!(error.contains("sha256"), "{error}");
         let _ = std::fs::remove_dir_all(&root);

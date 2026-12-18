@@ -2240,6 +2240,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         // 也必须排在基线生成之后——否则第一次启动读到的是还没有基线文件的
         // 那一版树，`config_origins` 会少一层来源，要到重启才对上。
         module_host.set_config_origins(modules_runtime::config_origins(&args.config_path()));
+        // 面板安装信息（2026-12）：模块包存储区的 `install.json` → `ModuleInfo.install`。
+        // 面板「安装方式」那一行读它；没有记录的模块（内置 / 手写 modules.toml）= None。
+        module_host.set_install_info(crate::module_package::install_infos());
         // 配置下发（2026-11）：`modules.toml` 里 `kind = "builtin"` 行的
         // `[module.config]` 按 id 送进注册表，`mount` 时注入
         // `MountContext.config`——内置模块因此能"改配置不改代码"，且各拿
@@ -2870,6 +2873,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                         module_host.set_config_origins(crate::modules_runtime::config_origins(
                             &config_path,
                         ));
+                        // 安装信息随存储区刷新：刚装上的出现、刚卸掉的消失。
+                        module_host
+                            .set_install_info(crate::module_package::install_infos());
 
                         // ③ 面板 UI 贡献重算（先撤旧一批 → 再登记新的）。
                         external_panel_ui_keep

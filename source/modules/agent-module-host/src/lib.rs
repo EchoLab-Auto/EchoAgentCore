@@ -573,6 +573,13 @@ pub struct ModuleHost {
     /// 锁、分配一次 Vec。`Agent::emit` 是每 token 一次的热路径，所以在这里
     /// 摊平成一张只读集合，只在挂/卸外部模块时重算。
     external_subscriptions: parking_lot::RwLock<std::collections::HashSet<String>>,
+    /// **面板安装信息**（`ModuleInfo.install` 的投影来源）：模块 id → 安装方式 /
+    /// 详情 / 时间。由组合根从模块包存储区（`install.json`）读出后写入
+    /// （[`ModuleHost::set_install_info`]）。不在表里的模块 = 非面板安装
+    /// （内置或手写 `modules.toml`）。
+    install_meta: parking_lot::RwLock<
+        std::collections::HashMap<String, agent_module_management::protocol::ModuleInstallInfo>,
+    >,
 }
 
 /// 把外部模块**握手自述**里的服务键补进描述符。
@@ -704,6 +711,7 @@ impl ModuleHost {
             persona_catalog: parking_lot::RwLock::new(None),
             external: parking_lot::RwLock::new(Vec::new()),
             external_subscriptions: parking_lot::RwLock::new(std::collections::HashSet::new()),
+            install_meta: parking_lot::RwLock::new(std::collections::HashMap::new()),
         }
     }
 
@@ -1659,6 +1667,7 @@ impl ModuleHost {
     /// "已禁用"这一档，也没有开关可点（见 `document/modules/modules.md`
     /// 「生命周期可观测性」）。
     pub fn modules_list(&self) -> Vec<agent_module_management::protocol::ModuleInfo> {
+        let install_meta = self.install_meta.read();
         self.descriptors()
             .into_iter()
             .filter(|d| d.enabled)
@@ -1667,6 +1676,8 @@ impl ModuleHost {
                 let gating = scope::scope_of_kind(&d.kind).as_str().to_string();
                 // 代码归属的仓库（「外部来源」判据：本仓 self / 仓库外 external）。
                 let repo_origin = repo_origin::of(&d.id, d.builtin).to_string();
+                // 面板安装信息（没有记录 = 非面板安装）。
+                let install = install_meta.get(&d.id).cloned();
                 agent_module_management::protocol::ModuleInfo {
                     id: d.id,
                     name: d.name,
@@ -1697,12 +1708,11 @@ impl ModuleHost {
                     optional_services: d.optional_services,
                     pending_services: d.pending_services,
                     subscribed_events: d.subscribed_events,
+                    install,
                 }
             })
             .collect()
     }
-
-    /// 重载一个模块（卸下 → 重新挂载）。
 
     /// 重载一个模块（卸下 → 重新挂载）。
     ///
@@ -1759,6 +1769,22 @@ impl ModuleHost {
     {
         for (id, error) in errors {
             self.registry.set_module_error(id, error);
+        }
+    }
+
+    /// 记录**面板安装信息**（组合根从模块包存储区读出后写入）。
+    ///
+    /// 整表替换（先清后填）：它反映的是存储区此刻的事实，不是增量。
+    /// 不在表里的模块在 `ModulesList` 里就是 `install: None`（非面板安装）。
+    pub fn set_install_info<I, K>(&self, items: I)
+    where
+        I: IntoIterator<Item = (K, agent_module_management::protocol::ModuleInstallInfo)>,
+        K: Into<String>,
+    {
+        let mut map = self.install_meta.write();
+        map.clear();
+        for (id, info) in items {
+            map.insert(id.into(), info);
         }
     }
 

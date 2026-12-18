@@ -39,4 +39,4 @@ pub mod store;
 
 pub use manifest::{PackageManifest, PackagePanelUi, PackageTarget};
 pub use pack::{pack_crate, PackOptions, PackOutput};
-pub use store::{InstallRecord, ModuleStore};
+pub use store::{InstallRecord, InstallSource, ModuleStore};

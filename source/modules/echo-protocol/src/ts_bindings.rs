@@ -100,6 +100,8 @@ pub fn declarations() -> String {
     out.push_str(&decl::<super::ToolInfo>());
     out.push_str(&decl::<super::TeamInfo>());
     out.push_str(&decl::<super::ModuleInfo>());
+    // 面板安装信息（2026-12）：`ModuleInfo.install` 的载荷类型。
+    out.push_str(&decl::<super::ModuleInstallInfo>());
     out.push_str(&decl::<super::WorkspaceConversationInfo>());
     out.push_str(&decl::<super::WorkspaceSessionInfo>());
     out.push_str(&decl::<super::WorkspaceDirectory>());

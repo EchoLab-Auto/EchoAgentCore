@@ -195,6 +195,9 @@ cargo run -p echo-module-pack -- --crate crates/<crate> --out dist
 - **卸载**（面板模块详情「卸载」= `UninstallModule`）：删登记行、包存储区与面板扩展，
   再重载。内置模块（`kind = "builtin"`）拒绝卸载；只在 `modules.toml` 登记而未经
   面板安装的条目只删行（不动磁盘其它文件）。
+- 面板模块详情会显示**安装方式**（本地文件夹 / Git 仓库 / 二进制包 / 上传的二进制包 +
+  来源详情 + 安装时间），数据来自存储区的 `install.json`（协议字段 `ModuleInfo.install`）；
+  不是经面板安装的模块（内置 / 手写 `modules.toml`）没有这条记录。
 
 ### 同一个文件也管内置模块
 

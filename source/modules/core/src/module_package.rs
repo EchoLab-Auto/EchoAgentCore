@@ -45,7 +45,7 @@ use echo_module_package::archive;
 use echo_module_package::manifest::{host_arch, host_os, PackageManifest};
 use echo_module_package::modules_toml;
 use echo_module_package::pack::{pack_crate, PackOptions};
-use echo_module_package::store::{InstallRecord, ModuleStore};
+use echo_module_package::store::{InstallRecord, InstallSource, ModuleStore};
 
 /// 安装任务互斥闸：同一时刻只跑一个（再来的直接回一条 Notice 拒绝）。
 pub struct ModulePackageService {
@@ -69,7 +69,7 @@ impl ModulePackageService {
         let data_root = core_data_root();
         Self::with_roots(
             config_path,
-            ModuleStore::new(data_root.join("module-store")),
+            module_store(),
             data_root.join("module-tmp"),
             reload,
             modules,
@@ -173,10 +173,11 @@ impl ModulePackageService {
         self.progress(label, "verify", "校验包内容与 sha256…", false, true);
         let store = self.store.clone();
         let pkg = package_dir.clone();
-        let source_text = label.to_string();
-        let record = tokio::task::spawn_blocking(move || store.install_package(&pkg, &source_text))
-            .await
-            .map_err(|error| format!("安装任务异常：{error}"))??;
+        let install_source = install_source_of(source);
+        let record =
+            tokio::task::spawn_blocking(move || store.install_package(&pkg, install_source))
+                .await
+                .map_err(|error| format!("安装任务异常：{error}"))??;
         self.progress(
             label,
             "install",
@@ -488,15 +489,51 @@ fn core_data_root() -> PathBuf {
 
 /// 来源的人读标签（进度事件与安装记录的 `source`）。
 fn source_label(source: &ModuleSource) -> String {
+    install_source_of(source).label()
+}
+
+/// 协议来源（`ModuleSource`）→ 存储区安装记录的结构化来源（`InstallSource`）。
+fn install_source_of(source: &ModuleSource) -> InstallSource {
     match source {
-        ModuleSource::Dir { path } => format!("dir:{path}"),
-        ModuleSource::Git { url, branch } => match branch {
-            Some(branch) if !branch.trim().is_empty() => format!("git:{url}@{branch}"),
-            _ => format!("git:{url}"),
-        },
-        ModuleSource::Package { path } => format!("package:{path}"),
-        ModuleSource::PackageUpload { name, .. } => format!("upload:{name}"),
+        ModuleSource::Dir { path } => InstallSource::dir(path.clone()),
+        ModuleSource::Git { url, branch } => InstallSource::git(url.clone(), branch.clone()),
+        ModuleSource::Package { path } => InstallSource::package(path.clone()),
+        ModuleSource::PackageUpload { name, .. } => InstallSource::upload(name.clone()),
     }
+}
+
+/// 面板安装存储（`<data>/echo-agent-core/module-store`）。
+pub fn module_store() -> ModuleStore {
+    ModuleStore::new(core_data_root().join("module-store"))
+}
+
+/// 已安装模块的安装信息（`ModuleInfo.install` 的投影来源）：模块 id → 安装信息。
+///
+/// 读存储区里的 `install.json`；没有记录（内置模块、手写 `modules.toml` 的条目）
+/// 不在表里——`modules_list` 那边就是 `None`。
+pub fn install_infos() -> Vec<(String, agent_module_management::protocol::ModuleInstallInfo)> {
+    install_infos_from(&module_store())
+}
+
+/// 从指定存储区读安装信息（[`install_infos`] 的可测内核）。
+pub fn install_infos_from(
+    store: &ModuleStore,
+) -> Vec<(String, agent_module_management::protocol::ModuleInstallInfo)> {
+    store
+        .records()
+        .into_iter()
+        .map(|record| {
+            (
+                record.id.clone(),
+                agent_module_management::protocol::ModuleInstallInfo {
+                    kind: record.source.kind.clone(),
+                    detail: record.source.detail.clone(),
+                    branch: record.source.branch.clone(),
+                    installed_at: record.installed_at,
+                },
+            )
+        })
+        .collect()
 }
 
 fn label_of_dir(dir: &Path) -> String {
@@ -745,6 +782,15 @@ mod tests {
             .expect("安装记录");
         assert_eq!(record.version, "0.2.0");
         assert!(Path::new(&record.entry).is_file());
+        // 安装记录存的是结构化来源（面板「安装方式」那一行的数据源）。
+        assert_eq!(record.source.kind, "dir");
+        assert_eq!(record.source.detail, pkg.display().to_string());
+        let infos = install_infos_from(&ModuleStore::new(h.store_root.clone()));
+        assert_eq!(infos.len(), 1, "{infos:?}");
+        assert_eq!(infos[0].0, "echo-agent.demo");
+        assert_eq!(infos[0].1.kind, "dir");
+        assert_eq!(infos[0].1.detail, pkg.display().to_string());
+        assert!(infos[0].1.installed_at > 0);
         let text = std::fs::read_to_string(&modules_toml).unwrap();
         assert!(text.contains("# 用户注释"), "{text}");
         assert!(text.contains("/keep"), "config 表必须保留：{text}");
@@ -797,6 +843,10 @@ mod tests {
         let store = ModuleStore::new(h.store_root.clone());
         assert!(store.read_record("echo-agent.demo").is_none());
         assert!(!store.module_dir("echo-agent.demo").exists());
+        assert!(
+            install_infos_from(&store).is_empty(),
+            "卸载后安装信息必须消失"
+        );
         let text = std::fs::read_to_string(h.config_path.with_file_name("modules.toml")).unwrap();
         assert!(!text.contains("echo-agent.demo"), "{text}");
         assert!(h

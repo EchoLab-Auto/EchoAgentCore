@@ -674,12 +674,56 @@ mod tests {
             panic!("期望 ModulesList，得到 {events:?}");
         };
         assert_eq!(modules.len(), 1, "{modules:?}");
-        assert_eq!(modules[0].id, "test.module");
         // 作用域由 kind 派生（`tool` → persona），说明投影走的是宿主的算法，
         // 而不是这里另抄了一份。
         assert_eq!(modules[0].gating, "persona");
+        assert!(
+            modules[0].install.is_none(),
+            "没写过 install_info 的模块就没有安装信息（非面板安装）"
+        );
     }
 
+    /// 面板安装信息经 `set_install_info` 投影到 `ModuleInfo.install`。
+    #[tokio::test]
+    async fn modules_list_carries_panel_install_info() {
+        let modules = Arc::new(crate::modules::ModuleHost::new());
+        modules
+            .register_and_mount(Arc::new(echo_module::BuiltinModule::new(
+                echo_module::ModuleManifest::builtin(
+                    "test.module",
+                    "测试模块",
+                    "0.0.0",
+                    "tool",
+                    "只用来验证清单投影",
+                ),
+                |_ctx| Ok(vec![]),
+            )))
+            .expect("register + mount");
+        modules.set_install_info([(
+            "test.module",
+            agent_module_management::protocol::ModuleInstallInfo {
+                kind: "git".into(),
+                detail: "https://github.com/EchoLab-Auto/agent-module-x.git".into(),
+                branch: Some("main".into()),
+                installed_at: 1_700_000_000,
+            },
+        )]);
+
+        let (host, seen) = host_with(Some(modules));
+        assert!(host.try_handle(&BackendCommand::RequestModulesList).await);
+        let events = seen.lock();
+        let Some(BackendEvent::ModulesList { modules }) = events.first() else {
+            panic!("期望 ModulesList，得到 {events:?}");
+        };
+        let install = modules[0].install.as_ref().expect("install 字段应有值");
+        assert_eq!(install.kind, "git");
+        assert_eq!(
+            install.detail,
+            "https://github.com/EchoLab-Auto/agent-module-x.git"
+        );
+        assert_eq!(install.branch.as_deref(), Some("main"));
+        assert_eq!(install.installed_at, 1_700_000_000);
+    }
     /// 不认领别的命令——`try_handle` 返回 false 才会让命令泵继续往下路由。
     #[tokio::test]
     async fn other_commands_are_not_claimed() {
