@@ -1186,6 +1186,37 @@ pub async fn ensure_fresh_with(explicit: Option<&str>) -> Result<ChatGptAuth, St
     Ok(fresh)
 }
 
+/// 上游回了 401（令牌被它判过期）之后的强制续期：换一份新令牌并写回磁盘。
+///
+/// # 为什么 `ensure_fresh_with` 不够
+///
+/// `ensure_fresh_with` 只看本地时钟（`expires_at_ms`）。但上游会**早于**
+/// JWT 的 `exp` 判令牌过期——2026-12-20 实测：令牌签发 8 天、JWT 还剩 47
+/// 小时，`/backend-api/codex/usage` 两个端点都回 `401 token_expired`
+/// （"Please try refreshing it"），而 refresh_token 仍然有效，换一份新令牌
+/// 立刻 200。只按本地时钟走，额度查询会一直失败到用户手工重新登录。
+///
+/// `stale_access_token` 是刚被上游拒掉的那份：如果磁盘上已经是另一份令牌
+/// （别的请求刚刷过），直接返回它、不再重复刷新——refresh_token 是轮换的，
+/// 两次并发刷新里后到的那个会拿一份作废的输入去换。
+pub async fn refresh_after_unauthorized(
+    stale_access_token: &str,
+    explicit: Option<&str>,
+    allow_env: bool,
+) -> Result<ChatGptAuth, String> {
+    static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = REFRESH_LOCK.lock().await;
+    let Some(current) = load()? else {
+        return Err("未登录 ChatGPT 订阅：先运行 `echo-agent-core login-chatgpt`".into());
+    };
+    if !current.access_token.is_empty() && current.access_token != stale_access_token {
+        return Ok(current);
+    }
+    let fresh = refresh_with_mode(&current, explicit, allow_env).await?;
+    save(&fresh)?;
+    Ok(fresh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -171,19 +171,83 @@ pub async fn fetch_usage() -> Result<ChatGptUsage, String> {
 }
 
 /// 同 [`fetch_usage`]，但显式代理优先（组合根从 `echo-agent.host.proxy` 读到的地址）。
+///
+/// 除了本地过期（[`auth::ensure_fresh_with`]）之外，上游还会**提前**判令牌
+/// 过期（`401 token_expired`，见 [`auth::refresh_after_unauthorized`]）：
+/// 此时强制续期一次，再在原端点上重试。
 pub async fn fetch_usage_with(proxy_url: Option<&str>) -> Result<ChatGptUsage, String> {
-    let auth = auth::ensure_fresh_with(proxy_url).await?;
+    let mut auth = auth::ensure_fresh_with(proxy_url).await?;
     if !auth.usable() {
         return Err("ChatGPT 令牌不完整（缺 account_id），请重新登录".into());
     }
     let client = auth::build_client_with(proxy_url)?;
+    fetch_usage_from(&client, USAGE_ENDPOINTS, &mut auth, |stale| async move {
+        auth::refresh_after_unauthorized(&stale, proxy_url, true).await
+    })
+    .await
+}
 
+/// `fetch_one` 的失败：`unauthorized` = 上游回 HTTP 401（令牌被它判过期）。
+///
+/// 用字段而不是去 `message` 里找 "401"：错误文本里任何地方都可能恰好有
+/// 401（URL 的端口、body 里的数字），字符串匹配会误判。
+struct FetchFailure {
+    unauthorized: bool,
+    message: String,
+}
+
+impl FetchFailure {
+    fn other(message: String) -> Self {
+        Self {
+            unauthorized: false,
+            message,
+        }
+    }
+}
+
+/// 在 `endpoints` 上依次试；遇到 HTTP 401 就把 `refresh` 调**一次**、拿新令牌
+/// 在原端点上重试。
+///
+/// 只刷新一次是有意的：刷新完还 401，说明续期也救不了（登录真的失效了），
+/// 再试只会反复消耗 refresh_token（它是轮换的）。
+async fn fetch_usage_from<F, Fut>(
+    client: &reqwest::Client,
+    endpoints: &[&str],
+    auth: &mut auth::ChatGptAuth,
+    refresh: F,
+) -> Result<ChatGptUsage, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<auth::ChatGptAuth, String>>,
+{
+    let mut refresh = Some(refresh);
     let mut last_err = String::from("未发起请求");
-    for endpoint in USAGE_ENDPOINTS {
-        match fetch_one(&client, endpoint, &auth).await {
-            Ok(usage) => return Ok(usage),
-            Err(e) => {
-                last_err = format!("{endpoint}: {e}");
+    for endpoint in endpoints {
+        loop {
+            match fetch_one(client, endpoint, auth).await {
+                Ok(usage) => return Ok(usage),
+                Err(failure) if failure.unauthorized && refresh.is_some() => {
+                    let refresh = refresh.take().expect("上面刚判过 is_some");
+                    let stale = auth.access_token.clone();
+                    match refresh(stale).await {
+                        Ok(fresh) => {
+                            *auth = fresh;
+                            // 用新令牌重试同一个端点。
+                            continue;
+                        }
+                        Err(error) => {
+                            last_err = format!(
+                                "{endpoint}: {}（自动刷新令牌失败：{error}）",
+                                failure.message
+                            );
+                            break;
+                        }
+                    }
+                }
+                Err(failure) => {
+                    last_err = format!("{endpoint}: {}", failure.message);
+                    break;
+                }
             }
         }
     }
@@ -194,7 +258,7 @@ async fn fetch_one(
     client: &reqwest::Client,
     endpoint: &str,
     auth: &auth::ChatGptAuth,
-) -> Result<ChatGptUsage, String> {
+) -> Result<ChatGptUsage, FetchFailure> {
     let resp = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         client
             .get(endpoint)
@@ -206,18 +270,21 @@ async fn fetch_one(
             .await
     })
     .await
-    .map_err(|_| "请求超时（>15s）".to_string())?
-    .map_err(|e| format!("请求失败: {e}"))?;
+    .map_err(|_| FetchFailure::other("请求超时（>15s）".into()))?
+    .map_err(|e| FetchFailure::other(format!("请求失败: {e}")))?;
 
     let status = resp.status();
-    let text = resp.text().await.map_err(|e| format!("读响应失败: {e}"))?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| FetchFailure::other(format!("读响应失败: {e}")))?;
     if !status.is_success() {
-        return Err(format!(
-            "HTTP {status}: {}",
-            echo_defs::token::truncate(&text, 200)
-        ));
+        return Err(FetchFailure {
+            unauthorized: status.as_u16() == 401,
+            message: format!("HTTP {status}: {}", echo_defs::token::truncate(&text, 200)),
+        });
     }
-    parse_usage(&text).map_err(|e| format!("解析失败: {e}"))
+    parse_usage(&text).map_err(|e| FetchFailure::other(format!("解析失败: {e}")))
 }
 
 /// 解析 `/codex/usage` 的响应体。
@@ -431,5 +498,176 @@ mod tests {
         let text = usage.human_summary();
         assert!(text.contains("已用 32%"), "{text}");
         assert!(!text.contains("配额已用尽"), "{text}");
+    }
+    // ── 401 token_expired → 强制续期 → 重试（2026-12-20 线上故障）────────────
+    //
+    // 症状：面板「查额度」显示 `ChatGPT 额度查询失败：https://chatgpt.com/…`。
+    // 根因：本地 `expires_at_ms` 还有 47 小时，上游却已回 `401 token_expired`
+    // （"Please try refreshing it"）；而 `ensure_fresh_with` 只看本地时钟 →
+    // 不刷新 → 两个端点全 401。换一份新令牌就 200，所以修法是 401 后强制
+    // 续期一次并在原端点上重试。
+
+    /// 假 usage 端点：按顺序接受连接、逐个回预设响应，并记下每个请求的
+    /// `Authorization` 头（断言刷新前后用的确实是两份令牌）。
+    async fn spawn_usage_server(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::sync::{Arc, Mutex};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 4096];
+                let mut req = Vec::new();
+                loop {
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&req).to_string();
+                let auth_line = text
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(|line| line.trim().to_string())
+                    .unwrap_or_default();
+                recorder.lock().unwrap().push(auth_line);
+                let reason = if status == 200 { "OK" } else { "Error" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn unauthorized_forces_one_refresh_and_retries_same_endpoint() {
+        use std::sync::{Arc, Mutex};
+        let (base, seen) = spawn_usage_server(vec![
+            (401, r#"{"error":{"code":"token_expired"}}"#),
+            (200, SAMPLE),
+        ])
+        .await;
+        let client = reqwest::Client::new();
+        let mut auth = auth::ChatGptAuth {
+            access_token: "stale-token".into(),
+            account_id: "acc-1".into(),
+            ..Default::default()
+        };
+        let refreshed_from = Arc::new(Mutex::new(None::<String>));
+        let recorder = Arc::clone(&refreshed_from);
+        let usage = fetch_usage_from(&client, &[base.as_str()], &mut auth, move |stale| {
+            let recorder = Arc::clone(&recorder);
+            async move {
+                *recorder.lock().unwrap() = Some(stale);
+                Ok(auth::ChatGptAuth {
+                    access_token: "fresh-token".into(),
+                    account_id: "acc-1".into(),
+                    ..Default::default()
+                })
+            }
+        })
+        .await
+        .expect("401 之后必须刷新并重试成功");
+
+        assert_eq!(usage.used_percent, 100);
+        assert_eq!(
+            refreshed_from.lock().unwrap().as_deref(),
+            Some("stale-token"),
+            "刷新要拿刚被拒的那份令牌去换（并发去重靠它）"
+        );
+        assert_eq!(auth.access_token, "fresh-token", "新令牌要写回调用方的 auth");
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "应当恰好两次请求（401 → 刷新 → 重试）: {seen:?}"
+        );
+        assert!(seen[0].contains("stale-token"), "{seen:?}");
+        assert!(seen[1].contains("fresh-token"), "重试必须用新令牌: {seen:?}");
+    }
+
+    /// 不是 401 的失败（500 / 网络）不该去动 refresh_token。
+    #[tokio::test]
+    async fn non_401_failure_does_not_trigger_refresh() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let (base, seen) = spawn_usage_server(vec![(500, "boom")]).await;
+        let client = reqwest::Client::new();
+        let mut auth = auth::ChatGptAuth {
+            access_token: "t".into(),
+            account_id: "a".into(),
+            ..Default::default()
+        };
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let error = fetch_usage_from(&client, &[base.as_str()], &mut auth, move |_| {
+            let flag = Arc::clone(&flag);
+            async move {
+                flag.store(true, Ordering::SeqCst);
+                Err("不该被调用".to_string())
+            }
+        })
+        .await
+        .expect_err("HTTP 500 必须失败");
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "不是 401 就别去动 refresh_token"
+        );
+        assert!(error.contains("ChatGPT 额度查询失败"), "{error}");
+        assert!(error.contains("HTTP 500"), "{error}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// 刷新完还是 401：不再二次刷新（refresh_token 是轮换的，不该反复消耗）。
+    #[tokio::test]
+    async fn second_unauthorized_does_not_refresh_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let (base, _seen) = spawn_usage_server(vec![
+            (401, r#"{"error":{"code":"token_expired"}}"#),
+            (401, r#"{"error":{"code":"token_expired"}}"#),
+        ])
+        .await;
+        let client = reqwest::Client::new();
+        let mut auth = auth::ChatGptAuth {
+            access_token: "t".into(),
+            account_id: "a".into(),
+            ..Default::default()
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let error = fetch_usage_from(&client, &[base.as_str()], &mut auth, move |_| {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(auth::ChatGptAuth {
+                    access_token: "still-bad".into(),
+                    account_id: "a".into(),
+                    ..Default::default()
+                })
+            }
+        })
+        .await
+        .expect_err("刷新后还是 401 就该报错");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "只许刷新一次");
+        assert!(error.contains("HTTP 401"), "{error}");
     }
 }

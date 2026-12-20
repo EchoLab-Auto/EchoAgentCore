@@ -219,6 +219,31 @@ impl ChatGptProvider {
         Ok(refreshed)
     }
 
+    /// 上游回了 401 之后的强制续期（见 [`auth::refresh_after_unauthorized`]）。
+    ///
+    /// 与 [`Self::fresh_auth`] 的区别：那个按本地时钟判断，这个按上游的
+    /// 判决——本地 `expires_at_ms` 还没到，上游也可能已经回 `token_expired`。
+    async fn refresh_after_unauthorized(
+        &self,
+        stale_access_token: &str,
+    ) -> Result<ChatGptAuth, LlmError> {
+        let mut guard = self.auth.lock().await;
+        if guard.access_token != stale_access_token {
+            // 别的请求已经刷过了——直接用它，别再消耗一次 refresh_token。
+            return Ok(guard.clone());
+        }
+        let proxy = self.effective_proxy();
+        let refreshed = auth::refresh_after_unauthorized(
+            stale_access_token,
+            proxy.as_deref(),
+            self.proxy_allow_env,
+        )
+        .await
+        .map_err(|error| LlmError::Config(format!("ChatGPT 令牌刷新失败：{error}")))?;
+        *guard = refreshed.clone();
+        Ok(refreshed)
+    }
+
     fn endpoint(&self) -> String {
         format!("{}/responses", auth::API_BASE)
     }
@@ -316,16 +341,26 @@ impl ChatGptProvider {
         request: &ChatRequest,
         tx: Option<mpsc::UnboundedSender<ChatChunk>>,
     ) -> Result<ChatResponse, LlmError> {
-        let auth = self.fresh_auth().await?;
+        let mut auth = self.fresh_auth().await?;
         let body = build_request_body(request, &self.model, self.reasoning_effort);
         // 请求体先序列化成字节：重试时每次重建 RequestBuilder（它不可 Clone），
         // 序列化只做一次。
         let payload = serde_json::to_vec(&body)
             .map_err(|error| LlmError::Parse(format!("请求体序列化失败：{error}")))?;
-        let response = match self.send_with_retry(&auth, payload).await {
+        let mut response = match self.send_with_retry(&auth, payload.clone()).await {
             Ok(response) => response,
             Err(error) => return Err(error),
         };
+        // 上游会用 401 `token_expired` 提前否掉本地还没到期的令牌（与额度
+        // 查询同一个坑，见 auth::refresh_after_unauthorized）：强制续期一次
+        // 并重发。只在 401 时做，且只做一次——再 401 说明续期也救不了。
+        if response.status().as_u16() == 401 {
+            auth = self.refresh_after_unauthorized(&auth.access_token).await?;
+            response = match self.send_with_retry(&auth, payload).await {
+                Ok(response) => response,
+                Err(error) => return Err(error),
+            };
+        }
 
         let status = response.status();
         if !status.is_success() {

@@ -151,6 +151,13 @@ originator: codex_cli_rs
 
 `/backend-api/wham/usage` 是同结构的备用别名，两个都失败才报错。
 
+**401 会自动续期一次。** 本地 `expires_at_ms`（来自 token 响应的 `expires_in`）
+还没到，上游也可能已回 `401 token_expired`（2026-12-20 实测：JWT 还剩 47 小时，
+两个端点都 401，refresh_token 仍有效）。因此收到 401 时调
+`auth::refresh_after_unauthorized` 强制续期（拿刚被拒的那份令牌去重——别的请求
+刚刷过就直接用新的，不再消耗一次轮换的 refresh_token），再在原端点上重试一次。
+聊天请求（`responses.rs`）同一个坑、同一处理。再 401 才报错。
+
 解析的字段（2026-12 实测：`prolite`、已用 43%）：
 
 | 字段 | 含义 |
@@ -208,7 +215,7 @@ Core 把它翻译成一条**按顺序**的排查路径，而不是裸 403：
 | `ChatGPT 订阅未登录` | 没有令牌文件 | `echo-agent-core login-chatgpt` |
 | `绑定 127.0.0.1:1455 失败` | 本机 codex CLI 正在登录 | 关掉它再重试 |
 | `state 不匹配` | 回调被伪造 / 用了旧的 URL | 重新发起登录 |
-| `HTTP 401` | 令牌失效且 refresh 也失败 | 重新登录 |
+| `HTTP 401`（续期后仍 401） | 令牌失效且 refresh 也失败 | 重新登录 |
 | `unsupported_country_region_territory` | 地区限制，或代理没被用上 | 面板「设置 → 代理」看是否在跑、节点落地在哪；再确认这条通道的 `proxy_mode` 不是 `never` |
 | 回答不遵守人格 | 系统提示词位置错了（回归） | 查 `build_request_body` 的单测 |
 | 面板点「登录」没反应 | 面板发的命令名与 Core 注册的不一致（无载荷变体必须发裸字符串） | `typecheck-extensions` 之外，`ApiSettingsChatGpt` 测试盯住线格式 |
