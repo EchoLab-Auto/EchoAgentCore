@@ -20,7 +20,7 @@ y: 336
 
 - 每个 agent 独立 `TrunkStore`：**事件日志**（append-only）、**显示时间线**、
   会话持久化文件（`echo-sessions-{id}.json`，每个 persona 一份）
-- `SessionEvent` 七类：`UserMessage`（带 `message_sequence`，并发分支按请求序合并）、
+- `SessionEvent` 七类：`UserMessage`（带 `message_sequence`：请求的身份字段，不参与排序）、
   `AssistantMessage`（保留 `reasoning_content` / `tool_calls`）、`ToolCall`、
   `ToolResult`（`tool_call_id` 回链 + `elapsed_ms` 耗时；`started_at_ms` 在上一跳的 `ToolCall` 上）、
   `Reasoning`（一步的思考正文；带产出时刻 `timestamp`，serde 标签 `kind = "reasoning"`）、
@@ -40,9 +40,11 @@ y: 336
   整体重写，不封顶时少数超长推理就能把文件撑到几十 MB
 - 该变体是向后兼容的增量：**不升日志格式版本**，旧日志没有 `Reasoning` 事件照常解析
   （读取侧按缺省处理，见 §显示时间线）
-- `insert_after_sequence` 合并并发分支回复时跳过本轮的工具往返、推理**与
-  `ModelStep`**——最终回答始终排在整轮之后（否则显示历史里回答会出现在
-  "思考"/步骤事件之前，且会切断 `ToolCall` → `ToolResult` 的配对合成）
+- **顺序不变量（2026-12）**：事件日志只追加（`append_event`），同会话轮次由
+  会话闸门串行 → 该会话的顺序 = 它在日志里的先后；回答在轮次最后。曾经有
+  `insert_after_sequence` 把回答插回某条用户事件之后（并发分支归位）——它跨
+  会话扫描、把别会话的事件当轮次边界，把回答插进了本轮中间（实测 34 条回复
+  里 7 条）。已删；任何"往日志中间插事件"的路径都不要再引入
 - `SessionHeader` 携带 fork/resume 元数据（parent/seed_length/origin/delegation_depth），随日志持久化
 - 持久化：v6 整档 JSON（`events` 为权威，每事件带 `session` 归属；
   `identities`/`timeline` 为持久化投影；v6 起**不再存 `trunk_histories`**，加载时按 `events` 重投影），tmp+rename 原子写；
@@ -90,8 +92,9 @@ y: 336
   `with_events` 持锁只读，不克隆整份日志
 - 不同会话的上下文互不可见（QQ 私聊 / QQ 群 / 本地对话是独立对话；
   本地工作区通道见 [多 Agent 与会话](./agents.md)§工作区会话与项目通道）
+- 同一会话的轮次串行：一轮的事件（user → 工具/推理/模型步 → 回答）在日志里
+  连续，回答天然在最后（只追加；没有并发分支的插入路径，见上文「顺序不变量」）
 - 发往 LLM 前在**投影出口**把媒体引用还原为 data URI（见 [多模态输入](./multimodal.md)）
-- 并发分支：`insert_after_sequence` 把分支回复插入对应请求事件之后，投影顺序 = 请求到达顺序
 
 ## 压缩与归档
 

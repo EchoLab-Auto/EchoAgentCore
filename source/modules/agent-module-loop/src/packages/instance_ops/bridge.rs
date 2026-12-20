@@ -183,11 +183,7 @@ impl AgentMessageHook {
             };
             // 取消回执只记入后端会话（平台侧回执已随模块实例概念移除）。
             // 加载失败时不写回执：失败态下写了也落不了盘，重启即丢。
-            if load_failure.is_none() {
-                agent
-                    .record_control_reply(&session, reply, message_sequence)
-                    .await;
-            }
+                agent.record_control_reply(&session, reply).await;
             return Ok(());
         }
 

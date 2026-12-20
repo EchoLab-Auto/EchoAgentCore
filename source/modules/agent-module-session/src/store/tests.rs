@@ -1708,9 +1708,8 @@ fn ev_user(session: &str, content: &str) -> echo_session::SessionEvent {
     })
 }
 
-/// 带 `message_sequence` 的用户事件：`insert_event_after_sequence` 只有在
-/// 找得到同序号用户事件时才**插入**（否则退回追加），前缀校验用例需要
-/// 真正插入到前缀中间。
+/// 带 `message_sequence` 的用户事件（请求身份的一个字段；排序只按日志先后，
+/// 已不再用它定位插入锚点）。
 fn seq_user(session: &str, content: &str, sequence: u64) -> echo_session::SessionEvent {
     echo_session::SessionEvent::UserMessage(echo_session::event::UserMessage {
         session: Some(session.into()),
@@ -1890,12 +1889,11 @@ async fn apply_compaction_keeps_groups_without_a_summary() {
     assert_eq!(b_left, 6);
 }
 
-/// **前缀校验（PR2 回归）**：预览后若有一条事件被**插入**到被替换前缀
-/// 中间（并发分支的回答落位），前缀已经变了。此时用旧摘要落地会把
-/// 「回答 X」压进前缀而摘要描述的是「回答 X 之前的那三条」——静默错配。
-/// 必须拒绝该组，日志原样保留。
+/// **前缀校验（PR2 回归）**：预览后若前缀被改写（同数替换、历史导入等
+/// 路径），旧摘要描述的内容与实际将被替换的事件错配——必须拒绝该组，
+/// 日志原样保留。
 #[tokio::test]
-async fn apply_compaction_rejects_event_inserted_into_preview_prefix() {
+async fn apply_compaction_rejects_stale_prefix_summary() {
     let store = TrunkStore::new(1000);
     let sid = "local:tui::local_user";
     for i in 0..4 {
@@ -1904,20 +1902,17 @@ async fn apply_compaction_rejects_event_inserted_into_preview_prefix() {
     let preview = store.compact_preview(1).expect("preview");
     assert_eq!(preview.total_replaced, 3, "压缩前 3 条，保留 m3");
 
-    // 插入到 m0 之后 = 前缀中间（index 1 < 3）：前缀变为 [m0, 迟到回答, m1]。
-    store.insert_event_after_sequence(1, assistant_reply(sid, "迟到的回答"));
+    // 伪造一份前缀指纹与当前前缀不一致的摘要（= 预览后前缀被改写的形状）。
+    let mut summary = CompactionSummary::from_group(&preview.groups[0], "m0/m1/m2 的旧摘要");
+    summary.expected_prefix = echo_session::CompactionPrefix::of(&[ev_user(sid, "别的历史")]);
 
-    let summaries = vec![CompactionSummary::from_group(
-        &preview.groups[0],
-        "m0/m1/m2 的旧摘要",
-    )];
-    let result = store.apply_compaction(1, &summaries, None).await;
+    let result = store.apply_compaction(1, &[summary], None).await;
     assert!(
         result.is_err(),
-        "插入改变前缀后，旧摘要必须被拒绝（否则摘要与内容错配）"
+        "前缀指纹不一致时，旧摘要必须被拒绝（否则摘要与内容错配）"
     );
     let events = store.event_log();
-    assert_eq!(events.len(), 5, "日志必须原样保留");
+    assert_eq!(events.len(), 4, "日志必须原样保留");
     assert!(
         !events
             .iter()
@@ -1926,10 +1921,10 @@ async fn apply_compaction_rejects_event_inserted_into_preview_prefix() {
     );
 }
 
-/// 插入发生在**保留尾**（不在被替换前缀里）时，前缀凭据仍然有效——只
-/// 拒绝真正改变前缀的插入，不能把正常的并发回答落位一并拒掉。
+/// 预览之后的新事件只会 **append**（前缀不变）——摘要仍然有效，压缩正常
+/// 落地，新事件留在保留尾。
 #[tokio::test]
-async fn apply_compaction_allows_insertion_outside_the_prefix() {
+async fn apply_compaction_allows_append_after_preview() {
     let store = TrunkStore::new(1000);
     let sid = "local:tui::local_user";
     for i in 0..4 {
@@ -1937,8 +1932,8 @@ async fn apply_compaction_allows_insertion_outside_the_prefix() {
     }
     let preview = store.compact_preview(1).expect("preview");
     assert_eq!(preview.total_replaced, 3);
-    // 插到 m3（保留尾）之后：前缀 [m0,m1,m2] 不变。
-    store.insert_event_after_sequence(4, assistant_reply(sid, "保留尾的回答"));
+    // 预览后追加一条回答（保留尾变长，前缀 [m0,m1,m2] 不变）。
+    store.append_event(assistant_reply(sid, "保留尾的回答"));
 
     let summaries = vec![CompactionSummary::from_group(
         &preview.groups[0],
@@ -1947,11 +1942,11 @@ async fn apply_compaction_allows_insertion_outside_the_prefix() {
     let applied = store
         .apply_compaction(1, &summaries, None)
         .await
-        .expect("保留尾插入不影响前缀");
+        .expect("追加不改变前缀");
     assert_eq!(applied.total_replaced, 3);
 
     let events = store.event_log();
-    assert_eq!(events.len(), 3, "Compaction + m3 + 插入的回答");
+    assert_eq!(events.len(), 3, "Compaction + m3 + 追加的回答");
     let texts: Vec<String> = events
         .iter()
         .filter_map(|event| match event {
@@ -1962,7 +1957,7 @@ async fn apply_compaction_allows_insertion_outside_the_prefix() {
     assert_eq!(
         texts,
         vec!["保留尾的回答".to_string()],
-        "插入的事件留在保留尾"
+        "追加的事件留在保留尾"
     );
 }
 
@@ -1989,15 +1984,13 @@ async fn apply_compaction_rejects_duplicate_plans_for_one_session() {
         .any(|e| matches!(e, echo_session::SessionEvent::Compaction(_))));
 }
 
-/// **组级隔离（PR2）**：A 组前缀被并发插入改写 → 只跳过 A（原事件全留），
-/// B 组照常落地。不能因为一个组过期就让整次压缩失败/回滚。
+/// **组级隔离（PR2）**：A 组的摘要前缀过期（指纹对不上）→ 只跳过 A（原事件
+/// 全留），B 组照常落地。不能因为一个组过期就让整次压缩失败/回滚。
 #[tokio::test]
 async fn apply_compaction_keeps_failed_group_and_applies_others() {
     let store = TrunkStore::new(100_000);
     let a_id = store.ensure_workspace_channel("proj", "Proj").id.clone();
     let b_id = "local:tui::local_user".to_string();
-    // A 用序号 1..=4，B 用 10..=13：`insert_after_sequence` 按全局序号定位，
-    // 不撞号才能确定插入 A 的前缀中间。
     for i in 0..4 {
         store.append_event(seq_user(&a_id, &format!("a{i}"), i + 1));
     }
@@ -2017,13 +2010,12 @@ async fn apply_compaction_keeps_failed_group_and_applies_others() {
         .find(|group| group.session.as_deref() == Some(b_id.as_str()))
         .expect("preview group B");
 
-    // 插到 A 的 a0 之后 = A 前缀中间；A 的旧摘要随之失效。
-    store.insert_event_after_sequence(1, assistant_reply(&a_id, "A 迟到的回答"));
+    // 伪造 A 的过期前缀（模拟"预览后前缀被改写"）：A 的这块摘要必须被拒绝。
+    let mut summary_a = CompactionSummary::from_group(a_group, "A 组旧摘要");
+    summary_a.expected_prefix =
+        echo_session::CompactionPrefix::of(&[ev_user(&a_id, "别处的历史")]);
 
-    let summaries = vec![
-        CompactionSummary::from_group(a_group, "A 组旧摘要"),
-        CompactionSummary::from_group(b_group, "B 组摘要"),
-    ];
+    let summaries = vec![summary_a, CompactionSummary::from_group(b_group, "B 组摘要")];
     let applied = store
         .apply_compaction(1, &summaries, None)
         .await
@@ -2045,12 +2037,12 @@ async fn apply_compaction_keeps_failed_group_and_applies_others() {
         Some(b_id.as_str()),
         "落地的是 B 组"
     );
-    // A 组 5 条（4 条原事件 + 1 条插入）全部原样保留。
+    // A 组 4 条原事件全部原样保留。
     let a_left = events
         .iter()
         .filter(|event| event.session() == Some(a_id.as_str()))
         .count();
-    assert_eq!(a_left, 5, "失败的 A 组必须原样保留");
+    assert_eq!(a_left, 4, "失败的 A 组必须原样保留");
 }
 
 /// **重复计划（跨调用）**：同一份计划落地两次，第二次必须被拒绝且日志、
@@ -2424,49 +2416,6 @@ async fn archive_rejects_target_append_during_io_and_keeps_history_with_backup()
         !backup.contains("during"),
         "the backup holds the snapshot (pre-append) state"
     );
-}
-
-/// 目标会话在归档 IO 窗口内 `insert_event_after_sequence`（并发分支归并）：
-/// 事件条数与顺序都变了，必须拒绝清理。
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn archive_rejects_target_insert_during_io() {
-    let dir = ArchiveScratch::new("io-target-insert");
-    let path = dir.path().join("sessions.json");
-    let store = TrunkStore::new(100_000);
-    store.set_persist_path(&path);
-    store.append_event(seq_user("s", "question", 1));
-
-    let (entered, release) = install_archive_io_gate(&store, "io-target-insert");
-    let archive_store = store.clone();
-    let archive_task = tokio::spawn(async move { archive_store.archive_session("s").await });
-    wait_archive_io_gate(&entered);
-
-    let writer_store = store.clone();
-    let writer = tokio::task::spawn_blocking(move || {
-        writer_store.insert_event_after_sequence(1, assistant_reply("s", "answer"))
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(5), writer)
-        .await
-        .expect("target insert must not block behind archive IO")
-        .expect("writer task");
-
-    release.send(()).unwrap();
-    let error = archive_task
-        .await
-        .expect("join")
-        .expect_err("inserted branch reply must refuse the clear");
-    assert!(error.contains("归档期间历史已变化"), "{error}");
-
-    let live = events_text(&store.events_for_session("s"));
-    assert!(
-        live.contains("question") && live.contains("answer"),
-        "{live}"
-    );
-    let files = archive_backup_files(dir.path());
-    assert_eq!(files.len(), 1);
-    let backup = std::fs::read_to_string(&files[0]).unwrap();
-    assert!(backup.contains("question"));
-    assert!(!backup.contains("answer"));
 }
 
 /// 同条数改写也必须挡住：只比条数会漏掉 replace_all / 归并插入后的同数替换。

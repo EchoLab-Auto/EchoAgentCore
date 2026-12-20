@@ -1321,16 +1321,12 @@ impl TrunkStore {
         self.mark_dirty();
     }
 
-    /// Insert an event after the last user event carrying `sequence`
-    /// (concurrent-branch merge), then re-project the trunk cache.
-    pub fn insert_event_after_sequence(&self, sequence: u64, event: echo_session::SessionEvent) {
-        let _commit_guard = self.commit_barrier.read();
-        let session = event.session().map(str::to_string);
-        self.event_log.insert_after_sequence(sequence, event);
-        self.reproject(&session);
-        self.mark_dirty();
-    }
+    // 顺序不变量（2026-12）：事件日志只有 `append_event` 一条写入路径。
+    // 曾有过 `insert_event_after_sequence`（把回答插回某条用户消息之后），
+    // 它跨会话扫描、把别会话的事件当轮次边界，把回复插进了本轮中间。
+    // 不要恢复任何"往日志中间插事件"的方法（见 echo-session/src/log.rs）。
 
+    // ── Session header (fork/resume metadata) ───────────────────────────────
     // ── Session header (fork/resume metadata) ───────────────────────────────
 
     /// Set the store's session header (lineage, origin, delegation depth).

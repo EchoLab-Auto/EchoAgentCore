@@ -85,49 +85,21 @@ impl EventLog {
         f(&events)
     }
 
-    /// Insert an event after the last `UserMessage` carrying `sequence`.
-    ///
-    /// Concurrent branches merge their replies back into the log in request
-    /// order: a reply for request `N` is inserted directly after that
-    /// request's user event, so the projected order matches the requests'
-    /// arrival order even when replies finish out of order. Falls back to
-    /// appending when no matching user event exists.
-    ///
-    /// A tool turn appends `ToolCall`/`ToolResult` events after its user
-    /// event; the reply is inserted past them so the projected order never
-    /// shows the final reply before the tool round it answers.
-    pub fn insert_after_sequence(&self, sequence: u64, event: SessionEvent) {
-        let mut events = self
-            .events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let insert_at = events.iter().rposition(|existing| match existing {
-            SessionEvent::UserMessage(message) => message.message_sequence == Some(sequence),
-            _ => false,
-        });
-        match insert_at {
-            Some(index) => {
-                let mut insert_at = index + 1;
-                // 跳过本轮的工具往返、推理**与模型往返观测**：后两者是
-                // 显示层/审计条目，读起来属于它们前面那条请求，最终回答
-                // 必须排在整轮之后（否则回答会插到 thinking 或 step 之前）。
-                while insert_at < events.len()
-                    && matches!(
-                        events[insert_at],
-                        SessionEvent::ToolCall(_)
-                            | SessionEvent::ToolResult(_)
-                            | SessionEvent::Reasoning(_)
-                            | SessionEvent::Narration(_)
-                            | SessionEvent::ModelStep(_)
-                    )
-                {
-                    insert_at += 1;
-                }
-                events.insert(insert_at, event);
-            }
-            None => events.push(event),
-        }
-    }
+    // 📌 顺序不变量（2026-12 顺序修复）：事件日志**只追加**（append）。
+    //
+    // 曾经有一个 `insert_after_sequence`：把回答插到某条用户消息之后，用来
+    // 实现"并发分支的回答按请求顺序归位"。它按 message_sequence 找锚点、
+    // 向后跳过一条硬编码的事件类型表，但**不区分会话**——同一智能体的全部
+    // 会话共用这一份日志，别会话在轮次中途写进来的用户消息不是可跳过的
+    // 类型，扫描就在那里停下，于是回答被插到了本轮的中间（实测 34 条回复
+    // 里 7 条如此）。
+    //
+    // 锚点本身也不可靠：message_sequence 是智能体级计数器（跨会话共用、
+    // 重启归 1），不是唯一身份。同会话的轮次本来由会话闸门串行，一轮的事件
+    // 连续、回答天然在最后，根本不需要插入。
+    //
+    // 于是：删掉插入。顺序 = 日志里该会话事件的先后（只对同会话有意义）。
+    // 别再引入任何"往日志中间插事件"的路径。
 
     pub fn len(&self) -> usize {
         self.events
@@ -252,53 +224,6 @@ mod tests {
         assert_eq!(untouched, None);
         assert_eq!(log.len(), 1, "None leaves the log untouched");
     }
-
-    #[test]
-    fn insert_after_sequence_skips_tool_events() {
-        use crate::event::{ToolCallEvent, ToolResultEvent};
-        let log = EventLog::new();
-        log.append(SessionEvent::UserMessage(UserMessage {
-            session: None,
-            content: "跑一下".into(),
-            timestamp: 1700000000,
-            message_sequence: Some(1),
-            source: None,
-            images: vec![],
-            files: vec![],
-        }));
-        log.append(SessionEvent::ToolCall(ToolCallEvent {
-            session: None,
-            id: "call_1".into(),
-            name: "bash".into(),
-            arguments: "{}".into(),
-            started_at_ms: None,
-        }));
-        log.append(SessionEvent::ToolResult(ToolResultEvent {
-            session: None,
-            tool_call_id: "call_1".into(),
-            result: "ok".into(),
-            images: vec![],
-            elapsed_ms: None,
-        }));
-        // The final reply must land after the turn's own tool events, not
-        // between the user event and them.
-        log.insert_after_sequence(
-            1,
-            SessionEvent::AssistantMessage(AssistantMessage {
-                timestamp: 0,
-                session: None,
-                content: "完成".into(),
-                reasoning_content: None,
-                tool_calls: vec![],
-            }),
-        );
-        let events = log.log();
-        assert_eq!(events.len(), 4);
-        assert!(matches!(events[1], SessionEvent::ToolCall(_)));
-        assert!(matches!(events[2], SessionEvent::ToolResult(_)));
-        assert!(matches!(events[3], SessionEvent::AssistantMessage(_)));
-    }
-
     // ── 按会话取事件 / 持锁只读（2026-10 性能）──────────────────────────
 
     fn user_in(session: &str, content: &str) -> SessionEvent {
@@ -416,112 +341,6 @@ mod tests {
             one * 10 < full,
             "按会话取事件应显著小于全量克隆：one={one} full={full}"
         );
-    }
-
-    #[test]
-    fn insert_after_sequence_skips_model_step_events() {
-        // 模型往返观测（2026-10-19）也属于本轮：最终回答必须排在它之后，
-        // 否则投影会变成 [用户, 回答, assistant(tool_use), tool]——回答跑
-        // 到工具调用前面（显示与上下文双双错位）。
-        use crate::event::ToolCallEvent;
-        let log = EventLog::new();
-        log.append(SessionEvent::UserMessage(UserMessage {
-            session: None,
-            content: "跑一下".into(),
-            timestamp: 1_700_000_000,
-            message_sequence: Some(1),
-            source: None,
-            images: vec![],
-            files: vec![],
-        }));
-        log.append(SessionEvent::ModelStep(crate::event::ModelStepEvent {
-            step_index: 0,
-            model: "m".into(),
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            tool_call_ids: vec!["call_1".into()],
-            turn: None,
-            elapsed_ms: Some(1),
-            started_at_ms: 1,
-            session: None,
-        }));
-        log.append(SessionEvent::ToolCall(ToolCallEvent {
-            session: None,
-            id: "call_1".into(),
-            name: "bash".into(),
-            arguments: "{}".into(),
-            started_at_ms: None,
-        }));
-        log.append(SessionEvent::ToolResult(crate::event::ToolResultEvent {
-            session: None,
-            tool_call_id: "call_1".into(),
-            result: "ok".into(),
-            images: vec![],
-            elapsed_ms: None,
-        }));
-        log.insert_after_sequence(
-            1,
-            SessionEvent::AssistantMessage(AssistantMessage {
-                timestamp: 0,
-                session: None,
-                content: "完成".into(),
-                reasoning_content: None,
-                tool_calls: vec![],
-            }),
-        );
-        let events = log.log();
-        assert_eq!(events.len(), 5);
-        assert!(matches!(events[1], SessionEvent::ModelStep(_)));
-        assert!(matches!(events[2], SessionEvent::ToolCall(_)));
-        assert!(matches!(events[3], SessionEvent::ToolResult(_)));
-        assert!(
-            matches!(events[4], SessionEvent::AssistantMessage(_)),
-            "{events:?}"
-        );
-    }
-
-    #[test]
-    fn insert_after_sequence_skips_reasoning_of_that_turn() {
-        // 推理也是本轮事件：最终回答必须排在它之后，不能插到推理前面
-        // （否则显示历史里回答会出现在"思考"之前）。
-        use crate::event::ToolCallEvent;
-        let log = EventLog::new();
-        log.append(SessionEvent::UserMessage(UserMessage {
-            session: None,
-            content: "跑一下".into(),
-            timestamp: 1_700_000_000,
-            message_sequence: Some(1),
-            source: None,
-            images: vec![],
-            files: vec![],
-        }));
-        log.append(SessionEvent::Reasoning(crate::event::ReasoningEvent {
-            content: "思考".into(),
-            timestamp: 100,
-            session: None,
-        }));
-        log.append(SessionEvent::ToolCall(ToolCallEvent {
-            session: None,
-            id: "call_1".into(),
-            name: "bash".into(),
-            arguments: "{}".into(),
-            started_at_ms: None,
-        }));
-        log.insert_after_sequence(
-            1,
-            SessionEvent::AssistantMessage(AssistantMessage {
-                timestamp: 0,
-                session: None,
-                content: "完成".into(),
-                reasoning_content: None,
-                tool_calls: vec![],
-            }),
-        );
-        let events = log.log();
-        assert_eq!(events.len(), 4);
-        assert!(matches!(events[1], SessionEvent::Reasoning(_)));
-        assert!(matches!(events[2], SessionEvent::ToolCall(_)));
-        assert!(matches!(events[3], SessionEvent::AssistantMessage(_)));
     }
 
     #[test]

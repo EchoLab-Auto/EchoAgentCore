@@ -21,11 +21,11 @@ y: 6720
 
 ## 落位与去重
 
-- **落位（插进时序，不追加到末尾）**：`state.ts::sessionMessagesFor` 先铺快照，再按实时窗口顺序合并——工具行命中则就地修补并把插入游标移到其后，命中快照已有条目只前移游标，新条目 `splice` 到游标处；游标尚未建立（前驱条目已被 1024 条窗口挤出）时按时间兜底插入（`timeInsertIndex`；快照里 backend 的时间来自 Core 的 carry-forward，可能偏早，故只作兜底）。一律 append 的结果就是推理/工具方块全落到主回复后面，刷新重建才恢复
+- **落位（快照顺序即权威顺序；2026-12 顺序修复）**：Core 的事件日志**只追加**，同会话轮次串行 → 该会话的顺序 = 它在日志里的先后（见 `echo-session/src/log.rs` 的顺序不变量）。`state.ts::sessionMessagesFor` 先铺快照（原序），再按实时窗口顺序合并：工具行命中就地修补；命中快照已有条目 → 视为已覆盖；水位线内但判据没命中 → 视为已覆盖；其余 = 快照之后的新条目 → 先把快照剩余条目铺完，再按窗口顺序追加。**不再按 `time` 找插入点**（`timeInsertIndexFrom` / `reorderLateArrivals` 已删，`clamp_times_monotonic` 也已删——它们都是在给上游「回答被插进本轮中间」的 bug 打补丁）
 - **水位线只对非推理生效**：`seq > 0 && seq <= baseSeq` 才视为「快照已覆盖」。推理**永不**按 seq 过滤——旧日志没有 `SessionEvent::Reasoning`（派生不含推理，却在算 `baseSeq` 时统计了推理条目的 seq，实时推理会自己把自己判成已覆盖而整条消失），且线上瘦身让两侧文本无法「完全相等」。Core 侧 `history_watermark` 同样排除 `reasoning` kind，两处判据刻意互不依赖（双保险）
 - **去重判据（宁可重复显示，不丢内容）**：`indexCoveredBySnapshot` 要求**同角色 + 同时间 + 内容兼容**——推理剥掉截断标记后比前缀（`reasoningCompatible`）、backend 允许互为前缀（流式副本是终值的前缀）、工具要求同名且快照已是完成态；水位线内的条目走 `strict` 只认完全相等（防「内容更全的新回答」被前缀判据吞掉），推理不参与 strict
 - **权威条目认领实时孪生**：`state_domains/timeline.ts::mergeTimelineEntry` 让 TrunkTimeline 增量先按 `tool_call_id` 修补工具行，否则认领 trunk 里的实时孪生（seq=0、同角色、时间 ±2s、内容兼容）就地升级并**保留 key**（Vue keyed 身份与入场动画不跳），都失败才追加。认领时**不复制 `incoming.seq`**：seq 只表示「来自权威序列」，补给实时推理会让它被 `baseSeq` 判成已覆盖而整条消失（思考 chip 不可见）；保持 0 = 「实时副本、快照未覆盖」，去重交给内容判据
-- **回归契约**：`__tests__/timeline-dedupe.test.ts`（快照已含的思考/工具不再追加、权威条目认领孪生保留 key）、`reasoning-visibility.test.ts`（高 `baseSeq` 下实时推理仍可见、带 seq 的非推理条目仍按水位线过滤）、`reasoning-order.test.ts`（推理插在两次工具调用之间）
+- **回归契约**：`__tests__/timeline-dedupe.test.ts`（快照已含的思考/工具不再追加、权威条目认领孪生保留 key）、`reasoning-visibility.test.ts`（高 `baseSeq` 下实时推理仍可见、带 seq 的非推理条目仍按水位线过滤）、`reasoning-order.test.ts`（快照含推理时不重复；快照之后的新推理接在末尾）、`session-history.test.ts`（快照顺序即权威顺序，未覆盖条目只接在末尾）
 
 ## 条目身份
 

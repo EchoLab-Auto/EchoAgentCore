@@ -256,11 +256,18 @@ impl Agent {
         Some((registration, snapshot, slot))
     }
 
+    /// 把一次 turn 的最终回答落进事件日志（**追加**，不插队）。
+    ///
+    /// 顺序不变量（2026-12）：同会话的轮次由 `session.turn_queue` 串行，一轮
+    /// 的事件（user → tool/推理/模型步 → 回答）天然连续，追加在日志尾部就是
+    /// 这一轮的最后一条。曾经用 `insert_after_sequence` 把回答"插回"那条
+    /// 用户事件之后（为并发分支归位）——它跨会话扫描、把别会话的事件当轮次
+    /// 边界，实测把回答插进了本轮中间。顺序 = 该会话事件在日志里的先后，
+    /// 读侧不做任何重排（见 `echo-session/src/log.rs` 的顺序不变量注释）。
     pub(super) async fn record_assistant_reply(
         &self,
         session: &Session,
         reply: String,
-        message_sequence: Option<u64>,
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> bool {
         if reply.trim().is_empty() {
@@ -270,36 +277,23 @@ impl Agent {
         if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return false;
         }
-        // The assistant reply is a durable event; the event log re-derives
-        // the trunk projection. When the reply answers a sequenced request
-        // (concurrent branches), insert it after that request's user event so
-        // the projected order matches request order.
         let event =
             echo_session::SessionEvent::AssistantMessage(echo_session::event::AssistantMessage {
                 // 落盘时刻 = 实时投影时刻（同一个事件前后脚发生），于是
-                // "派生历史"与"实时副本"的同一条回答时间同源，面板的
-                // `(role, time)` 身份才成立（见 `AssistantMessage::timestamp`）。
+                // "派生历史"与"实时副本"的同一条回答时间同源。
                 timestamp: chrono::Utc::now().timestamp(),
                 content: reply,
                 reasoning_content: None,
                 tool_calls: vec![],
                 session: Some(session.id.clone()),
             });
-        match message_sequence {
-            Some(sequence) => self.trunk.insert_event_after_sequence(sequence, event),
-            None => self.trunk.append_event(event),
-        }
+        self.trunk.append_event(event);
         true
     }
 
-    pub(crate) async fn record_control_reply(
-        &self,
-        session: &Session,
-        reply: String,
-        message_sequence: u64,
-    ) {
-        self.record_assistant_reply(session, reply, Some(message_sequence), None)
-            .await;
+    /// 控制回执（取消确认等）：也是一条回答，同样只追加。
+    pub(crate) async fn record_control_reply(&self, session: &Session, reply: String) {
+        self.record_assistant_reply(session, reply, None).await;
     }
 
     pub(crate) async fn process_recorded_message(
@@ -337,7 +331,6 @@ impl Agent {
         if let Err(error) = self.trunk.ensure_loaded_or_err().await {
             return Err(anyhow!("会话历史加载失败，已拒绝开始本轮对话：{error}"));
         }
-        let message_sequence = structured_message_sequence(content);
         let merge_cancel = cancel.clone();
         let branch_slot = tokio::select! {
             permit = self.turns.reply_branch_slots.acquire() => permit
@@ -367,12 +360,7 @@ impl Agent {
         drop(branch_slot);
         if let Ok(reply) = &result {
             if !self
-                .record_assistant_reply(
-                    session,
-                    reply.clone(),
-                    message_sequence,
-                    Some(&merge_cancel),
-                )
+                .record_assistant_reply(session, reply.clone(), Some(&merge_cancel))
                 .await
             {
                 return Err(anyhow!(TURN_CANCELLED));
