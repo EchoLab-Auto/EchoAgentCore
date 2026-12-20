@@ -18,7 +18,7 @@ y: 5040
 |---|---|---|
 | 有哪些通道、分成哪几大类 | `agent-module-provider-llm::channels`（表）→ `ApiChannels` 事件 | `state.apiChannels` |
 | 每条通道读哪些字段、默认值、端点、别名 | 同上（`ApiFieldRule` / `ApiChannelDefaults`） | `api-providers.ts` 只做查找与分组，**不出现任何通道名** |
-| 能不能查余额 / 查什么 | 同上（`balance` + `balance_domains`） | 按 `money` / `quota` / `none` 决定「查余额」/「查额度」/ 无入口 |
+| 能不能查余额 / 查什么 | 同上（`balance` + `balance_domains`） | 按 `money` / `quota` / `usage` / `none` 决定「查余额」/「查额度」/「查用量」/ 无入口 |
 | 通道表本身 | `QueryApiChannels` 命令（无载荷） | 进设置页与连接建立时各发一次 |
 
 两条硬规则（由 `web/src/__tests__/panel-renders-only.test.ts` 守着）：组件里不得出现 `provider === '…'` 这类按名字的能力判定；`api-providers.ts` 里不得出现具名通道条目（那就等于又攒了一份清单）。
@@ -59,7 +59,7 @@ y: 5040
 
 - **总览对比图**（Profiles 网格上方常驻，`formMode==='none'` 且有 profile 时显示）：「余额」与「用量（tokens / 小时）」两张 `NeumorphismChartLine`（height 220、smooth + area、**含坐标轴与横向网格**、legend 开；栅格 `minmax(420px, 1fr)`——宽屏并排各约 834px、窄屏堆叠；X 轴标签由 ui-frame 按宽度自动抽稀），多 profile 经**公共小时桶对齐**（余额前向填充、用量空桶补 0）；下方一行估算费用摘要（`近 7 天估算费用：<profile> 约 ¥x.xx …`，按 `[agent.pricing]` 定价估算，缓存命中按命中价计）
 - **卡片小图**：每张 profile 卡内嵌两张 sparkline（height 56、无轴无网格无点、legend 关；栅格 `minmax(150px, 1fr)`——卡宽 ≥约 330px 时两张并排）——「余额 · 近 7 天」+「用量 · 近 7 天 N tokens · 约 ¥x」；余额 ≥2 个采样点 / 有用量数据才显示；tooltip 金额与 token 缩写（K/M）格式化经 ui-frame `NeumorphismChartLine` 的 `valueFormatter` prop
-- **余额 / 额度行**（能力来自 Core 的 `balance` 与 `balance_domains`，前端不含 provider 名单）：`money` →「查余额」（DeepSeek 官方 `/user/balance`，Anthropic/OpenAI/beta 端点自动归一到 `{root}/user/balance`；主金额下方附**分账行**「充值 ¥xx · 赠送 ¥xx」，随 `granted`/`topped_up` 回推；`¥110.00` 形态，USD 用 `$`，其他币种后缀）；`quota` →「查额度」（ChatGPT 订阅的配额百分比，**不是金额**，故不落余额快照、不拆分账行）；`none` → 不显示入口。失败显示错误文本；查询加载态互斥、一次一个目标；查询成功即刷新该目标指标（新快照即时进图）。**余额采样互斥**：手动查询与周期任务共用锁，周期任务 `try_lock` 跳过（避免慢查询叠加 tick 造成同秒重复采样）
+- **余额 / 额度行**（能力来自 Core 的 `balance` 与 `balance_domains`，前端不含 provider 名单）：`money` →「查余额」（DeepSeek 官方 `/user/balance`，Anthropic/OpenAI/beta 端点自动归一到 `{root}/user/balance`；主金额下方附**分账行**「充值 ¥xx · 赠送 ¥xx」，随 `granted`/`topped_up` 回推；`¥110.00` 形态，USD 用 `$`，其他币种后缀）；`quota` →「查额度」（ChatGPT 订阅的配额百分比，**不是金额**，故不落余额快照、不拆分账行）；`usage` →「查用量」（OpenCode Go 的 `5 小时 / 周 / 月` 三窗口用量：卡片显示三行「标签 + 进度条 + 百分比」，行 tooltip 带重置倒计时；进设置页自动查一次，也可点「查用量」刷新；同样不落余额快照）；`none` → 不显示入口。失败显示错误文本；查询加载态互斥、一次一个目标；查询成功即刷新该目标指标（新快照即时进图）。**余额采样互斥**：手动查询与周期任务共用锁，周期任务 `try_lock` 跳过（避免慢查询叠加 tick 造成同秒重复采样）
 - **数据健壮性**：`api-metrics` 的 `plausibleBalances` 剔除 `total < 0` 的异常余额采样（上游偶发抖动，实测出现过 `-0.31`）——单点负值会把 Y 轴下限拽到负数，真实数据被压成窄带；0 视为合法（账户耗尽）
 - **刷新**：总览标题行「刷新」按钮（`QueryApiMetrics{name:''}` 全量）+ 每 5 分钟自动刷新；空数据显示「数据积累中」提示（说明采样周期）。工具函数与对齐算法在 `api-metrics.ts`
 

@@ -1,4 +1,8 @@
-//! 账户余额查询（DeepSeek `/user/balance`）。
+//! 账户余额 / 订阅额度 / 用量窗口查询。
+//!
+//! 三个通道各走各的端点：DeepSeek 的 `/user/balance`（金额）、ChatGPT 的
+//! `/backend-api/codex/usage`（单一配额窗口）、OpenCode Go 的
+//! `/inference/go/v1/usage`（5 小时 / 周 / 月三窗口）。
 //!
 //! ## 为什么归本模块
 //!
@@ -38,6 +42,25 @@ pub struct BalanceFetch {
     /// （百分比塞 `total`、套餐名塞 `currency`），够用但读起来别扭。新增的
     /// 明细是"配额窗口 + 重置卡 + 付费余额"，塞不进金额语义。
     pub quota: Option<BalanceQuota>,
+    /// 多窗口用量（只有 `opencode-go` 有；其它通道为空）。
+    ///
+    /// 与 `quota` 分开：后者是 ChatGPT 专属形状（套餐、重置卡、付费余额）。
+    pub windows: Vec<BalanceWindow>,
+}
+
+/// 一条用量窗口（OpenCode Go 的 5 小时 / 周 / 月窗口）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BalanceWindow {
+    /// 窗口标识（`rolling` / `weekly` / `monthly`）。
+    pub id: String,
+    /// 已用百分比（0-100）。
+    pub used_percent: u32,
+    /// 是否已触顶（`status = "rate-limited"`）。
+    pub reached: bool,
+    /// 下次重置的 Unix 秒；0 = 未知。
+    pub reset_at: u64,
+    /// 距离重置还有多少秒；0 = 未知或已到期。
+    pub reset_after_seconds: u64,
 }
 
 /// 订阅配额的明细（`/backend-api/codex/usage` 的窄投影）。
@@ -95,19 +118,161 @@ pub fn parse_amount(text: &str) -> f64 {
     text.trim().parse::<f64>().unwrap_or(0.0)
 }
 
-/// 请求供应商余额/额度（15s 超时；**无副作用**——不 emit、不记录，
+/// 请求供应商余额/额度/用量（15s 超时；**无副作用**——不 emit、不记录，
 /// 供手动查询与周期快照共用）。
 ///
 /// 按 provider 分流：
 /// - `openai-chatgpt`：走 [`crate::chatgpt::usage`]，把配额百分比塞进 `total`，
 ///   `plan_type` 塞进 `currency`，`granted` / `topped_up` 留空——语义对齐
 ///   「总余额 / 币种」但不真的是钱。人话摘要由宿主 `api_admin` 拼。
+/// - `opencode-go`：走 `/inference/go/v1/usage`，结果在 [`BalanceFetch::windows`]
+///   （三窗口列表），金额字段留空。
 /// - 其它（DeepSeek）：走 `/user/balance`。
 pub async fn fetch_balance(probe: &ProviderConfig) -> Result<BalanceFetch, String> {
     if probe.provider == "openai-chatgpt" {
         return fetch_chatgpt_quota(probe.proxy_url.as_deref()).await;
     }
+    if probe.provider == "opencode-go" {
+        return fetch_opencode_go_usage(probe).await;
+    }
     fetch_deepseek_balance(probe).await
+}
+
+/// 从聊天 `base_url` 推导 OpenCode Go 的用量窗口端点。
+///
+/// 聊天端点经 [`crate::opencode_base_url`] 归一化成 `…/inference/go/openai/v1`；
+/// 用量端点在同一个网关根的 `/v1/usage` 上（官方文档：
+/// `GET https://opencode.ai/inference/go/v1/usage`）。只认 `/inference/go` 这一段；
+/// 找不到返回 `None`（不猜别的路径）。
+pub fn opencode_usage_endpoint(base_url: &str) -> Option<String> {
+    let base = crate::opencode_base_url(base_url);
+    let marker = "/inference/go";
+    let idx = base.find(marker)?;
+    let after = &base[idx + marker.len()..];
+    if !after.is_empty() && !after.starts_with('/') {
+        return None;
+    }
+    Some(format!("{}{marker}/v1/usage", &base[..idx]))
+}
+
+#[derive(serde::Deserialize)]
+struct OpenCodeUsageResponse {
+    #[serde(default)]
+    usage: Option<OpenCodeUsageRoot>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct OpenCodeUsageRoot {
+    #[serde(default)]
+    rolling: Option<OpenCodeUsageEntry>,
+    #[serde(default)]
+    weekly: Option<OpenCodeUsageEntry>,
+    #[serde(default)]
+    monthly: Option<OpenCodeUsageEntry>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenCodeUsageEntry {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    percent: u32,
+    #[serde(default)]
+    resets_at: String,
+}
+
+/// 解析 `/inference/go/v1/usage` 的响应为三窗口列表（固定顺序：5 小时 → 周 → 月）。
+///
+/// `resetsAt` 是 ISO 8601（UTC），换算成 Unix 秒；`reset_after_seconds`
+/// 按 `now_secs` 算（已过期的窗口记 0）。解析不了的时间当 0（未知），
+/// 不让整份结果失败——窗口的百分比仍然可读。
+pub fn parse_opencode_usage_windows(
+    text: &str,
+    now_secs: i64,
+) -> Result<Vec<BalanceWindow>, String> {
+    let parsed: OpenCodeUsageResponse =
+        serde_json::from_str(text).map_err(|e| format!("OpenCode Go 用量响应解析失败: {e}"))?;
+    let usage = parsed
+        .usage
+        .ok_or_else(|| "OpenCode Go 用量响应缺少 usage".to_string())?;
+    let now = now_secs.max(0) as u64;
+    let mut out = Vec::new();
+    for (id, entry) in [
+        ("rolling", usage.rolling),
+        ("weekly", usage.weekly),
+        ("monthly", usage.monthly),
+    ] {
+        let Some(entry) = entry else { continue };
+        let reset_at = chrono::DateTime::parse_from_rfc3339(entry.resets_at.trim())
+            .map(|dt| dt.timestamp().max(0) as u64)
+            .unwrap_or(0);
+        out.push(BalanceWindow {
+            id: id.to_string(),
+            used_percent: entry.percent,
+            reached: entry.status.eq_ignore_ascii_case("rate-limited"),
+            reset_at,
+            reset_after_seconds: reset_at.saturating_sub(now),
+        });
+    }
+    if out.is_empty() {
+        return Err("OpenCode Go 用量响应里没有任何窗口".into());
+    }
+    Ok(out)
+}
+
+/// 请求 OpenCode Go 用量窗口（`/inference/go/v1/usage`；15s 超时；无副作用）。
+///
+/// 与聊天同一口径的两个头：`x-opencode-session`（网关路由 / 缓存用的稳定会话
+/// id）与自报 `user-agent`。代理走 `proxy_mode` 三态（非 ChatGPT 通道默认直连）。
+async fn fetch_opencode_go_usage(probe: &ProviderConfig) -> Result<BalanceFetch, String> {
+    let api_key = probe.api_key.trim();
+    if api_key.is_empty() {
+        return Err("缺少 API Key，无法查询用量".into());
+    }
+    let Some(endpoint) = opencode_usage_endpoint(&probe.base_url) else {
+        return Err(format!(
+            "无法从 base_url 推导 OpenCode Go 用量端点（应指向 …/inference/go…）：{}",
+            probe.base_url
+        ));
+    };
+    let choice =
+        crate::providers::transport::choice(probe.proxy_mode, false, probe.proxy_url.as_deref());
+    let client = crate::providers::transport::client_with(choice);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let response = client
+            .get(&endpoint)
+            .bearer_auth(api_key)
+            .header("x-opencode-session", crate::new_session_id())
+            .header("user-agent", crate::client_user_agent())
+            .send()
+            .await
+            .map_err(|e| format!("请求失败: {e}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| format!("读取响应失败: {e}"))?;
+        Ok::<(reqwest::StatusCode, String), String>((status, text))
+    })
+    .await;
+    match result {
+        Ok(Ok((status, text))) => {
+            if !status.is_success() {
+                return Err(format!("HTTP {status}: {}", truncate(&text, 200)));
+            }
+            let now = chrono::Utc::now().timestamp();
+            let windows = parse_opencode_usage_windows(&text, now)?;
+            let available = windows.iter().all(|w| !w.reached);
+            Ok(BalanceFetch {
+                available,
+                windows,
+                ..Default::default()
+            })
+        }
+        Ok(Err(message)) => Err(message),
+        Err(_) => Err("请求超时（>15s）".into()),
+    }
 }
 
 /// ChatGPT 订阅额度 → `BalanceFetch` 的窄投影。
@@ -139,6 +304,7 @@ async fn fetch_chatgpt_quota(proxy_url: Option<&str>) -> Result<BalanceFetch, St
             unlimited: usage.unlimited,
             spend_control_reached: usage.spend_control_reached,
         }),
+        windows: Vec::new(),
     })
 }
 
@@ -210,8 +376,9 @@ async fn fetch_deepseek_balance(probe: &ProviderConfig) -> Result<BalanceFetch, 
                     .map(|i| i.topped_up_balance.clone())
                     .unwrap_or_default(),
                 currency: info.map(|i| i.currency.clone()).unwrap_or_default(),
-                // 金额类通道没有配额窗口，明确留空（不是"查不到"）。
+                // 金额类通道没有配额 / 用量窗口，明确留空（不是"查不到"）。
                 quota: None,
+                windows: Vec::new(),
             })
         }
         Ok(Err(message)) => Err(message),
@@ -269,6 +436,61 @@ mod tests {
             .await
             .expect_err("非 DeepSeek 必须失败");
         assert!(error.contains("api.example.com"), "{error}");
+    }
+
+    /// OpenCode Go 用量端点：各种 base_url 写法都要归一化到 `/inference/go/v1/usage`。
+    #[test]
+    fn opencode_usage_endpoint_derives_from_chat_base() {
+        for base in [
+            "https://opencode.ai/inference",
+            "https://opencode.ai/inference/go",
+            "https://opencode.ai/inference/go/",
+            "https://opencode.ai/inference/go/openai/v1",
+            "https://opencode.ai/inference/go/openai/v1/",
+            "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        ] {
+            assert_eq!(
+                opencode_usage_endpoint(base).as_deref(),
+                Some("https://opencode.ai/inference/go/v1/usage"),
+                "base_url = {base}"
+            );
+        }
+        assert!(opencode_usage_endpoint("https://example.com/v1").is_none());
+    }
+
+    /// 三窗口解析：顺序固定（5 小时 → 周 → 月）、状态映射、时间换算与倒计时。
+    #[test]
+    fn parses_opencode_usage_windows() {
+        let body = r#"{
+          "usage": {
+            "rolling": {"status":"ok","percent":2,"resetsAt":"2026-12-21T00:08:08.000Z"},
+            "weekly": {"status":"rate-limited","percent":100,"resetsAt":"2026-12-21T00:00:00.000Z"},
+            "monthly": {"status":"ok","percent":29,"resetsAt":"2026-12-27T22:04:52.000Z"}
+          }
+        }"#;
+        // 取一个比第一个重置时间早 392 秒的时刻：rolling 倒计时 = 392s。
+        let now = 1_797_811_688 - 392;
+        let windows = parse_opencode_usage_windows(body, now).expect("解析成功");
+        let ids: Vec<&str> = windows.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, vec!["rolling", "weekly", "monthly"]);
+        assert_eq!(windows[0].used_percent, 2);
+        assert_eq!(windows[0].reset_at, 1_797_811_688);
+        assert_eq!(windows[0].reset_after_seconds, 392);
+        assert!(!windows[0].reached);
+        assert!(windows[1].reached, "status = rate-limited 要标为触顶");
+        assert_eq!(windows[2].used_percent, 29);
+
+        // 已过期的时间不产生负倒计时。
+        let late = parse_opencode_usage_windows(body, 1_797_900_000).expect("解析成功");
+        assert_eq!(late[0].reset_after_seconds, 0);
+    }
+
+    /// 响应缺 usage / 空窗口 / 不是 JSON → 报错，不假装 0 窗口成功。
+    #[test]
+    fn opencode_usage_rejects_malformed_or_empty_body() {
+        assert!(parse_opencode_usage_windows("not json", 0).is_err());
+        assert!(parse_opencode_usage_windows("{}", 0).is_err());
+        assert!(parse_opencode_usage_windows(r#"{"usage":{}}"#, 0).is_err());
     }
 
     /// 缺 key 时不去打网络（避免把"没配 key"报成网络错误）。

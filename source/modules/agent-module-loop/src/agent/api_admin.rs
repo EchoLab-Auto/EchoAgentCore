@@ -18,7 +18,7 @@
 //! 同输出——复制是"模块不依赖宿主配置类型"的代价，测试是这笔代价的利息。
 
 use super::*;
-use agent_module_management::protocol::ApiQuota;
+use agent_module_management::protocol::{ApiQuota, ApiUsageWindow};
 use agent_module_provider_llm::api_admin::{self as admin_api, ApiAdminHost, ApiSnapshot};
 
 /// 本 agent **生效 API** 的唯一解析口径（2026-11）。
@@ -875,6 +875,8 @@ impl Agent {
     /// - `openai-chatgpt`：调 `/backend-api/codex/usage`，把配额百分比、
     ///   套餐、重置时间塞进 `ApiBalanceResult`，**不落余额快照**（语义不同，
     ///   进了图表会被当成 CNY 金额）。
+    /// - `opencode-go`：调 `/inference/go/v1/usage`，三个用量窗口（5 小时 / 周 /
+    ///   月）进 `usage_windows`，同样**不落余额快照**。
     /// - 其它（DeepSeek）：走 `/user/balance`，成功落一条本地余额快照。
     pub(crate) async fn query_api_balance(&self, name: &str) {
         // 手动「查余额」与周期快照共用同一把锁（2026-10 审计 P2）：慢查询
@@ -905,8 +907,10 @@ impl Agent {
         match fetch_balance(&probe).await {
             Ok(fetched) => {
                 // 成功即落快照：手动查询与周期任务共享同一数据源。
-                // ChatGPT 通道跳过——它的"金额"其实是百分比，不是钱。
-                if !is_chatgpt {
+                // ChatGPT（配额）与 OpenCode Go（用量窗口）跳过——它们的"数"
+                // 不是金额，进了余额图会被当成 CNY / USD。
+                let is_money = fetched.quota.is_none() && fetched.windows.is_empty();
+                if is_money {
                     if let Some(store) = self.metrics() {
                         store.record_balance(
                             name,
@@ -919,11 +923,24 @@ impl Agent {
                 }
                 let message = if is_chatgpt {
                     chatgpt_quota_summary(&fetched)
+                } else if !fetched.windows.is_empty() {
+                    opencode_go_usage_summary(&fetched)
                 } else if fetched.available {
                     "余额已更新".into()
                 } else {
                     "账户当前不可用（余额不足或已停用）".into()
                 };
+                let usage_windows: Vec<ApiUsageWindow> = fetched
+                    .windows
+                    .iter()
+                    .map(|window| ApiUsageWindow {
+                        id: window.id.clone(),
+                        used_percent: window.used_percent,
+                        reached: window.reached,
+                        reset_at: window.reset_at,
+                        reset_after_seconds: window.reset_after_seconds,
+                    })
+                    .collect();
                 self.emit(BackendEvent::ApiBalanceResult {
                     name: name.into(),
                     ok: true,
@@ -946,6 +963,7 @@ impl Agent {
                         unlimited: quota.unlimited,
                         spend_control_reached: quota.spend_control_reached,
                     }),
+                    usage_windows,
                 });
             }
             Err(message) => self.emit_balance_fail(name, message).await,
@@ -964,6 +982,7 @@ impl Agent {
             currency: String::new(),
             message,
             quota: None,
+            usage_windows: Vec::new(),
         });
     }
 
@@ -1273,6 +1292,58 @@ fn chatgpt_quota_summary(fetched: &BalanceFetch) -> String {
     }
 }
 
+/// OpenCode Go 的三个用量窗口 → 人话摘要（面板把它当 tooltip）。
+///
+/// 例：`OpenCode Go 用量：5 小时 2%，约 4 小时 58 分后重置 · 本周 10%，约 2 天 16 小时后重置 · 本月 29%，约 8 天 14 小时后重置`
+fn opencode_go_usage_summary(fetched: &BalanceFetch) -> String {
+    let parts: Vec<String> = fetched
+        .windows
+        .iter()
+        .map(|window| {
+            let label = match window.id.as_str() {
+                "rolling" => "5 小时",
+                "weekly" => "本周",
+                "monthly" => "本月",
+                other => other,
+            };
+            let mut part = format!("{label} {}%", window.used_percent);
+            if window.reached {
+                part.push_str("（已达上限）");
+            }
+            if window.reset_after_seconds > 0 {
+                part.push_str(&format!(
+                    "，约 {}后重置",
+                    countdown_text(window.reset_after_seconds)
+                ));
+            } else if window.reset_at > 0 {
+                let reset = chrono::DateTime::from_timestamp(window.reset_at as i64, 0)
+                    .map(|utc| {
+                        utc.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+                            .format("%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| format!("unix {}", window.reset_at));
+                part.push_str(&format!("，{reset} 重置"));
+            }
+            part
+        })
+        .collect();
+    format!("OpenCode Go 用量：{}", parts.join(" · "))
+}
+
+/// 秒 → “N 天 N 小时” / “N 小时 N 分” / “N 分”。
+fn countdown_text(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    if hours >= 24 {
+        format!("{} 天 {} 小时", hours / 24, hours % 24)
+    } else if hours > 0 {
+        format!("{hours} 小时 {minutes} 分")
+    } else {
+        format!("{minutes} 分")
+    }
+}
+
 /// 用结构化明细拼配额摘要（人话，一行）。
 ///
 /// 为什么不复用 [`ChatGptUsage::human_summary`]：那份活在上游模块里、不带
@@ -1562,6 +1633,45 @@ mod snapshot_parity_tests {
             ..quota
         };
         assert!(quota_summary(&none).contains("无重置卡"));
+    }
+
+    /// OpenCode Go 的用量摘要：三个窗口都要出现，触顶与重置倒计时都要说。
+    #[test]
+    fn opencode_go_usage_summary_lists_three_windows_and_resets() {
+        use agent_module_provider_llm::balance::BalanceWindow;
+        let fetched = BalanceFetch {
+            available: false,
+            windows: vec![
+                BalanceWindow {
+                    id: "rolling".into(),
+                    used_percent: 2,
+                    reached: false,
+                    reset_at: 0,
+                    reset_after_seconds: 4 * 3600 + 58 * 60,
+                },
+                BalanceWindow {
+                    id: "weekly".into(),
+                    used_percent: 100,
+                    reached: true,
+                    reset_at: 0,
+                    reset_after_seconds: 2 * 86400 + 16 * 3600,
+                },
+                BalanceWindow {
+                    id: "monthly".into(),
+                    used_percent: 29,
+                    reached: false,
+                    reset_at: 0,
+                    reset_after_seconds: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        let text = opencode_go_usage_summary(&fetched);
+        assert!(text.contains("5 小时 2%"), "{text}");
+        assert!(text.contains("约 4 小时 58 分后重置"), "{text}");
+        assert!(text.contains("本周 100%（已达上限）"), "{text}");
+        assert!(text.contains("约 2 天 16 小时后重置"), "{text}");
+        assert!(text.contains("本月 29%"), "{text}");
     }
 
     /// 模块侧的 [`ApiSnapshot`] 复制了 `AgentConfig` 的四个解析口径。

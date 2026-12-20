@@ -241,7 +241,7 @@ const SPECS: &[Spec] = &[
         api_key_rule: USED,
         thinking_rule: USED,
         reasoning_rule: USED,
-        balance: ApiBalanceCapability::None,
+        balance: ApiBalanceCapability::Usage,
         balance_domains: &[],
         login: None,
         model_placeholder: "",
@@ -581,6 +581,15 @@ mod tests {
         assert_eq!(
             balance_capability("chatgpt", ""),
             ApiBalanceCapability::Quota
+        );
+        // OpenCode Go：多窗口用量（5 小时 / 周 / 月）；Zen（按量）没有用量窗口接口。
+        assert_eq!(
+            balance_capability("opencode-go", "https://opencode.ai/inference/go/openai/v1"),
+            ApiBalanceCapability::Usage
+        );
+        assert_eq!(
+            balance_capability("opencode", "https://opencode.ai/inference/openai/v1"),
+            ApiBalanceCapability::None
         );
         // 域名特例：中转站填 DeepSeek 官方端点
         assert_eq!(

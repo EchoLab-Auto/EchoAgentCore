@@ -121,6 +121,8 @@ pub fn declarations() -> String {
     // 传递闭包收集，不显式声明生成物里就只有一个悬空的 `ApiQuota` 名字
     // （实测就是这么发现的：`quota?: ApiQuota | null` 而类型本身没生成）。
     out.push_str(&decl::<super::ApiQuota>());
+    // 多窗口用量（2026-12）：`ApiBalanceResult.usage_windows` 引用它。
+    out.push_str(&decl::<super::ApiUsageWindow>());
     out.push_str(&decl::<super::ApiMetricsEntry>());
     out.push_str(&decl::<super::ApiBalancePoint>());
     out.push_str(&decl::<super::ApiUsagePoint>());

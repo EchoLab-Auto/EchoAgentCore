@@ -53,7 +53,7 @@ pub struct ApiFieldRule {
     pub note: String,
 }
 
-/// 余额 / 额度查询能力。
+/// 余额 / 额度 / 用量查询能力。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +62,8 @@ pub enum ApiBalanceCapability {
     Money,
     /// 订阅配额（ChatGPT `/backend-api/codex/usage`，不是钱）。
     Quota,
+    /// 多窗口订阅用量（OpenCode Go `/inference/go/v1/usage`：5 小时 / 周 / 月）。
+    Usage,
     /// 没有查询接口。
     None,
 }

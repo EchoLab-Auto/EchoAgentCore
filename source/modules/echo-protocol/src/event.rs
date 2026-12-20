@@ -1182,6 +1182,13 @@ pub enum BackendEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
         quota: Option<ApiQuota>,
+        /// 多窗口用量（OpenCode Go 的 5 小时 / 周 / 月窗口）；空 = 该通道不用窗口计量。
+        ///
+        /// 与 `quota` 分开：`ApiQuota` 的形状是 ChatGPT 专属（套餐类型、重置卡、
+        /// 付费余额），窗口列表塞进去只会让每个消费方先判断"这份配额是不是 ChatGPT"。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+        usage_windows: Vec<ApiUsageWindow>,
     },
     /// API profile 指标时间序列（响应 `QueryApiMetrics`）：Core 本地积累的
     /// 余额快照（`balance_snapshot_secs` 周期采样）与 token 用量（每次 LLM
@@ -1995,6 +2002,26 @@ pub struct ApiQuota {
     pub unlimited: bool,
     /// 消费控制是否已触顶。
     pub spend_control_reached: bool,
+}
+
+/// 一条用量窗口（[`BackendEvent::ApiBalanceResult`] 的 `usage_windows`）。
+///
+/// 目前只有 OpenCode Go 订阅通道用：`rolling`（5 小时）/ `weekly` / `monthly`。
+/// 全部字段都是**原始值**：`id` 是上游的窗口名、`used_percent` 是已用百分比；
+/// 中文标签与重置文案由消费方（面板）负责。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+pub struct ApiUsageWindow {
+    /// 窗口标识（上游原文：`rolling` / `weekly` / `monthly`）。
+    pub id: String,
+    /// 已用百分比（0-100）。
+    pub used_percent: u32,
+    /// 是否已触顶（上游 `status = "rate-limited"`）。
+    pub reached: bool,
+    /// 下次重置的 Unix 秒；0 = 未知。
+    pub reset_at: u64,
+    /// 距离重置还有多少秒；0 = 未知或已到期。
+    pub reset_after_seconds: u64,
 }
 
 /// 单个 API profile 的指标序列（[`BackendEvent::ApiMetrics`] 元素）。
