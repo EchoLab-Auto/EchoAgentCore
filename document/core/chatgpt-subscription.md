@@ -180,6 +180,24 @@ originator: codex_cli_rs
 `total`、套餐名塞 `currency`），`ApiBalanceResult.quota` 是后加的明细
 （窗口 / 重置卡 / 付费余额），面板按它格式化；借位字段只为兼容保留。
 
+## prompt cache 亲和（`session-id` 头）
+
+ChatGPT 后端按 Responses 请求头的 `session-id` 决定 prompt cache 的亲和
+路由（Codex CLI `core/src/client.rs` 原话：ChatGPT derives cache affinity
+from the Responses session-id header）。同一对话的请求只有带同一个
+session-id 才会落到同一后端，前缀缓存才命中。
+
+- `ChatGptProvider` 构造时用 `crate::new_session_id()` 生成一个实例级
+  session id；`send_with_retry` 的每个请求带 `session-id: <id>`，请求体
+  的 `prompt_cache_key` 同值（Codex 两者都发）。
+- 2026-12 实测：不带 → 两天命中率 17.8%（350 次里 284 次 0 命中）；同一
+  请求带同一个 session-id 连发 → 第 2 次起 `cached_tokens` ≈ input 的 99%；
+  只发 `prompt_cache_key` 不加头 **不生效**。
+- 会话级 API 覆盖（`session_providers`）每个会话有独立 provider 实例，
+  天然「一对话一 id」；persona 级共享的 provider 是所有会话共用一个 id
+  （与 opencode 的 `x-opencode-session` 同口径：`ChatRequest` 不带对话
+  身份）。
+
 ## 风险边界（必须知情）
 
 1. **client_id 是 Codex CLI 的，不是发给第三方程序的**。这是全生态的普遍做法

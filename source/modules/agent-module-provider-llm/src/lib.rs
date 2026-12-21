@@ -461,13 +461,18 @@ pub(crate) fn client_user_agent() -> String {
     format!("echo-agent/{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// 生成一个 OpenCode 网关的稳定会话 id（`ses_` 前缀 + 32 位十六进制）。
+/// 生成一个 provider 实例级的会话 id（`ses_` 前缀 + 32 位十六进制）。
+///
+/// 两个消费者：OpenCode 网关的 `x-opencode-session` 头，以及 ChatGPT 订阅
+/// 通道的 `session-id` 头（prompt cache 亲和路由，见 `chatgpt::responses`
+/// 的 `ChatGptProvider::session_id`）。
 ///
 /// **稳定性口径**：provider 实例级——同一次进程内、同一 profile 的所有请求
 /// 共用一个 id，重启后换新。官方要的是"每个对话一个"，本项目的
 /// `ChatRequest` 不携带对话身份，无法做到逐对话；共用 id 只影响网关侧的
 /// 路由与 prompt cache 复用率（功能不受影响），比把对话 id 一路穿到
-/// 35 处构造函数里划算。
+/// 35 处构造函数里划算。会话级 API 覆盖（`session_providers`）每个会话
+/// 有独立 provider 实例，因此天然一对话一 id。
 pub(crate) fn new_session_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);

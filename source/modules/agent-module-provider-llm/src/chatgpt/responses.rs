@@ -88,6 +88,14 @@ pub struct ChatGptProvider {
     /// 出口代理的**实时**来源（宿主注入）。每请求解析一次：代理可能在 Core
     /// 起来之后才启动、也可能换端口重启，快照过期就是死地址。
     proxy_resolver: Option<ProxyResolver>,
+    /// prompt cache 亲和用的会话 id（provider 实例级，见 [`crate::new_session_id`]）。
+    ///
+    /// ChatGPT 后端按 Responses 请求头 `session-id` 决定缓存亲和路由
+    /// （Codex CLI 源码：ChatGPT derives cache affinity from the Responses
+    /// session-id header）。不带它，同一对话的连续请求会被随机分流到不同
+    /// 后端，前缀缓存几乎打不中（2026-12 实测：两天 17.8%；带上后同一请求
+    /// 第二次即命中 99%）。请求体里的 `prompt_cache_key` 同值。
+    session_id: String,
 }
 
 impl ChatGptProvider {
@@ -138,6 +146,7 @@ impl ChatGptProvider {
             proxy_url: proxy_url.map(str::to_string),
             proxy_allow_env: allow_env_proxy,
             proxy_resolver: None,
+            session_id: crate::new_session_id(),
         })
     }
 
@@ -249,6 +258,28 @@ impl ChatGptProvider {
     }
 }
 
+/// 发给 ChatGPT 后端的公共请求头：鉴权、官方 CLI 身份、prompt cache 亲和。
+///
+/// 单独提出来是为了让单测能钉住 `session-id`（见 [`ChatGptProvider::session_id`]）：
+/// 它是 prompt cache 亲和的开关，删掉不会报错，只会悄悄退回 ~18% 的命中率。
+fn apply_request_headers(
+    builder: reqwest::RequestBuilder,
+    auth: &ChatGptAuth,
+    session_id: &str,
+) -> reqwest::RequestBuilder {
+    builder
+        .bearer_auth(&auth.access_token)
+        .header("chatgpt-account-id", &auth.account_id)
+        // 官方 CLI 的身份标识（二进制里的字面量）。如实上报，不伪装成
+        // 别的软件——伪装只会更容易被判定异常。
+        .header("originator", "codex_cli_rs")
+        .header("accept", "text/event-stream")
+        // prompt cache 亲和：ChatGPT 后端按这个头把同一对话的请求路由到
+        // 同一后端（Codex CLI 的 client.rs 同款）。不带它，同对话的连续
+        // 请求会被随机分流，前缀缓存几乎打不中。
+        .header("session-id", session_id)
+}
+
 #[async_trait]
 impl LlmProvider for ChatGptProvider {
     fn name(&self) -> &str {
@@ -303,17 +334,11 @@ impl ChatGptProvider {
         let client = self.client_now()?;
         let mut last: Option<String> = None;
         for attempt in 1..=ATTEMPTS {
-            let outcome = client
-                .post(self.endpoint())
-                .bearer_auth(&auth.access_token)
-                .header("chatgpt-account-id", &auth.account_id)
-                // 官方 CLI 的身份标识（二进制里的字面量）。如实上报，不伪装成
-                // 别的软件——伪装只会更容易被判定异常。
-                .header("originator", "codex_cli_rs")
-                .header("accept", "text/event-stream")
-                .body(payload.clone())
-                .send()
-                .await;
+            let outcome =
+                apply_request_headers(client.post(self.endpoint()), auth, &self.session_id)
+                    .body(payload.clone())
+                    .send()
+                    .await;
             match outcome {
                 Ok(response) => return Ok(response),
                 Err(error) => {
@@ -342,7 +367,12 @@ impl ChatGptProvider {
         tx: Option<mpsc::UnboundedSender<ChatChunk>>,
     ) -> Result<ChatResponse, LlmError> {
         let mut auth = self.fresh_auth().await?;
-        let body = build_request_body(request, &self.model, self.reasoning_effort);
+        // prompt cache 亲和：`prompt_cache_key` 与请求头 `session-id` 同值
+        // （Codex CLI 两者都发；见 `ChatGptProvider::session_id`）。
+        let body = attach_prompt_cache_key(
+            build_request_body(request, &self.model, self.reasoning_effort),
+            &self.session_id,
+        );
         // 请求体先序列化成字节：重试时每次重建 RequestBuilder（它不可 Clone），
         // 序列化只做一次。
         let payload = serde_json::to_vec(&body)
@@ -825,6 +855,16 @@ pub(crate) fn build_request_body(
         echo_defs::ReasoningEffort::Max => "xhigh",
     };
     body["reasoning"] = json!({ "effort": level, "summary": "auto" });
+    body
+}
+
+/// 给请求体补上 prompt cache 亲和：`prompt_cache_key` = 会话 id。
+///
+/// 与请求头 `session-id` 同值（Codex CLI 两者都发）。2026-12 实测：上游
+/// 做亲和路由真正看的是 `session-id` 头（单发 `prompt_cache_key` 命中仍为
+/// 0）；body 里这个键是官方同款，一并带上保持一致。
+fn attach_prompt_cache_key(mut body: Value, session_id: &str) -> Value {
+    body["prompt_cache_key"] = json!(session_id);
     body
 }
 
@@ -1519,5 +1559,36 @@ mod tests {
             body["reasoning"]["summary"], "auto",
             "推理摘要靠 reasoning.summary 控制，不能被顺手删掉：{body}"
         );
+    }
+
+    /// prompt cache 亲和：每个 provider 实例一个会话 id，请求头 `session-id`
+    /// 与请求体 `prompt_cache_key` 都带上它（见 `ChatGptProvider::session_id`）。
+    #[test]
+    fn prompt_cache_affinity_is_wired_into_headers_and_body() {
+        let a = ChatGptProvider::new_with_proxy_mode(test_auth(), "m", None, false).unwrap();
+        let b = ChatGptProvider::new_with_proxy_mode(test_auth(), "m", None, false).unwrap();
+        assert!(!a.session_id.is_empty());
+        assert_ne!(
+            a.session_id, b.session_id,
+            "不同 provider 实例的会话 id 必须不同"
+        );
+
+        let req = apply_request_headers(
+            reqwest::Client::new().post("http://127.0.0.1:1/responses"),
+            &test_auth(),
+            &a.session_id,
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            req.headers()
+                .get("session-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(a.session_id.as_str()),
+            "session-id 头是 prompt cache 亲和的开关"
+        );
+
+        let body = attach_prompt_cache_key(json!({}), &a.session_id);
+        assert_eq!(body["prompt_cache_key"], a.session_id);
     }
 }
