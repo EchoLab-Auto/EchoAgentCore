@@ -172,7 +172,7 @@ chrono = "0.4"
 flate2 = "1"
 # 模块包分发：tar.gz 打包 / 解包（`echo-module-package`）。
 tar = "0.4"
-sha2 = "0.10"
+sha2 = "0.11"
 # ChatGPT 订阅登录（PKCE 挑战的随机 verifier / 授权 URL 拼装）
 rand = "0.8"
 url = "2"

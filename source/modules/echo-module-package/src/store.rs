@@ -308,11 +308,21 @@ impl ModuleStore {
 
 /// 文件的 sha256（小写十六进制）。
 pub fn sha256_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
     let mut file = std::fs::File::open(path)
         .map_err(|error| format!("打开 {} 失败：{error}", path.display()))?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)
-        .map_err(|error| format!("读 {} 失败：{error}", path.display()))?;
+    // digest 0.11 起 `Sha256` 不再实现 `std::io::Write`，改成分块喂 `update`。
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|error| format!("读 {} 失败：{error}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 
