@@ -68,7 +68,9 @@ pub fn create_tar_gz(package_dir: &Path, root_name: &str, out: &Path) -> Result<
         } else if file_type.is_file() {
             #[cfg(unix)]
             let executable = {
-                use std::os::unix::fs::PermissionsExt;
+                // walkdir 3 的 metadata() 返回自己的 Permissions 类型，
+                // mode() 要走 walkdir 的扩展 trait（不是 std 的同名 trait）。
+                use walkdir::os::unix::PermissionsExt as _;
                 meta.permissions().mode() & 0o111 != 0
             };
             #[cfg(not(unix))]
