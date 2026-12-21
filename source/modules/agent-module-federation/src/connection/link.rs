@@ -63,11 +63,10 @@ const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
 
 /// 联邦 WS 配置：显式收紧消息/帧上限（缺省 64 MiB / 16 MiB 太宽）。
 fn wire_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-    tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-        max_message_size: Some(MAX_WIRE_BYTES),
-        max_frame_size: Some(MAX_WIRE_BYTES),
-        ..Default::default()
-    }
+    // 0.26 起 WebSocketConfig 是 #[non_exhaustive]，不能再用结构体字面量，改 builder。
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_WIRE_BYTES))
+        .max_frame_size(Some(MAX_WIRE_BYTES))
 }
 /// dial 停车轮询间隔（已有活跃链路时等待其消失的检查周期）。
 const LINK_WAIT_POLL: Duration = Duration::from_secs(2);
@@ -1073,7 +1072,7 @@ impl<A: Frame> Federation<A> {
         // 主动方（Bearer 已在 connect 请求头完成）先发 Hello；被动方先收 Hello。
         if dial_peer.is_some() {
             let text = serde_json::to_string(&hello)?;
-            send_with_timeout(&mut write, Message::Text(text)).await?;
+            send_with_timeout(&mut write, Message::Text(text.into())).await?;
         }
 
         // 等对方 Hello（被动方）或作为主动方已发 Hello 后等 Welcome。
@@ -1094,7 +1093,7 @@ impl<A: Frame> Federation<A> {
         if dial_peer.is_none() {
             // 被动方回握。
             let text = serde_json::to_string(&WireFrame::<A>::Welcome(self.hello()))?;
-            send_with_timeout(&mut write, Message::Text(text)).await?;
+            send_with_timeout(&mut write, Message::Text(text.into())).await?;
         } else {
             // 主动方应收到 Welcome；若收到的是 Hello（双方同时 dial），按
             // node_id 字典序小的一方断开重连（天然防撞）。
@@ -1261,7 +1260,7 @@ impl<A: Frame> Federation<A> {
                     match frame {
                         Some(frame) => {
                             let text = A::encode_wire(&frame)?;
-                            send_with_timeout(&mut *write, Message::Text(text)).await?;
+                            send_with_timeout(&mut *write, Message::Text(text.into())).await?;
                         }
                         // 通道关闭 = 本链路已被顶掉（replace）/被移除：主动
                         // 退出并关闭连接——否则旧连接会成为"僵尸"一直心跳
@@ -1277,7 +1276,7 @@ impl<A: Frame> Federation<A> {
                             match A::decode_wire(&text) {
                                 Ok(WireFrame::<A>::Ping { sent_at_ms }) => {
                                     let pong = WireFrame::<A>::Pong { sent_at_ms: now_ms(), echo_ms: sent_at_ms };
-                                    send_with_timeout(&mut *write, Message::Text(serde_json::to_string(&pong)?)).await?;
+                                    send_with_timeout(&mut *write, Message::Text(serde_json::to_string(&pong)?.into())).await?;
                                 }
                                 Ok(WireFrame::<A>::Pong { .. }) => { /* 存活证据已刷新 */ }
                                 Ok(WireFrame::Application(frame)) => {
@@ -1313,7 +1312,7 @@ impl<A: Frame> Federation<A> {
                         });
                     }
                     let ping = WireFrame::<A>::Ping { sent_at_ms: now_ms() };
-                    send_with_timeout(&mut *write, Message::Text(serde_json::to_string(&ping)?)).await?;
+                    send_with_timeout(&mut *write, Message::Text(serde_json::to_string(&ping)?.into())).await?;
                 }
                 _ = shutdown_rx.changed() => return Err(FederationError::Shutdown),
             }
@@ -1487,7 +1486,7 @@ mod tests {
         let mut sink = StallingSink;
         let err = send_with_timeout_for(
             &mut sink,
-            Message::Text("x".to_string()),
+            Message::Text("x".into()),
             Duration::from_millis(30),
         )
         .await
@@ -1501,7 +1500,7 @@ mod tests {
         let mut sink = futures_util::sink::drain::<Message>();
         send_with_timeout_for(
             &mut sink,
-            Message::Text("ok".to_string()),
+            Message::Text("ok".into()),
             Duration::from_millis(30),
         )
         .await

@@ -109,7 +109,7 @@ pub async fn run(
             bail!("failed to serialize RestartModule");
         }
         socket
-            .send(Message::Text(command))
+            .send(Message::Text(command.into()))
             .await
             .context("send RestartModule")?;
 

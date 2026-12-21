@@ -797,11 +797,10 @@ async fn accept_merged_ws(
 const WS_FRAME_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 fn panel_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-    tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-        max_message_size: Some(WS_FRAME_MAX_BYTES),
-        max_frame_size: Some(WS_FRAME_MAX_BYTES),
-        ..Default::default()
-    }
+    // 0.26 起 WebSocketConfig 是 #[non_exhaustive]，不能再用结构体字面量，改 builder。
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(WS_FRAME_MAX_BYTES))
+        .max_frame_size(Some(WS_FRAME_MAX_BYTES))
 }
 
 /// Panel 权限级别的日志短名（`PanelAccess` 的 Debug 输出会随枚举增长变，
@@ -873,7 +872,7 @@ async fn serve_management_ws(
                         let text =
                             serialize_event_identified(ev.seq, ev.entry.as_deref(), &ev.event);
                         if write
-                            .send(tokio_tungstenite::tungstenite::Message::Text(text))
+                            .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
                             .await
                             .is_err()
                         {
@@ -909,7 +908,7 @@ async fn serve_management_ws(
                                             );
                                             if write
                                                 .send(tokio_tungstenite::tungstenite::Message::Text(
-                                                    frame,
+                                                    frame.into(),
                                                 ))
                                                 .await
                                                 .is_err()
@@ -964,7 +963,7 @@ async fn serve_management_ws(
                                             );
                                             if write
                                                 .send(tokio_tungstenite::tungstenite::Message::Text(
-                                                    frame,
+                                                    frame.into(),
                                                 ))
                                                 .await
                                                 .is_err()
@@ -1021,7 +1020,7 @@ async fn serve_management_ws(
                     break;
                 }
                 if write
-                    .send(tokio_tungstenite::tungstenite::Message::Ping(Vec::new()))
+                    .send(tokio_tungstenite::tungstenite::Message::Ping(Default::default()))
                     .await
                     .is_err()
                 {
@@ -1332,7 +1331,7 @@ mod tests {
         let text = crate::protocol::serialize_command(&BackendCommand::SwitchModel {
             model: "gpt-x".into(),
         });
-        ws.send(tokio_tungstenite::tungstenite::Message::Text(text))
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
             .await
             .expect("send");
 
@@ -1971,7 +1970,7 @@ mod tests {
         let text =
             crate::protocol::serialize_command(&BackendCommand::SwitchModel { model: "m".into() });
         mgmt_ws
-            .send(tokio_tungstenite::tungstenite::Message::Text(text))
+            .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
             .await
             .unwrap();
         let received = handle
@@ -2005,7 +2004,7 @@ mod tests {
         });
         fed_ws
             .send(tokio_tungstenite::tungstenite::Message::Text(
-                serde_json::to_string(&hello).unwrap(),
+                serde_json::to_string(&hello).unwrap().into(),
             ))
             .await
             .unwrap();
@@ -2112,7 +2111,7 @@ mod tests {
         let write =
             crate::protocol::serialize_command(&BackendCommand::SwitchModel { model: "m".into() });
         panel_ws
-            .send(tokio_tungstenite::tungstenite::Message::Text(write))
+            .send(tokio_tungstenite::tungstenite::Message::Text(write.into()))
             .await
             .unwrap();
         let reply = tokio::time::timeout(std::time::Duration::from_secs(5), panel_ws.next())
@@ -2142,7 +2141,7 @@ mod tests {
         // ③ 观察命令放行：后端收到（只读身份看得到东西）。
         let observe = crate::protocol::serialize_command(&BackendCommand::RequestState);
         panel_ws
-            .send(tokio_tungstenite::tungstenite::Message::Text(observe))
+            .send(tokio_tungstenite::tungstenite::Message::Text(observe.into()))
             .await
             .unwrap();
         let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), async {

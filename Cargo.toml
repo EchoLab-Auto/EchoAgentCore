@@ -132,7 +132,7 @@ futures-util = "0.3"
 # TLS 后端随 workspace 统一开启（2026-11 安全审计 C1）：联邦链路要能走 wss://。
 # 只开 `rustls` 一族（不用 native-tls），并带 `webpki-roots` 作为**兜底**信任根
 # ——真实部署用 `[federation.tls] ca` 指定的自有 CA，webpki 只在没配 CA 时兜底。
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 tokio-rustls = "0.26"
