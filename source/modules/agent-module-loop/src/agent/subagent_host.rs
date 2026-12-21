@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use agent_module_management::protocol::BackendEvent;
-use agent_module_subagent::execution::SubagentExecutionHost;
+use agent_module_subagent::execution::{InheritedModel, LoopLimits, SubagentExecutionHost};
 use agent_module_subagent::SubagentStatus;
 
 use crate::agent::Agent;
@@ -58,13 +58,25 @@ impl SubagentExecutionHost for AgentSubagentHost {
         Arc::clone(&self.agent.tools)
     }
 
-    fn inherit_provider(
-        &self,
+    fn inherit_provider<'a>(
+        &'a self,
+        session_id: &'a str,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Arc<dyn crate::llm::LlmProvider>> + Send + '_>,
+        Box<
+            dyn std::future::Future<Output = InheritedModel>
+                + Send
+                + 'a,
+        >,
     > {
         let agent = Arc::clone(&self.agent);
-        Box::pin(async move { agent.model.provider.read().await.clone() })
+        let session_id = session_id.to_string();
+        Box::pin(async move {
+            // 与主循环同一口径：会话级模型覆盖优先，否则 persona 级
+            // `active_model`；provider 与请求模型必须成对解析。
+            let provider = agent.resolve_session_provider(&session_id).await;
+            let model = agent.session_model(&session_id).await;
+            InheritedModel { provider, model }
+        })
     }
 
     fn provider_for<'a>(
@@ -82,12 +94,15 @@ impl SubagentExecutionHost for AgentSubagentHost {
 
     fn loop_limits(
         &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = (usize, Option<u32>)> + Send + '_>>
-    {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = LoopLimits> + Send + '_>> {
         let agent = Arc::clone(&self.agent);
         Box::pin(async move {
             let config = agent.model.config.read().await;
-            (config.max_tool_iterations, config.effective_max_tokens())
+            LoopLimits {
+                max_iterations: config.max_tool_iterations,
+                max_tokens: config.effective_max_tokens(),
+                tool_timeout: config.effective_tool_timeout(),
+            }
         })
     }
 

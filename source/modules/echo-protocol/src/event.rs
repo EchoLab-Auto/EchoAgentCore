@@ -468,20 +468,36 @@ pub enum BackendEvent {
     /// An isolated subagent started processing a task for the parent agent.
     SubagentStarted {
         session_id: String,
+        /// 子任务 id（= 受理回执里的 id；面板按它精确配对 Started / Completed）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+        subagent_id: Option<String>,
         task: String,
         /// 委派的 API profile 名（`spawn_subagent.profile`；未指定 = 继承）。
         /// 用于面板详情头展示「运行 API · 模型」。serde(default) 保旧 Core 兼容。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
         profile: Option<String>,
-        /// 实际生效的模型名（解析后；继承场景也填，来自 `provider.default_model()`）。
+        /// 实际生效的模型名（解析后；继承场景也填，来自解析后的请求模型）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
         model: Option<String>,
+        /// 归属人格（emit 时由宿主统一注入）。serde(default) 保旧 Core 兼容。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+        team_id: Option<String>,
     },
     SubagentCompleted {
         session_id: String,
+        /// 子任务 id（与 SubagentStarted 同值；并行子代理不再"配最近一条"）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+        subagent_id: Option<String>,
         success: bool,
+        /// 归属人格（emit 时由宿主统一注入）。serde(default) 保旧 Core 兼容。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+        team_id: Option<String>,
     },
     /// Agent invoked a tool.
     ToolCall {

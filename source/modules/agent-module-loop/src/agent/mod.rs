@@ -1469,6 +1469,32 @@ impl Agent {
                 content,
                 timestamp,
             },
+            BackendEvent::SubagentStarted {
+                session_id,
+                subagent_id,
+                task,
+                profile,
+                model,
+                ..
+            } => BackendEvent::SubagentStarted {
+                session_id,
+                subagent_id,
+                task,
+                profile,
+                model,
+                team_id,
+            },
+            BackendEvent::SubagentCompleted {
+                session_id,
+                subagent_id,
+                success,
+                ..
+            } => BackendEvent::SubagentCompleted {
+                session_id,
+                subagent_id,
+                success,
+                team_id,
+            },
             other => other,
         }
     }

@@ -88,6 +88,22 @@ impl Agent {
         Some((runtime.store.clone(), runtime.spawn.clone()))
     }
 
+    /// 取消本地仍在运行的子任务（按任务 id；返回是否真的从 Running 迁移）。
+    ///
+    /// 用途：联邦对端拒绝远程委派（`SubagentSpawn` 回 `SubagentEvent(Failed)`）
+    /// 时，本机子任务循环不能继续跑——`allow_subagent = false` 必须真的停下。
+    pub fn cancel_subagent(&self, task_id: &str) -> bool {
+        let Ok(guard) = self.ports.subagent.read() else {
+            return false;
+        };
+        let Some(runtime) = guard.as_ref() else {
+            return false;
+        };
+        runtime
+            .store
+            .finish_if_running(task_id, crate::subagent::SubagentStatus::Cancelled)
+    }
+
     /// spawn 执行体：**实现已搬进 `agent-module-subagent`**（全模块化 S3）。
     ///
     /// 本方法只剩"把宿主端口实现递过去"——受理、上下文装配、超时/取消、

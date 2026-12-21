@@ -47,11 +47,13 @@ y: 2184
    1 小时供观测查询，由注册表后台清扫任务回收
 
 并发与取消：子 turn 不占用主 turn 的进程级并发限流（`reply_branch_slots`；异步任务，主 turn 已结束）；
-主 turn 取消经令牌链传导到子任务（`parent_cancel.child_token()`），
-`Agent::shutdown` 经 `SubagentStore::cancel_all` 兜底取消全部运行中子任务。
-模块停用（`ToggleModule`）当前只停用 `spawn_subagent` 工具（包门控）；已受理的
-运行中子任务不随之取消（`Agent::shutdown` 时由 `SubagentStore::cancel_all`
-统一兜底；按需的单独 detach 入口已随死代码清理移除）。
+同时运行的子任务上限 `MAX_CONCURRENT_SUBAGENTS = 8`（超限时 `spawn_subagent` 直接返回工具错误，
+不注册、不启动）。主 turn 取消与注册表条目的取消令牌是两条独立链，执行体同时等待
+（`wait_cancelled`）——任一触发即中止子任务；`Agent::shutdown` 经
+`SubagentStore::cancel_all` 兜底取消全部运行中子任务。包门控（工具勾选）关闭只停用
+`spawn_subagent`（已受理的运行中子任务不随之取消，由 `Agent::shutdown` 兜底）。
+远程委派时若对端拒绝（`SubagentSpawn` 回 `SubagentEvent(Failed)`），大脑侧按
+`call_id` 取消本地仍在运行的对应子任务——`allow_subagent = false` 真的会停下。
 
 ## 工具与技能（`echo-agent.subagent` 包）
 
@@ -63,8 +65,22 @@ y: 2184
 
 - **自含任务描述**：`task` 是唯一传给子上下文的用户消息；缺参/空白时返回
   纠正性文案（"子 agent 看不到当前对话，任务描述必须自含"）
-- **取消传播**：主 turn 取消 → 子令牌 → 子循环的 select 中止；取消的子任务
-  记为 `Cancelled` 并同样发 hook（主 agent 感知"没有结论会来"）
+- **取消传播**：主 turn 取消与注册表条目的取消令牌是两条独立链，执行体同时
+  等待（任一中止即停）；取消的子任务记为 `Cancelled` 并同样发 hook（主 agent
+  感知"没有结论会来"）
+- **子任务工具上下文**：子任务内的工具调用携带父会话的会话 / 人格 / 分支坐标
+  与子任务自己的取消令牌（`Tool::execute_in`），并走与主循环同口径的参数预检
+  （非法 JSON / 缺必需参数返回纠正文案）、单次工具超时守卫（`tool_timeout_secs`
+  与工具自报 `timeout_hint` 取大、封顶 600s）和多模态结果回传（图片随 tool 消息）
+- **单层委派的执行侧护栏**：不仅从工具清单剥离 `spawn_subagent`，执行前也按名字
+  （含 `<peer>__` 前缀变体）拒绝，防止模型绕过清单递归委派
+- **模型继承**：未传 `profile` 时与主循环同一口径——会话级模型覆盖优先，否则
+  persona 的 `active_model`；provider 与请求模型成对解析，避免模型/端点错配
+- **并发上限**：同时运行的子任务最多 `MAX_CONCURRENT_SUBAGENTS`（8）个，超限时
+  受理直接失败（工具错误文案提示等待已有回报）
+- **panic 兜底**：子任务内 panic 由内层 task 捕获并补发失败终态（Started 若未发过
+  一并补）与 `<subagent_event>`，不让条目永久停在 Running、父 agent 不会空等；
+  已完成条目保留 1 小时，TTL 从**终态时刻**起算（不再用 `started_at_ms`）
 - **结果截断**：子任务回复超过 8K 字符（`MAX_SUBAGENT_RESULT_CHARS`，
   `agent-module-subagent` 的 `truncate_result`）时截断并标注总字符数，防单个
   结论反过来烧掉主上下文。与 hook 信封 `task` 字段的 4000 字符上限是两回事：
@@ -98,40 +114,37 @@ y: 2184
 改造前它在宿主的硬编码清单里，关掉模块技能照样在。`model-profiles` 属于
 文件层（`skills/` 目录，frontmatter 标 `package:`），不走这条接缝。
 
-## Hook 机制（agent-module-loop 注入接口）
+## Hook 机制（注入接口）
 
 子任务完成通知与 QQ 消息/定时器同族：**结构化 hook → 新入站 turn**。
-`<subagent_event>` 包装与解析由 `input_marker` 同族的
-`agent-module-subagent` 的 `wrap_subagent_event` 承担。
+`<subagent_event>` 包装由 `agent-module-subagent` 的 `wrap_subagent_event` 承担，
+宿主经 `Agent::dispatch_subagent_hook` 把 hook 文本作为新入站分支投递
+（`MessageReceived { instance_name: "subagent" }` → `process_inbound_branch`）。
 
-异步编排工具接入 agent-module-loop 的接口是 `SubagentToolHooks`
-（`source/modules/agent-module-loop/src/runner.rs`，由 `process_via_agent_module_loop` 装配进
-`RunExtras`）：
-
-- `is_async_tool(name)`：认领异步编排工具（当前仅 `spawn_subagent`）
-- `execute_async`：**同步返回 future 句柄**的执行器——编排侧需要 tokio::spawn
-  后台任务时经通道把结果带回（避免 async 闭包捕获引用的 Send 生命周期困境）；
-  `spawn_subagent` 本身是同步受理，直接包 ready future
-- `extra_tool_definitions`：模型可见 schema 追加接口（当前装配为 `None`——`spawn_subagent` 的 schema 由注册表统一提供，避免重复工具名）
-
-`run_tool`（集成测试与直接分派入口）同样特判 `spawn_subagent`，与 hook 路径
-语义一致（turn 只经 agent-module-loop 的 hook 通道）。
+`spawn_subagent` 是普通注册工具，不是独立编排通道：它覆写 `Tool::execute_in`
+取得会话 / 人格 / 分支 / 取消信号（`ToolContext`），经统一工具执行链
+（`agent-module-tools` 的 execute + 宿主 `tool_dispatch`）落 `ToolCall` /
+`ToolResult` 事件；受理后由后台 `tokio::spawn` 执行体跑隔离的
+`run_subagent_turn`，完成时直接调用宿主注入的 `deliver_hook`。
+（历史上存在过 `SubagentToolHooks` / `execute_async_subagent` 的并行通道，已随
+普通工具化删除。）
 
 ## 事件与观测
 
 委派有三条观测面：**调用面**（一次普通的工具调用）、**任务面**（子任务自身的
 生命周期）与**回灌面**（结论如何进入主会话）。
 
-- **调用面**：`spawn_subagent` 经 agent-module-loop 的异步 hook 通道直入管线、不走
-  `run_tool`，调用与回执仍按普通工具口径落账（`agent/turn.rs` 的
-  `execute_async_subagent`）：先写 `ToolCall`（`arguments` 出口脱敏，带
-  `started_at_ms`）→ 受理或拒绝后写配对的 `ToolResult`（回执文本，带
-  `elapsed_ms`）。于是 spawn 时延可算，`task` / `profile` / `node` /
-  `timeout_secs` 实参可查，面板委派行与普通工具行同源同账
-- **任务面**：`SubagentStarted { session_id, task }` / `SubagentCompleted { session_id, success }`
-  （`agent-module-management` 事件，Panel 据此渲染子任务状态；`started` 的 `task` 是全文、
-  不受下面的 4000 字符上限约束；入口：会话视图入口行「任务」弹层，按当前会话
-  过滤展示）
+- **调用面**：`spawn_subagent` 走普通工具执行链（`Tool::execute_in` + 统一
+  `ToolExecutor`）：先写 `ToolCall`（`arguments` 出口脱敏，带 `started_at_ms`）→
+  受理或拒绝后写配对的 `ToolResult`（回执文本，带 `elapsed_ms`）。于是 spawn
+  时延可算，`task` / `profile` / `node` / `timeout_secs` 实参可查，面板委派行与
+  普通工具行同源同账
+- **任务面**：`SubagentStarted { session_id, subagent_id, task, profile?, model?, team_id? }` /
+  `SubagentCompleted { session_id, subagent_id, success, team_id? }`（`echo-protocol`
+  事件，Panel 据此渲染子任务状态并按 `subagent_id` 精确配对并行任务；`started` 的
+  `task` 是全文、不受下面的 4000 字符上限约束；受理前拒绝也先发 Started 再发
+  Completed，失败任务在面板上可见；入口：会话视图入口行「任务」弹层，按当前会话
+  与人格过滤展示）
 - **回灌面**：完成 hook 作为 `MessageReceived { instance_name: "subagent" }`
   进入显示时间线与 trunk（会话历史含完整委派轨迹：调用 → 回执 → 结论事件）
 
@@ -168,36 +181,20 @@ spawn_subagent 调用的 arguments]」。任务全文始终可从该次调用的
 
 ### 测试守护
 
-### 超时：墙钟上限 vs 无进展看门狗
-
-两件事分开管，否则"慢"和"卡死"只能二选一：
-
-| 守卫 | 判据 | 默认 | 配置/参数 |
-| --- | --- | --- | --- |
-| 墙钟上限 | 从受理起算的总时长 | 600s | `[agent].subagent_timeout_secs`（`0` = 不限制）/ 单次 `timeout_secs` |
-| 无进展看门狗 | 连续多久**没有任何推进** | 1800s | 常量 `SUBAGENT_IDLE_TIMEOUT_SECS`（不可配，避免误调到无效） |
-
-"推进" = 任一 LLM 返回（含工具调用）或任一工具调用完成 —— 见
-`run_subagent_turn` 的 `progress` 回调。
-
-为什么需要看门狗而不是把墙钟调大了事：一个每轮都在动、只是每轮都慢的模型
-（kimi 这类长思考 + 十几轮检索）不该被杀；而卡在挂死 HTTP 请求上的任务，
-给多久都完不成。用"有没有在往前走"作判据，两者才分得开。中止时回报文案也
-区分死因：「超时（N 秒）」vs「连续 N 秒没有任何进展」。
-
-> 实测：两次 kimi 委派分别撞在 900s / 600s 的墙钟上被中止，任务本身
-> 在推进。默认 600s 对慢供应商过紧，故补上 `subagent_timeout_secs = 0` 的表达。
-
 - 单元（`agent-module-subagent`）：受理注册/回执、空任务纠正性拒绝、超时钳制、
-  `truncate_result` 结果截断、cancel_all 幂等、hook 信封结构
+  `truncate_result` 结果截断、cancel_all 幂等、hook 信封结构；子任务工具拿到
+  调用上下文（会话/人格/分支）并回传图片、参数预检（缺必需参数 / 非法 JSON）、
+  单层委派拒绝（含远程前缀）、终态不被覆盖、并发上限
 - 单元（`agent/subagent_runtime.rs::subagent_task_field_keeps_long_descriptions_verbatim`）：
   信封 `task` 字段的边界——783 与 4000 字符原样、4001 截断且标注总字符数
-- 集成（`tests/agent_integration.rs`）：装配前后工具可见性、端到端
-  「spawn → 子任务执行 → SubagentStarted/Completed → hook 入站」、
-  模块白名单拒绝、主 turn 取消级联（子任务记 Cancelled 并发完成事件）
+- 协议（`echo-protocol/src/envelope.rs`）：`SubagentStarted` / `SubagentCompleted`
+  的 WS 信封往返（含 `subagent_id`）
+- 宿主（`agent-module-loop/src/agent/tests.rs`）：工具名唯一性、`spawn_subagent`
+  的 `ToolCall`/`ToolResult` 成对落账（即便运行态未接线被拒）、`profile` 解析
+  fail-closed、共享 ConfigStore 池优先
 - 委派落账（`agent/tests.rs::spawn_subagent_call_and_receipt_are_recorded_in_event_log`）：
-  即便运行态未接线（受理被拒），`ToolCall` 与 `ToolResult` 也成对落库，
-  实参含 `task` 全文与 `timeout_secs`、`started_at_ms` 非空
+  受理被拒时 `ToolCall` 与 `ToolResult` 也成对落库，实参含 `task` 全文与
+  `timeout_secs`、`started_at_ms` 非空
 
 <!-- 自动生成：服务与命令 开始（刷新：`UPDATE_DOCS=1 cargo test -p echo-agent-core --bin echo-agent-core`） -->
 

@@ -741,6 +741,17 @@ pub(crate) async fn federation_router_pump(
                                 from = %from, call_id = %ev.call_id, status = ?ev.status,
                                 "remote subagent event"
                             );
+                            // 对端拒绝 / 终止远程委派（典型：allow_subagent = false）：
+                            // 本地子任务循环必须一起停，否则拒绝只是一条通知，任务照旧
+                            // 在本机推理、用对端工具跑下去。
+                            if !matches!(
+                                ev.status,
+                                agent_module_federation::SubagentStatus::Running
+                            ) {
+                                for (_, agent) in rt.live_personas().await {
+                                    agent.cancel_subagent(&ev.call_id);
+                                }
+                            }
                             // P3-3 聚合销账：组内全部终态时，聚合摘要
                             // 投递父会话 timeline（assistant 系统消息）。
                             if let Some(summary) =

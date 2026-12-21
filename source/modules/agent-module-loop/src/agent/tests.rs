@@ -792,6 +792,46 @@ fn annotate_team_stamps_covered_variants() {
         other => panic!("变体保持: {other:?}"),
     }
 
+    // 子代理任务事件（2026-12）：team 标注到 SubagentStarted/Completed，
+    // 面板才能按人格过滤（此前 Subagent 事件没有 team 字段，跨人格串显）。
+    let started = Agent::annotate_team_for(
+        BackendEvent::SubagentStarted {
+            session_id: "s".into(),
+            subagent_id: Some("task-1".into()),
+            task: "查一下".into(),
+            profile: None,
+            model: None,
+            team_id: None,
+        },
+        Some("EchoCode".into()),
+    );
+    match started {
+        BackendEvent::SubagentStarted {
+            team_id,
+            subagent_id,
+            ..
+        } => {
+            assert_eq!(team_id.as_deref(), Some("EchoCode"));
+            assert_eq!(subagent_id.as_deref(), Some("task-1"));
+        }
+        other => panic!("变体保持: {other:?}"),
+    }
+    let completed = Agent::annotate_team_for(
+        BackendEvent::SubagentCompleted {
+            session_id: "s".into(),
+            subagent_id: Some("task-1".into()),
+            success: true,
+            team_id: None,
+        },
+        Some("EchoCode".into()),
+    );
+    match completed {
+        BackendEvent::SubagentCompleted { team_id, .. } => {
+            assert_eq!(team_id.as_deref(), Some("EchoCode"))
+        }
+        other => panic!("变体保持: {other:?}"),
+    }
+
     // 无 team_id 字段的变体：原样透传。
     let passthrough = Agent::annotate_team_for(
         BackendEvent::FederationInvite {
