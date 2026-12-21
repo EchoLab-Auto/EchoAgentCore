@@ -285,9 +285,8 @@ impl Pkce {
     /// verifier = 32 字节随机数的 base64url（43 字符，落在 RFC 7636 的
     /// 43–128 区间内）；challenge = base64url(sha256(verifier))。
     pub fn generate() -> Self {
-        use rand::RngCore;
         let mut bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        rand::fill(&mut bytes[..]);
         Self::from_verifier(base64_url(&bytes))
     }
 
@@ -332,9 +331,8 @@ pub fn authorize_url(pkce: &Pkce, state: &str) -> String {
 
 /// 生成一次性 state（32 字节随机）。
 pub fn new_state() -> String {
-    use rand::RngCore;
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::fill(&mut bytes[..]);
     base64_url(&bytes)
 }
 
