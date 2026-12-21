@@ -39,7 +39,7 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
 - 数据模块（skill/tool）支持热重载（模块目录 5s 轮询）；代码模块需二进制重载
 - **启动顺序**：`apply_disabled` 先于挂载——禁用模块启动时只注册不挂载；persona 白名单的门控**启动期与运行期统一**由 `Agent::apply_capabilities` 承担（门控集合按 `kind` 派生——见 `modules/scope.rs` 的 `KIND_SCOPE`；最终 = 全局启用 ∧ 白名单）；模块宿主由组合根注入为**进程级单例**（全体人格共享）
 - **mount 实化**：可安全逆注册的模块（management.panel / tools.builtin / skills.dir / instance.qq / workspace / subagent）已把组合根装配搬进 mount 闭包，运行期唯一的模块级操作是 `RestartModule`（卸下 → 重新挂载），它走的正是同一对 unmount / mount 闭包，所以对这些模块有真实运行效果；**启停（挂载 / 卸载）在运行期没有命令入口**（命令表里已没有 `ToggleModule`），只能改配置后重启 Core；`instance.qq` 的启动期 mount 不抢跑（wired 标志在模块实例接线完成后才置位），启动受 `[instances.qq].enabled` 与模块状态双重门控；`loop.single` 在 mount 里 `provide` 唯一的 `TurnRunner`，但**注入到人格**依赖 `AgentManager`（注册于挂载之后）——由人格启动循环**回填注入**（见 [Agent 循环](../core/agent-loop.md)「注入与分派」）
-- **运行期热更新**：模块/工具/技能勾选在 `SaveTeam` 保存后**立即生效**，无需重启——工具/技能逐名双向应用（取消勾选即禁用、重新勾选即恢复）；全局挂载集在运行期**不可改**（没有 `ToggleModule`）；`RestartModule` 重挂载后仍经 mount/unmount 闭包逐 persona 重评估（`reapply_module_gating`：全局启用 ∧ persona 名单，名单外不放开、unmount 对全员生效）；`ToggleTool`/`ToggleSkill` 同样逐 persona 重算（`reapply_tool_gating` / `reapply_skill_gating`：persona 黑名单不被全局启用覆盖）
+- **运行期热更新**：模块/工具/技能勾选在 `SaveTeam` 保存后**立即生效**，无需重启——工具/技能逐名双向应用（取消勾选即禁用、重新勾选即恢复）；全局挂载集在运行期**不可改**（没有 `ToggleModule`）；`RestartModule` 重挂载后仍经 mount/unmount 闭包逐 persona 重评估（`reapply_module_gating`：全局启用 ∧ persona 名单，名单外不放开、unmount 对全员生效）；`ToggleTool`/`ToggleSkill` 同样逐 persona 重算（`reapply_tool_gating` / `apply_capabilities`：persona 黑名单不被全局启用覆盖）
 
 ### 来源与运行形态（两个正交维度）
 

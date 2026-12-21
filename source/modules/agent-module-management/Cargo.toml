@@ -13,7 +13,6 @@ echo-module = { workspace = true }
 echo-protocol = { workspace = true }
 echo-defs = { workspace = true }
 serde.workspace = true
-tokio-util = { workspace = true }
 # 时间线投影：事件总线订阅 + 消息词汇（都在机制层）+ 图片规范化 + 定时信封解析。
 echo-context = { workspace = true }
 agent-module-federation = { path = "../agent-module-federation" }

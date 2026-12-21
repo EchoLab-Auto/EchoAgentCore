@@ -182,15 +182,6 @@ impl Agent {
         self.tools.set_enabled(name, allowed).await
     }
 
-    /// 全局技能启停变化后，重新评估本 persona 的最终状态。返回技能是否存在。
-    pub async fn reapply_skill_gating(&self, name: &str, globally_enabled: bool) -> bool {
-        if let Some(controller) = self.prompt.capability_controller() {
-            controller.set_enabled(name, globally_enabled).await
-        } else {
-            false
-        }
-    }
-
     /// Persona 级 API：设置本 agent 对全局供应商池的引用（不重建）。
     /// `None` = 跟随全局默认配置；`Some(name)` = 使用池中该 profile。
     pub async fn set_persona_api(&self, name: Option<String>) {

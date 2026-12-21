@@ -50,7 +50,6 @@ name = "agent-module-federation"
 version = "0.3.9"
 dependencies = [
  "async-trait",
- "base64 0.23.1",
  "dashmap",
  "echo-context",
  "echo-defs",
@@ -130,12 +129,8 @@ dependencies = [
  "echo-session",
  "echo-test-utils",
  "filetime",
- "futures-util",
- "libc",
  "parking_lot",
  "proptest",
- "regex",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -162,7 +157,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.30.0",
- "tokio-util",
  "tracing",
 ]
 
@@ -171,7 +165,6 @@ name = "agent-module-mcp"
 version = "0.3.9"
 dependencies = [
  "async-trait",
- "echo-context",
  "echo-defs",
  "echo-module",
  "echo-module-sdk",
@@ -243,8 +236,6 @@ dependencies = [
 name = "agent-module-proxy"
 version = "0.3.9"
 dependencies = [
- "agent-module-management",
- "anyhow",
  "async-trait",
  "chrono",
  "echo-context",
@@ -376,7 +367,6 @@ dependencies = [
  "libc",
  "regex",
  "reqwest",
- "serde",
  "serde_json",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
@@ -394,7 +384,6 @@ dependencies = [
  "echo-context",
  "echo-defs",
  "echo-module",
- "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -1361,7 +1350,6 @@ dependencies = [
 name = "echo-module-package"
 version = "0.3.9"
 dependencies = [
- "anyhow",
  "clap",
  "flate2",
  "hex",
@@ -1412,7 +1400,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -1421,8 +1408,6 @@ version = "0.3.9"
 dependencies = [
  "async-trait",
  "echo-defs",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -3258,7 +3243,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

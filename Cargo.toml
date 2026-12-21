@@ -80,7 +80,6 @@ echo-module-loader = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch",
 # `agent-module-mcp` 用它把 MCP server 的工具接成宿主贡献。
 echo-module-sdk = { git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.21.0" }
 # MCP 官方 Rust SDK（客户端侧）。**不自写协议**：JSON-RPC 两种传输 + 三版
-# MCP 官方 Rust SDK（客户端侧）。**不自写协议**：JSON-RPC 两种传输 + 三版
 # 规范演进的维护成本远超收益，而 rmcp 已实现稳定版规范并兼容旧版。
 #
 # - `transport-child-process`：stdio（拉起本地子进程）。
@@ -133,7 +132,10 @@ futures-util = "0.3"
 # 只开 `rustls` 一族（不用 native-tls），并带 `webpki-roots` 作为**兜底**信任根
 # ——真实部署用 `[federation.tls] ca` 指定的自有 CA，webpki 只在没配 CA 时兜底。
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# rustls 后端统一到 aws-lc-rs：reqwest 0.13 的 `rustls` 特性同样带 aws-lc-rs，
+# 两边一致才不会同时编译 ring + aws-lc-rs 两个 provider（双后端下 rustls 的
+# 自动选择会失效，未装进程默认时 builder() 直接 panic）。
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-pemfile = "2"
 tokio-rustls = "0.26"
 # 证书指纹（对端身份 pinning）用得到的哈希与十六进制编码；

@@ -28,7 +28,6 @@ agent-module-subagent = { workspace = true }
 agent-module-workspace = { workspace = true }
 tokio.workspace = true
 parking_lot = "0.12"
-futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
@@ -37,16 +36,10 @@ uuid.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
-reqwest.workspace = true
 chrono.workspace = true
 walkdir.workspace = true
-regex.workspace = true
 toml.workspace = true
 tokio-util.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-# bash 进程组清理（ChildGroupGuard 向进程组发 SIGKILL）。
-libc = "0.2"
 
 [dev-dependencies]
 # 只有测试用它（`RegistryRedactor`）：模块宿主搬走后生产代码不再构造脱敏器。

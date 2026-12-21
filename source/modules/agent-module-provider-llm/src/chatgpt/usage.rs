@@ -525,10 +525,7 @@ mod tests {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut buf = [0u8; 4096];
                 let mut req = Vec::new();
-                loop {
-                    let Ok(n) = socket.read(&mut buf).await else {
-                        break;
-                    };
+                while let Ok(n) = socket.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }

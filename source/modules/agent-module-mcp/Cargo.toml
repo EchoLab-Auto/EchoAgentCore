@@ -9,7 +9,6 @@ description = "MCP 客户端模块（echo-agent.mcp）：把外部 Model Context
 
 [dependencies]
 echo-module = { workspace = true }
-echo-context = { workspace = true }
 echo-defs = { workspace = true }
 # 进程外形态（`serve.rs`）：ModuleHandler + serve_stdio。
 echo-module-sdk = { workspace = true }

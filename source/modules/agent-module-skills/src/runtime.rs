@@ -273,14 +273,12 @@ mod contribution_tests {
     use super::*;
     use crate::commands::SkillsCommandHost;
     use crate::prompt::TestPromptStore;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     /// 可变贡献源的宿主替身：`contributions` 可随时改，模拟模块启停。
     struct Host {
         dir: String,
         contributions: Mutex<Vec<(String, Vec<crate::Skill>)>>,
-        applies: AtomicUsize,
     }
 
     impl Host {
@@ -288,7 +286,6 @@ mod contribution_tests {
             Arc::new(Self {
                 dir: String::new(),
                 contributions: Mutex::new(contributions),
-                applies: AtomicUsize::new(0),
             })
         }
         fn set(self: Arc<Self>, contributions: Vec<(String, Vec<crate::Skill>)>) {
@@ -301,25 +298,12 @@ mod contribution_tests {
             self.dir.clone()
         }
         fn emit(&self, _: agent_module_management::protocol::BackendEvent) {}
-        fn apply_capabilities(
-            &self,
-            _: Vec<String>,
-            _: Vec<String>,
-            _: Vec<String>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-            Box::pin(async {
-                self.applies.fetch_add(1, Ordering::SeqCst);
-            })
-        }
         fn persist_enabled(
             &self,
             _: String,
             _: bool,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
             Box::pin(async {})
-        }
-        fn global_disabled(&self) -> Vec<String> {
-            Vec::new()
         }
         fn attach_prompt_pipeline(
             &self,

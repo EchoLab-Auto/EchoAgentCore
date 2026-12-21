@@ -381,15 +381,6 @@ impl Agent {
                     self.dirs.clone()
                 }
                 fn emit(&self, _: BackendEvent) {}
-                fn apply_capabilities(
-                    &self,
-                    _: Vec<String>,
-                    _: Vec<String>,
-                    _: Vec<String>,
-                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>
-                {
-                    Box::pin(async {})
-                }
                 fn persist_enabled(
                     &self,
                     _: String,
@@ -397,9 +388,6 @@ impl Agent {
                 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>
                 {
                     Box::pin(async {})
-                }
-                fn global_disabled(&self) -> Vec<String> {
-                    Vec::new()
                 }
                 fn attach_prompt_pipeline(
                     &self,
@@ -1935,10 +1923,6 @@ impl Agent {
             tracing::info!(session = %sid, %profile, "session API override dropped after profile delete");
         }
         dropped
-    }
-
-    pub async fn active_provider(&self) -> String {
-        self.model.provider.read().await.name().to_string()
     }
 
     pub async fn set_model(&self, model: String) {

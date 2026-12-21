@@ -9,17 +9,18 @@
 //! 能力被劈成两半。现在命令域整体搬进来，宿主只剩**人格维度**的三件事
 //! （见下面的接缝表）。
 //!
-//! ## 宿主接缝 = 五项能力
+//! ## 宿主接缝
 //!
 //! | 方法 | 为什么在宿主 |
 //! |---|---|
-//! | [`SkillsCommandHost::registry`] | 技能表是 **per-persona** 的（`Agent` 持有） |
 //! | [`SkillsCommandHost::skills_dir`] | 写目录来自 `[agent].skills_dir` 配置 |
-//! | [`SkillsCommandHost::reload`] | 重载要跨 `skills_dirs` 并刷新提示词缓存、逐人格生效 |
-//! | [`SkillsCommandHost::set_enabled`] | 启停要**持久化**（`disabled_skills`）+ 全局策略 + 逐人格重算 |
+//! | [`SkillsCommandHost::skill_dirs`] | 出厂/附加技能目录同样来自宿主配置 |
+//! | [`SkillsCommandHost::persist_enabled`] | 启停要**持久化**（`disabled_skills`）+ 全局策略 + 逐人格重算 |
+//! | [`SkillsCommandHost::attach_prompt_pipeline`] | 通用提示词/名单控制接口挂在宿主上 |
 //! | [`SkillsCommandHost::emit`] | 面板事件出口（team 标注 / 总线 / 汇聚点） |
+//! | [`SkillsCommandHost::contributed_skills`] | 外部模块贡献的技能只从模块运行时读得到 |
 //!
-//! 这五项的共同点：它们要么需要 `AgentConfig`（宿主的配置类型），要么需要
+//! 它们的共同点：要么需要 `AgentConfig`（宿主的配置类型），要么需要
 //! "进程里有哪些人格"（宿主的管理面）。**文件格式、目录校验、列表投影、
 //! git 子进程**全在模块里——那些才是能力本体。
 
@@ -50,21 +51,12 @@ pub trait SkillsCommandHost: Send + Sync {
     }
     /// 事件出口。
     fn emit(&self, event: BackendEvent);
-    /// 人格级技能名单变化（通用配置回调，不暴露 Skill 类型）。
-    fn apply_capabilities(
-        &self,
-        enabled: Vec<String>,
-        disabled: Vec<String>,
-        global_disabled: Vec<String>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
     /// 技能启停持久化与全局传播（宿主配置动作）。
     fn persist_enabled(
         &self,
         name: String,
         enabled: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
-    /// 当前配置的全局禁用名单。
-    fn global_disabled(&self) -> Vec<String>;
     /// 模块把通用提示词/名单控制接口挂给宿主。
     fn attach_prompt_pipeline(
         &self,
@@ -430,23 +422,12 @@ mod tests {
         fn skills_dir(&self) -> String {
             self.dir.clone()
         }
-        fn apply_capabilities(
-            &self,
-            _: Vec<String>,
-            _: Vec<String>,
-            _: Vec<String>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-            Box::pin(async {})
-        }
         fn persist_enabled(
             &self,
             _: String,
             _: bool,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
             Box::pin(async {})
-        }
-        fn global_disabled(&self) -> Vec<String> {
-            Vec::new()
         }
         fn attach_prompt_pipeline(
             &self,

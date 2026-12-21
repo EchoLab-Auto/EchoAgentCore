@@ -109,7 +109,9 @@ impl TlsMaterial {
         // 立刻用一次 `with_single_cert` 做自检：证书与私钥不匹配、链顺序错、
         // 加密套件不支持——这些错误在**启动期**报出来才有意义，等到第一次
         // 握手失败时，日志里只剩一句"TLS error"，运维要重来一遍。
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|error| TlsError::Invalid(format!("证书/私钥不可用：{error}")))?
             .with_no_client_auth()
             .with_single_cert(cert_chain.clone(), key.clone_key())
             .map_err(|error| TlsError::Invalid(format!("证书/私钥不可用：{error}")))?;
@@ -132,10 +134,16 @@ impl TlsMaterial {
     /// `WebPkiClientVerifier` 只用我们给的 `roots`——系统根在这里没有意义
     /// （对端是另一台自己人管的机器，不是任意公网客户端）。
     pub fn server_config(&self) -> Result<ServerConfig, TlsError> {
-        let verifier = rustls::server::WebPkiClientVerifier::builder(self.roots.clone())
-            .build()
-            .map_err(|error| TlsError::Invalid(format!("客户端证书校验器不可用：{error}")))?;
-        ServerConfig::builder()
+        let provider = crypto_provider();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            self.roots.clone(),
+            Arc::clone(&provider),
+        )
+        .build()
+        .map_err(|error| TlsError::Invalid(format!("客户端证书校验器不可用：{error}")))?;
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| TlsError::Invalid(format!("服务端 TLS 配置失败：{error}")))?
             .with_client_cert_verifier(verifier)
             .with_single_cert(self.cert_chain.clone(), self.key.clone_key())
             .map_err(|error| TlsError::Invalid(format!("服务端 TLS 配置失败：{error}")))
@@ -143,7 +151,9 @@ impl TlsMaterial {
 
     /// 客户端配置：出示自己的证书（对端会验），并按 `roots` 验对端。
     pub fn client_config(&self) -> Result<ClientConfig, TlsError> {
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|error| TlsError::Invalid(format!("客户端 TLS 配置失败：{error}")))?
             .with_root_certificates(self.roots.clone())
             .with_client_auth_cert(self.cert_chain.clone(), self.key.clone_key())
             .map_err(|error| TlsError::Invalid(format!("客户端 TLS 配置失败：{error}")))
@@ -169,18 +179,24 @@ pub fn normalize_fingerprint(raw: &str) -> String {
         .collect()
 }
 
-/// 安装 rustls 的进程级加密后端（幂等）。
+/// 安装 rustls 的进程级加密后端（幂等）：统一到 aws-lc-rs。
 ///
-/// 只开了 `ring` 一个 provider 时 `builder()` 本来也能工作，但一旦未来引入
-/// 第二个 provider，`builder()` 会在**运行期** panic（"no process-level
-/// CryptoProvider available"）。启动期装一次比那时排查便宜得多。
+/// 本模块自己的配置已用 `builder_with_provider` 显式传入 provider；这里再
+/// 装一次进程默认，兜住仍走 `builder()` 的第三方调用方（tokio-tungstenite
+/// 的默认 wss 连接路径等）——rustls 在没装默认时按特性自动选后端，双后端
+/// 并存会在**运行期** panic（"no process-level CryptoProvider available"）。
 fn install_default_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         // 已有默认值时返回 Err，属正常（别的模块先装了），忽略即可。
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
+}
+
+/// 本模块所有 rustls 配置共用的加密后端（aws-lc-rs，与 reqwest 0.13 对齐）。
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn read_certs(path: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {

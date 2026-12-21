@@ -11,8 +11,6 @@ description = "网络代理模块：托管 mihomo 出口代理（订阅拉取 / 
 echo-context = { workspace = true }
 echo-defs = { workspace = true }
 echo-module = { workspace = true }
-agent-module-management = { workspace = true }
-anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
