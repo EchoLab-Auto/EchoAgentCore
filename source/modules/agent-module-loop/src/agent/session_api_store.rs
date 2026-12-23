@@ -181,8 +181,20 @@ impl FileRead {
     fn into_payload(self) -> FilePayload {
         match self {
             Self::V2 {
-                overrides, removed, ..
-            } => FilePayload { overrides, removed },
+                mut overrides,
+                removed,
+                ..
+            } => {
+                // `profile: ""` 与 `null` 同义（显式继承）。历史版本曾把 `null`
+                // 经协议形态（`String`）回写成了 `""`，读盘时统一归一成 `None`，
+                // 否则 `profile()` 会把它当成"有覆盖"。
+                for entry in overrides.values_mut() {
+                    if entry.profile.as_deref().is_some_and(|p| p.trim().is_empty()) {
+                        entry.profile = None;
+                    }
+                }
+                FilePayload { overrides, removed }
+            }
             Self::V1(map) => FilePayload {
                 overrides: map
                     .into_iter()
@@ -294,24 +306,21 @@ impl SessionApiStore {
     pub fn attach(&self, path: impl Into<PathBuf>) {
         let path = path.into();
         let loaded = Self::open(&path);
-        let merged = loaded.snapshot();
+        let merged: Vec<(String, Override)> = loaded
+            .lock_read()
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
         *self
             .path
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
-        for entry in merged {
+        for (session_id, entry) in merged {
             // 只补内存里没有的：已有条目代表本次进程已做出的决定。
-            if self.lock_read().contains_key(&entry.session_id) {
+            if self.lock_read().contains_key(&session_id) {
                 continue;
             }
-            self.lock_write().insert(
-                entry.session_id,
-                Override {
-                    profile: Some(entry.profile),
-                    set_at_ms: entry.set_at_ms,
-                    origin: entry.origin,
-                },
-            );
+            self.lock_write().insert(session_id, entry);
         }
         self.flush();
     }
@@ -770,6 +779,29 @@ mod tests {
         let reopened = SessionApiStore::open(&path);
         assert!(reopened.profile("local:workspace:ws/v:u").is_none());
         assert!(reopened.is_explicit_inherit("local:workspace:ws/v:u"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `attach` 与读盘都必须保留"显式继承 = None"：曾经 `attach` 经协议形态
+    /// （`profile: String`）回写，把 `null` 变成 `Some("")`，于是 `profile()`
+    /// 误报"有覆盖"并触发一次无意义的重建（每次重启后的首次使用都会改写时间戳）。
+    #[test]
+    fn attach_keeps_explicit_inherit_as_none() {
+        let path = temp_path("attach-inherit");
+        let _ = std::fs::remove_file(&path);
+        {
+            let store = SessionApiStore::open(&path);
+            store.set("s-inherit", "");
+            store.set("s-override", "kimi");
+        }
+        // 磁盘上 `null` 与 `""` 都读成 None（后者是历史版本写坏的形态）。
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"profile\": null"));
+        let store = SessionApiStore::in_memory();
+        store.attach(&path);
+        assert!(store.profile("s-inherit").is_none(), "显式继承不得变成 Some(\"\")");
+        assert!(store.is_explicit_inherit("s-inherit"));
+        assert_eq!(store.profile("s-override").as_deref(), Some("kimi"));
         let _ = std::fs::remove_file(&path);
     }
 
