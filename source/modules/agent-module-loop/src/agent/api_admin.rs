@@ -272,7 +272,8 @@ impl Agent {
     ) -> Result<Arc<dyn LlmProvider>, String> {
         let mut config = self.model.config.read().await.clone();
         config.api_profiles = self.api_pool_snapshot().await;
-        if !config.api_profiles.iter().any(|p| p.name == name) {
+        let (profile_name, _) = echo_defs::api_profile::parse_ref(name);
+        if !config.api_profiles.iter().any(|p| p.name == profile_name) {
             let available: Vec<&str> = config
                 .api_profiles
                 .iter()
@@ -303,7 +304,7 @@ impl Agent {
             .map_err(|e| format!("模型 profile「{name}」provider 构建失败: {e}"))?;
         let provider: Arc<dyn LlmProvider> = Arc::from(built);
         let provider = match self.metrics() {
-            Some(store) => crate::llm::wrap_metering(provider, store, name.to_string()),
+            Some(store) => crate::llm::wrap_metering(provider, store, profile_name),
             None => provider,
         };
         let provider = match self.redactor() {
@@ -311,6 +312,22 @@ impl Agent {
             None => provider,
         };
         Ok(provider)
+    }
+
+    /// 供应商配置变更后清掉已构建的会话级 provider 缓存。
+    ///
+    /// 会话级覆盖只存**引用字符串**，Provider 实例是按当时配置构建的缓存；API
+    /// Key / 端点 / 模型默认值一改，旧缓存如果不清，下一次请求仍会打旧端点。
+    /// 清掉后下一次 `resolve_session_route` 会按最新配置惰性重建。
+    fn invalidate_session_provider_caches(&self) {
+        self.model.session_providers.clear();
+        self.model.session_override_failures.clear();
+        if let Some(mgr) = self.registry() {
+            for running in mgr.all() {
+                running.agent.model.session_providers.clear();
+                running.agent.model.session_override_failures.clear();
+            }
+        }
     }
 
     /// Save an API profile (or the top-level default when `name` is empty),
@@ -431,8 +448,8 @@ impl Agent {
             message: label,
         });
         // 先落盘、再广播：emit_api_config 以共享存储为准，必须等本次变更写入
-        // core.toml 后发事件，否则面板读到旧列表。
         self.persist_config(&cfg_snapshot).await;
+        self.invalidate_session_provider_caches();
         self.emit_api_config().await;
     }
 
@@ -497,7 +514,6 @@ impl Agent {
     }
 
     /// 删除一个 profile；若删的是激活项，`active_api` 清空（回落顶层默认）。
-    ///
     /// **规则在模块里**（`agent_module_provider_llm::admin::delete`）：池里本来
     /// 就没有时只回"not found"，宿主据此**不落盘、不重建 provider**（零写入）。
     pub(crate) async fn delete_api(self: &std::sync::Arc<Self>, name: &str) {
@@ -547,6 +563,7 @@ impl Agent {
             }
         }
         self.persist_config(&cfg_snapshot).await;
+        self.invalidate_session_provider_caches();
         self.emit_api_config().await;
     }
 

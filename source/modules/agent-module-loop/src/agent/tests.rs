@@ -1729,10 +1729,35 @@ async fn session_provider_override_resolves_and_clears() {
     );
 }
 
+/// 会话级覆盖也支持 `供应商:模型` 引用：供应商段用于解析 profile，模型段
+/// 覆盖该 profile 的当前模型；Provider 与模型必须来自同一次路由解析。
+#[tokio::test]
+async fn session_override_accepts_profile_model_reference() {
+    let agent = test_agent(Arc::new(MockProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        reply: "persona".into(),
+    }));
+    {
+        let mut cfg = agent.model.config.write().await;
+        cfg.api_profiles
+            .push(crate::config::ApiProfile::new("kimi", "openai", "kimi-k3"));
+        cfg.api_profiles[0].api_key = "sk-kimi-test".into();
+        cfg.api_profiles[0].base_url = "http://kimi.test".into();
+    }
+    assert!(agent.set_session_provider("sess-ref", "kimi:k3-pinned").await);
+    let (_provider, model) = agent.resolve_session_route("sess-ref").await;
+    assert_eq!(model, "k3-pinned", "model suffix must override profile default");
+    assert_eq!(
+        agent.model.session_api.profile("sess-ref").as_deref(),
+        Some("kimi:k3-pinned")
+    );
+}
+
 /// 「跟随 agent 默认」必须与"从未设过"区分开（2026-12 单一权威改造）。
 ///
 /// 三态里最容易漏的一态就是这个：用户点了跟随，如果实现成"删键"，会话就回到
 /// "从未设过"，而工作区对话文档里的旧 `api_profile` 正是靠这个状态才允许迁入
+/// ——下一次工作区变更把旧值搬回来，用户看到的就是"点了跟随又变回去了"。
 /// ——下一次工作区变更把旧值搬回来，用户看到的就是"点了跟随又变回去了"。
 #[tokio::test]
 async fn clearing_a_session_override_leaves_an_explicit_inherit_marker() {
@@ -2244,6 +2269,38 @@ async fn rename_api_rebinds_session_provider_under_new_name() {
             .0,
         "other"
     );
+}
+
+/// 改名也要重绑**尚未构建缓存的持久化条目**，并保留 `:模型` 段。
+#[tokio::test]
+async fn rename_api_rebinds_persisted_session_override_without_cache() {
+    let agent = test_agent(Arc::new(MockProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        reply: "ok".into(),
+    }));
+    {
+        let mut cfg = agent.model.config.write().await;
+        cfg.api_profiles
+            .push(crate::config::ApiProfile::new("kimi", "openai", "kimi-k3"));
+        cfg.api_profiles[0].api_key = "sk-kimi".into();
+        cfg.api_profiles[0].base_url = "http://kimi.test".into();
+        cfg.active_api = "kimi".into();
+    }
+    agent
+        .model
+        .session_api
+        .set("sess-persist", "kimi:k3-pinned");
+    assert!(!agent.model.session_providers.contains_key("sess-persist"));
+
+    agent.rename_api("kimi", "k3", None).await;
+
+    assert_eq!(
+        agent.model.session_api.profile("sess-persist").as_deref(),
+        Some("k3:k3-pinned"),
+        "persisted (uncached) override must follow rename and keep model suffix"
+    );
+    let (_provider, model) = agent.resolve_session_route("sess-persist").await;
+    assert_eq!(model, "k3-pinned");
 }
 
 /// persona 引用重引用：引用被改名 profile 的 agent 切到新名。

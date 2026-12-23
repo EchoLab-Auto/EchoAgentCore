@@ -120,18 +120,26 @@ fn overlay(field: &mut String, value: String) {
 /// 构造测连通性用的配置快照。
 ///
 /// `name` 空 → 顶层配置合入激活 profile；非空 → 该 profile 的非空字段覆盖
-/// 当前生效配置（字段残缺的 profile 也能测出它本来的行为）。profile 不存在
-/// 或解析后没有 provider 时返回可读错误。
+/// 当前生效配置（字段残缺的 profile 也能测出它本来的行为）。`name` 支持
+/// `供应商:模型` 引用，模型段优先级最高。profile 不存在或解析后没有 provider
+/// 时返回可读错误。
 pub fn resolve_probe_config(snapshot: &ApiSnapshot, name: &str) -> Result<ApiSnapshot, String> {
     let mut probe = snapshot.clone();
     if name.is_empty() {
         probe.apply_active_profile();
     } else {
+        // 与 `active_api` / persona 引用 / 会话覆盖共用同一个引用语法：
+        // `供应商[:模型]`。此前这里直接拿完整串比 `p.name == name`，于是
+        // 会话级 `kimi:k3` 会去找名为 "kimi:k3" 的供应商而失败。
+        let (profile_name, override_model) = echo_defs::api_profile::parse_ref(name);
+        if profile_name.is_empty() {
+            return Err(format!("profile {name} has no provider"));
+        }
         let profile = snapshot
             .api_profiles
             .iter()
-            .find(|p| p.name == name)
-            .ok_or_else(|| format!("profile not found: {name}"))?;
+            .find(|p| p.name == profile_name)
+            .ok_or_else(|| format!("profile not found: {profile_name}"))?;
         // 与 `apply_active_profile` 一致的宽松语义：profile 空字段回退到
         // 当前生效值——残缺 profile 单独测不出本来配置会误导用户。
         overlay(&mut probe.provider, profile.provider.clone());
@@ -140,6 +148,11 @@ pub fn resolve_probe_config(snapshot: &ApiSnapshot, name: &str) -> Result<ApiSna
         overlay(&mut probe.api_key, profile.api_key.clone());
         probe.thinking = profile.thinking;
         probe.reasoning_effort = profile.reasoning_effort;
+        // 引用里的模型段优先级最高（与 `apply_named_profile` 的语义一致），
+        // 不改供应商配置本身，只影响这一次解析/会话覆盖。
+        if let Some(model) = override_model {
+            probe.model = model;
+        }
     }
     if probe.provider.is_empty() {
         return Err(format!("profile {name} has no provider"));
@@ -379,6 +392,9 @@ mod tests {
         assert_eq!(probe.model, "m1");
         // 其余字段回退到当前生效值。
         assert_eq!(probe.api_key, "k");
+        // 引用里的 `:模型` 段覆盖 profile 当前模型（会话级覆盖同一口径）。
+        let probe = resolve_probe_config(&snapshot, "p1:k9").expect("model ref");
+        assert_eq!(probe.model, "k9");
         assert!(resolve_probe_config(&snapshot, "nope").is_err());
     }
 

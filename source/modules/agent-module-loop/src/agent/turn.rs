@@ -137,18 +137,15 @@ impl Agent {
         // （"Tool names must be unique"）。
         let tools = (*self.tools.definitions().await).clone();
 
-        // 模型名（2026-10 巡检：每 turn 解析——运行期模型/provider 切换在
-        // 下一 turn 生效；此前 runner 构造期固化，切换完全失效）。
-        // 会话级覆盖（2026-10 用户报障修正）：有覆盖时必须取覆盖 profile
-        // 的模型（provider 与模型成对解析），否则请求会带 persona 模型打
-        // 到覆盖端点 → 404 model_not_found。
-        let model = self.session_model(&session_id).await;
+        // 一整轮只解析一次完整路由（Provider + 模型）。此前模型在 turn 开始
+        // 解析、Provider 却每 step 重读——用户执行工具期间切模型会让同一轮里
+        // 的后续步骤出现「新 Provider + 旧模型」错配。本轮内固定使用这一次解析。
+        let (turn_provider, model) = self.resolve_session_route(&session_id).await;
 
         // 推理回调（引用式，生命周期 = run 调用作用域）。
         let reasoning_cb = |sid: String, text: String| {
             self.emit_reasoning(&sid, branch_id, &Some(text));
         };
-
         // 中间叙述回调（与推理同构，生命周期 = run 调用作用域）：
         // 同一步里「正文 + 工具调用」的正文——落事件日志 + 发 AgentNarration。
         let narration_cb = |sid: String, text: String| {
@@ -260,10 +257,9 @@ impl Agent {
             let emitter = stream_emitter.clone();
             let sid = stream_session.clone();
             let bid = stream_branch.clone();
+            let provider = std::sync::Arc::clone(&turn_provider);
             Box::pin(async move {
                 request.max_tokens = this.model.config.read().await.effective_max_tokens();
-                // 会话级覆盖（2026-10）：该会话有 provider 覆盖时优先使用。
-                let provider = this.resolve_session_provider(&sid).await;
                 if !this.model.config.read().await.stream_output {
                     return provider.chat(&request).await;
                 }

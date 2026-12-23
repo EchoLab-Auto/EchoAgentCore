@@ -73,8 +73,7 @@ impl SubagentExecutionHost for AgentSubagentHost {
         Box::pin(async move {
             // 与主循环同一口径：会话级模型覆盖优先，否则 persona 级
             // `active_model`；provider 与请求模型必须成对解析。
-            let provider = agent.resolve_session_provider(&session_id).await;
-            let model = agent.session_model(&session_id).await;
+            let (provider, model) = agent.resolve_session_route(&session_id).await;
             InheritedModel { provider, model }
         })
     }

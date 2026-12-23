@@ -1626,8 +1626,37 @@ impl Agent {
         self.active_model().await
     }
 
-    /// 设置/清除会话级 provider 覆盖（管理命令入口）。
+    /// 一轮对话使用的完整模型路由（Provider + 模型名）。
     ///
+    /// 必须在 turn 开始时**一次解析并绑定**：Provider 和模型如果分别在"每 step
+    /// 请求"与"turn 开始"解析，用户在工具执行期间切换 API 就会出现
+    /// 新 Provider + 旧模型（或反过来的）错配。返回后本轮内不再重读路由。
+    pub async fn resolve_session_route(
+        &self,
+        session_id: &str,
+    ) -> (Arc<dyn LlmProvider>, String) {
+        if let Some(entry) = self.model.session_providers.get(session_id) {
+            return (
+                Arc::clone(&entry.1),
+                entry.1.default_model().to_string(),
+            );
+        }
+        if self.model.session_api.profile(session_id).is_some() {
+            self.ensure_session_override(session_id).await;
+            if let Some(entry) = self.model.session_providers.get(session_id) {
+                return (
+                    Arc::clone(&entry.1),
+                    entry.1.default_model().to_string(),
+                );
+            }
+        }
+        (
+            Arc::clone(&*self.model.provider.read().await),
+            self.active_model().await,
+        )
+    }
+
+    /// 设置/清除会话级 provider 覆盖（管理命令入口）。
     /// `profile_name` 空串 = 清除覆盖（回到跟随 persona 级）；非空 =
     /// 按全局供应商池构建该 profile 的 provider 并缓存。构建失败时
     /// 返回 false（旧覆盖/无覆盖保持）。
@@ -1810,6 +1839,15 @@ impl Agent {
                 profile = %profile,
                 "会话级 API 覆盖暂时无法构建（保留持久化条目，下次使用时重试）"
             );
+            // 不静默跨供应商：保留用户选择，但明确告知本次已回退到 Agent 默认。
+            self.emit(BackendEvent::Notice {
+                team_id: self.team_id(),
+                session_id: Some(session_id.to_string()),
+                ok: false,
+                message: format!(
+                    "会话指定的模型「{profile}」暂时不可用，本次已回退 Agent 默认配置；选择已保留，将在下次重试"
+                ),
+            });
         }
     }
 
@@ -1892,25 +1930,48 @@ impl Agent {
 
     /// API profile 改名传播（2026-10）：把会话级覆盖表里引用 `from` 的条目
     /// 重绑到 `to`——经 [`Self::set_session_provider`] 重建 provider（计量
-    /// 归属名在构建时烘焙，必须重建而非改字符串）。返回成功重绑的会话数；
-    /// 构建失败的条目直接移除（回落跟随 persona 级，避免悬空旧名）。
+    /// 归属名在构建时烘焙，必须重建而非改字符串）。返回成功重绑的会话数。
+    ///
+    /// 覆盖既有已缓存的 `session_providers`，也有尚未加载的持久化条目
+    /// （`session_api`）；只扫内存表会让重启前没被用到的会话在改名后仍引用
+    /// 旧名。`profile:model` 的模型段原样保留。
     pub(crate) async fn rebind_session_providers(&self, from: &str, to: &str) -> usize {
-        let sids: Vec<String> = self
-            .model
-            .session_providers
-            .iter()
-            .filter(|entry| entry.value().0 == from)
-            .map(|entry| entry.key().clone())
-            .collect();
+        let mut targets: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for entry in self.model.session_api.snapshot() {
+            if entry.profile.trim().is_empty() {
+                continue;
+            }
+            let (name, model) = echo_defs::api_profile::parse_ref(&entry.profile);
+            if name == from {
+                let target = match model {
+                    Some(model) => format!("{to}:{model}"),
+                    None => to.to_string(),
+                };
+                targets.insert(entry.session_id, target);
+            }
+        }
+        for entry in self.model.session_providers.iter() {
+            let (name, model) = echo_defs::api_profile::parse_ref(&entry.value().0);
+            if name == from {
+                let target = match model {
+                    Some(model) => format!("{to}:{model}"),
+                    None => to.to_string(),
+                };
+                targets.entry(entry.key().clone()).or_insert(target);
+            }
+        }
         let mut rebound = 0usize;
-        for sid in sids {
-            if self.set_session_provider(&sid, to).await {
+        for (sid, target) in targets {
+            if self.set_session_provider(&sid, &target).await {
                 rebound += 1;
                 tracing::info!(session = %sid, %from, %to, "session API override rebound after rename");
             } else {
+                // 构建失败不等于用户取消选择：保留改写后的引用，下次惰性重试。
                 self.model.session_providers.remove(&sid);
                 self.model.session_provider_locks.remove(&sid);
-                tracing::warn!(session = %sid, %from, %to, "session API override dropped after rename (rebuild failed)");
+                self.model.session_api.set(&sid, &target);
+                tracing::warn!(session = %sid, %from, %to, "session API override rebind deferred (rebuild failed)");
             }
         }
         rebound
@@ -1928,13 +1989,22 @@ impl Agent {
         self: &std::sync::Arc<Self>,
         profile: &str,
     ) -> usize {
-        let sids: Vec<String> = self
+        let mut sids: std::collections::BTreeSet<String> = self
             .model
             .session_providers
             .iter()
-            .filter(|entry| entry.value().0 == profile)
+            .filter(|entry| echo_defs::api_profile::parse_ref(&entry.value().0).0 == profile)
             .map(|entry| entry.key().clone())
             .collect();
+        // 尚未构建缓存、只在持久化表里的覆盖同样必须处理；否则重启后还会
+        // 解析已删除的 profile，面板也会一直显示悬空引用。
+        for entry in self.model.session_api.snapshot() {
+            if !entry.profile.trim().is_empty()
+                && echo_defs::api_profile::parse_ref(&entry.profile).0 == profile
+            {
+                sids.insert(entry.session_id);
+            }
+        }
         let mut dropped = 0usize;
         for sid in sids {
             self.model.session_providers.remove(&sid);
