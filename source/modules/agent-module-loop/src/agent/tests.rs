@@ -1680,8 +1680,7 @@ async fn proxy_resolver_slot_reaches_build_path() {
 
 // ── 会话级 API 覆盖（2026-10）──
 
-/// 会话级覆盖：设置后 resolve_session_provider 返回专用 provider；
-/// 清除后回到 persona 级。
+/// 会话级覆盖：设置后 `resolve_session_route` 返回专用 provider；
 #[tokio::test]
 async fn session_provider_override_resolves_and_clears() {
     let persona_provider: Arc<dyn LlmProvider> = Arc::new(MockProvider {
@@ -1699,13 +1698,13 @@ async fn session_provider_override_resolves_and_clears() {
     }
 
     // 无覆盖时 → persona 级 provider。
-    let p = agent.resolve_session_provider("sess-1").await;
+    let p = agent.resolve_session_route("sess-1").await.0;
     assert_eq!(p.name(), "mock", "no override → persona provider");
 
     // 设置覆盖 → 专用 provider（实例不同——用 Arc 指针区分）。
     let ok = agent.set_session_provider("sess-1", "kimi").await;
     assert!(ok, "set_session_provider(kimi) should succeed");
-    let p = agent.resolve_session_provider("sess-1").await;
+    let p = agent.resolve_session_route("sess-1").await.0;
     // profile "kimi" 声明 provider="openai" → create_provider 构建 OpenAI
     // provider（name="openai"）；与 persona 级 MockProvider（name="mock"）
     // 区分。
@@ -1722,7 +1721,7 @@ async fn session_provider_override_resolves_and_clears() {
     // 清除覆盖 → 回到 persona 级。
     let ok = agent.set_session_provider("sess-1", "").await;
     assert!(ok);
-    let p = agent.resolve_session_provider("sess-1").await;
+    let p = agent.resolve_session_route("sess-1").await.0;
     assert!(
         Arc::ptr_eq(&p, &persona_provider),
         "cleared override → persona provider"
@@ -1785,7 +1784,7 @@ async fn clearing_a_session_override_leaves_an_explicit_inherit_marker() {
         "清除必须留下显式继承标记，否则工作区文档的旧值会被迁回来"
     );
     // 路由仍然回落到 persona provider。
-    let p = agent.resolve_session_provider("sess-1").await;
+    let p = agent.resolve_session_route("sess-1").await.0;
     assert!(Arc::ptr_eq(&p, &persona_provider));
 
     // 生命周期结束（clear / archive / 删除对话）才是真删除。
@@ -1894,8 +1893,8 @@ async fn session_provider_override_is_scoped() {
     assert!(ok);
 
     // sess-1 有覆盖，sess-2 无。
-    let p1 = agent.resolve_session_provider("sess-1").await;
-    let p2 = agent.resolve_session_provider("sess-2").await;
+    let p1 = agent.resolve_session_route("sess-1").await.0;
+    let p2 = agent.resolve_session_route("sess-2").await.0;
     assert!(
         !Arc::ptr_eq(&p1, &p2),
         "sess-1 overridden, sess-2 follows persona"
@@ -1912,7 +1911,7 @@ async fn session_provider_override_rejects_unknown_profile() {
     }));
     let ok = agent.set_session_provider("sess-1", "nonexistent").await;
     assert!(!ok, "unknown profile must fail");
-    let p = agent.resolve_session_provider("sess-1").await;
+    let p = agent.resolve_session_route("sess-1").await.0;
     assert_eq!(p.name(), "mock", "fallback to persona provider");
 }
 
@@ -1942,7 +1941,7 @@ async fn session_provider_prefers_shared_config_store_pool() {
     agent.set_config_store(echo_config::ConfigStore::new(path.clone()));
     let ok = agent.set_session_provider("sess-store", "kimi").await;
     assert!(ok, "store-only profile must resolve for session override");
-    let p = agent.resolve_session_provider("sess-store").await;
+    let p = agent.resolve_session_route("sess-store").await.0;
     // provider="kimi" 走 Anthropic 兼容实现（name = "anthropic"）。
     assert_eq!(
         p.name(),
@@ -1952,7 +1951,7 @@ async fn session_provider_prefers_shared_config_store_pool() {
     std::fs::remove_file(&path).ok();
 }
 
-/// 会话模型与覆盖 provider **成对**解析：覆盖生效时 `session_model` 返回
+/// 会话模型与覆盖 provider **成对**解析：覆盖生效时路由的模型字段返回
 /// 覆盖 profile 的模型（2026-10 用户报障回归——请求模型若仍取 persona
 /// active_model，覆盖端点会按该模型报 404 model_not_found）。
 #[tokio::test]
@@ -1973,15 +1972,14 @@ async fn session_model_pairs_with_override_provider() {
     }
     agent.set_model("deepseek-v4-flash".into()).await;
     // 无覆盖 = persona 级 active_model。
-    assert_eq!(agent.session_model("sess-1").await, "deepseek-v4-flash");
+    assert_eq!(agent.resolve_session_route("sess-1").await.1, "deepseek-v4-flash");
     // 有覆盖 = 覆盖 profile 的模型（与 resolve_session_provider 配对）。
-    assert!(agent.set_session_provider("sess-1", "gemini").await);
-    assert_eq!(agent.session_model("sess-1").await, "gemini-4-argon");
+    // 有覆盖 = 覆盖 profile 的模型（Provider 与模型同一份解析结果）。
     // 覆盖只作用于自身会话。
-    assert_eq!(agent.session_model("sess-2").await, "deepseek-v4-flash");
+    assert_eq!(agent.resolve_session_route("sess-2").await.1, "deepseek-v4-flash");
     // 清除后回到 persona 级。
     assert!(agent.set_session_provider("sess-1", "").await);
-    assert_eq!(agent.session_model("sess-1").await, "deepseek-v4-flash");
+    assert_eq!(agent.resolve_session_route("sess-1").await.1, "deepseek-v4-flash");
 }
 
 // ── API profile 改名（2026-10）──

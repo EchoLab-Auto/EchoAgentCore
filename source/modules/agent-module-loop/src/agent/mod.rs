@@ -1574,73 +1574,30 @@ impl Agent {
         }
     }
 
-    /// 会话级 provider 解析（2026-10 会话粒度模型）：有覆盖 → 专用
-    /// provider；无覆盖 → persona 级（`self.model.provider`）。
+    /// 会话完整模型路由（Provider + 模型名）——**唯一**的路由解析入口。
     ///
-    /// 覆盖的 provider 在首次使用时按 profile 惰性构建（含计量 + 脱敏
-    /// 装饰器）；构建失败时回退 persona 级（记日志，不中断 turn）。
+    /// 必须在 turn 开始时**一次解析并绑定**：Provider 和模型如果分别解析
+    /// （前者每 step 重读、后者 turn 开始时取值），用户在工具执行期间切换 API
+    /// 就会让同一轮里出现「新 Provider + 旧模型」错配（覆盖端点会报
+    /// model_not_found）。返回后本轮内不再重读路由。
     ///
-    /// 请求模型必须经 [`Self::session_model`] **成对**解析——覆盖 provider
-    /// 是其 profile 构建的（模型可能不同），两者不一致会打到覆盖端点报
-    /// model_not_found（2026-10 用户报障）。
-    pub async fn resolve_session_provider(&self, session_id: &str) -> Arc<dyn LlmProvider> {
-        // 快路径：已缓存的覆盖直接命中。
-        if let Some(entry) = self.model.session_providers.get(session_id) {
-            return Arc::clone(&entry.1);
-        }
-        // 中路径：持久化表里有覆盖但还没构建 provider（进程刚起来，或该会话
-        // 第一次被用到）→ 补建。这是**跨重启生效**的关键一步：没有它，重启后
-        // 所有非工作区会话都会静默回落成 persona 配置。
-        if self.model.session_api.profile(session_id).is_some() {
-            self.ensure_session_override(session_id).await;
-            if let Some(entry) = self.model.session_providers.get(session_id) {
-                return Arc::clone(&entry.1);
-            }
-        }
-        // 慢路径：无覆盖 → 跟随 persona 级。
-        Arc::clone(&*self.model.provider.read().await)
-    }
-
-    /// 会话级模型解析（与 [`Self::resolve_session_provider`] **成对**使用）：
-    /// 有覆盖 → 覆盖 provider 的 profile 模型；无覆盖 → persona 级
-    /// `active_model`。
-    ///
-    /// 请求模型与 provider 必须同源——覆盖 provider 是其 profile 构建的，
-    /// 模型可能不同；若请求仍用 persona active_model，覆盖端点会按该模型
-    /// 报错（2026-10 用户报障：uuapi 返回 404 model_not_found
-    /// "deepseek-v4-flash is not supported"，而该会话的 profile 模型是
-    /// gemini-4-argon）。
-    pub async fn session_model(&self, session_id: &str) -> String {
-        if let Some(entry) = self.model.session_providers.get(session_id) {
-            return entry.1.default_model().to_string();
-        }
-        // 与 `resolve_session_provider` **成对**：它恢复覆盖后这里必须看到同一个
-        // provider，否则请求会打到"覆盖 provider + persona 模型"的组合上（2026-10
-        // 的 404 model_not_found 就是这么来的）。两者共用同一条惰性恢复路径。
-        if self.model.session_api.profile(session_id).is_some() {
-            self.ensure_session_override(session_id).await;
-            if let Some(entry) = self.model.session_providers.get(session_id) {
-                return entry.1.default_model().to_string();
-            }
-        }
-        self.active_model().await
-    }
-
-    /// 一轮对话使用的完整模型路由（Provider + 模型名）。
-    ///
-    /// 必须在 turn 开始时**一次解析并绑定**：Provider 和模型如果分别在"每 step
-    /// 请求"与"turn 开始"解析，用户在工具执行期间切换 API 就会出现
-    /// 新 Provider + 旧模型（或反过来的）错配。返回后本轮内不再重读路由。
+    /// 优先级：会话级覆盖（已缓存的 provider → 持久化表惰性补建）→ persona 级。
+    /// 持久化表有覆盖但构建失败时保留条目、回落到 persona（`ensure_session_override`
+    /// 负责告警与去重）。
     pub async fn resolve_session_route(
         &self,
         session_id: &str,
     ) -> (Arc<dyn LlmProvider>, String) {
+        // 快路径：已缓存的覆盖。
         if let Some(entry) = self.model.session_providers.get(session_id) {
             return (
                 Arc::clone(&entry.1),
                 entry.1.default_model().to_string(),
             );
         }
+        // 中路径：持久化表里有覆盖但还没构建 provider（进程刚起来 / 该会话
+        // 第一次被用到）→ 补建。没有这一步，重启后所有非工作区会话都会静默
+        // 回落成 persona 配置。
         if self.model.session_api.profile(session_id).is_some() {
             self.ensure_session_override(session_id).await;
             if let Some(entry) = self.model.session_providers.get(session_id) {
@@ -1650,6 +1607,7 @@ impl Agent {
                 );
             }
         }
+        // 无覆盖 → 跟随 persona 级。
         (
             Arc::clone(&*self.model.provider.read().await),
             self.active_model().await,
