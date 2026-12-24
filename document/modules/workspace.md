@@ -92,10 +92,12 @@ Core 冷启动时复用 `RequestWorkspaceSessions` 读取已授权人格的持�
 | `WorkspaceSetConversationApiProfile` | 会话级 API 覆盖写进工作区对话 | 宿主不再持有 store，只能请求唯一写者 |
 | `WorkspaceRenameApiProfile` | 供应商改名后传播 `api_profile` 引用 | 同上 |
 
-新模块另提供两个私有方法，经 `InvokeModuleOp` / `ModuleInvokeResult` 调用，不增加全局协议变体：
+新模块另提供若干私有方法，经 `InvokeModuleOp` / `ModuleInvokeResult` 调用，不增加全局协议变体：
 
 - `workspace.overview`：读取指定人格的工作区概览。
 - `workspace.deleteConversation`：只删除入口，保留历史；落盘成功才更新状态。最后一条对话不允许删除，退役通道不能被陈旧保存重新引入。不支持该方法的旧模块不会触发清历史回退。
+- `workspace.gitGraph`：某目录的提交图（只读）。
+- `workspace.gitPush`：对选定的本机目录执行 `git push`（不带 `--force`），随后重采并回 `WorkspaceGitStatus`；失败原因写在该目录的 `error` 里（`InvokeModuleOp` 是 Frontend-only，模型不可触发）。
 
 外加 `WorkspaceToolCall`（`workspace` 工具的调用入口，见下）。Core 编译进的是锁文件记录的 Workspace 版本，新方法随新的模块版本交付。
 

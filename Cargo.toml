@@ -105,7 +105,7 @@ agent-module-shell = { path = "source/modules/agent-module-shell" }
 agent-module-subagent = { git = "https://github.com/EchoLab-Auto/agent-module-subagent", branch = "main" }
 # 工作区会话模块已迁出为独立仓库 agent-module-workspace（业务逻辑全在那边，
 # Core 只做通用接线）；crate 名保持 agent-module-workspace 不变。
-agent-module-workspace = { git = "https://github.com/EchoLab-Auto/agent-module-workspace", rev = "0b224bb" }
+agent-module-workspace = { git = "https://github.com/EchoLab-Auto/agent-module-workspace", rev = "2b070dd" }
 agent-module-management = { package = "agent-module-management", path = "source/modules/agent-module-management" }
 # 外部模块的包格式（`module.toml` 包清单 + tar.gz 分发）与安装存储：
 # 打包工具（`echo-module-pack`）与 Core 的安装/卸载共用这一份实现。
