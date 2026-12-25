@@ -229,7 +229,13 @@ impl SkillsCommandHandler {
                 // 用户把某个来源"摘掉徽标"，文件仍在 → 下一轮重载照旧可见。
                 let dir = self.host.skills_dir();
                 match crate::install::remove_source(std::path::Path::new(&dir), &name) {
-                    Ok(()) => self.notice(format!("skill source record removed: {name}")),
+                    Ok(()) => {
+                        // 2026-12 修：来源变了，技能清单也变了（`source` 决定
+                        // 面板上的「Git」徽标 / 详情来源 / 筛选计数）。此前只
+                        // 回一条 Notice，不发 `SkillsList`，那些字段要刷新才变。
+                        self.emit_list().await;
+                        self.notice(format!("skill source record removed: {name}"))
+                    }
                     Err(error) => self.notice(format!("remove skill source failed: {error}")),
                 }
                 Ok(())

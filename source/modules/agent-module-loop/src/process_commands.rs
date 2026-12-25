@@ -508,8 +508,12 @@ async fn save_team(cmd: &BackendCommand, host: &ProcessCommandHost) {
         // 应用完能力门控 / persona API / 预算（2026-11 C 复审）。幂等，已起的
         // 一代不会因此多出第二个写者；已退场的一代会被拒绝。
         target.start_background_tasks();
-        host.emitter.emit_teams_list().await;
     }
+    // 2026-12 修：`emit_teams_list` 原在 `if let Some(target) = resolve(id)`
+    // 里面——保存一个**已停用**（不在运行）的人格时根本没有 `target`，整条
+    // 分支不执行，一条 `TeamsList` 都不发（只回 `Error{"agent X saved"}`）。
+    // 面板上表现为：改完停用的人格保存，列表/详情都不动，只能 F5。
+    host.emitter.emit_teams_list().await;
     host.error(format!("agent {id} saved"));
 }
 

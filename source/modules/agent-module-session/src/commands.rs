@@ -351,6 +351,15 @@ impl SessionCommandHandler {
         // 快照必须发给**被清理的会话**：发 `None` 会落到本地 TUI 会话，
         // 当前窗口的上下文面板因此不刷新（2026-10 作用域普查）。
         target.host.emit_context_snapshot(session).await;
+        // 2026-12 修：会话元信息（last_active / last_message）也要重发——
+        // 清理/归档/压缩改的正是这块，此前一条 `SessionUpdated` 都不发，
+        // 侧栏的「最后一句」与排序停在旧值，只能刷新。数据走宿主的会话
+        // 快照（与 `sessions.list` 同源）。
+        if let Ok(list) = target.host.sessions_snapshot(target.team_id.clone()).await {
+            if let Some(info) = list.into_iter().find(|info| info.id == session) {
+                target.host.emit(BackendEvent::SessionUpdated { session: info });
+            }
+        }
         target.host.emit(BackendEvent::Notice {
             team_id: target.team_id.clone(),
             session_id: Some(session.to_string()),

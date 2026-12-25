@@ -34,6 +34,27 @@
 # 2.39 下限。这件事不靠猜：`manifest.json` 里的 `glibc_min` 用 `objdump` 从
 # **产物本身**读最高 `GLIBC_x.y` 符号版本，安装器据此在装之前拦截。
 #
+# ## macOS（2026-12）
+#
+# 同一套构建步骤跑 macOS 的两个原生托管 runner：`macos-15-intel`（x86_64）与
+# `macos-15`（arm64），同样不交叉编译。产物名带平台段
+# `echo-agent-core-<ver>-<platform>-<arch>.tar.gz`（platform = linux | macos），
+# `manifest.json` 相应多一个 `platform` 字段。三处平台差异：
+#
+#   - **没有 glibc**：macOS 链接的是系统 libSystem，`objdump -T` 那套只在
+#     linux 分支跑，`glibc_min` 写空串（安装器只在字段非空时才比 glibc）；
+#   - **打包用 bsdtar**：没有 GNU tar 的 `--sort=name` / `--owner`，改用
+#     `--uid 0 --gid 0` 固定属主，并设 `COPYFILE_DISABLE=1` 免得把扩展属性
+#     打成 AppleDouble `._*` 条目；校验和用 `shasum -a 256`（macOS 没有
+#     `sha256sum`），输出格式与 GNU 一致；
+#   - **冒烟脚本只在 linux 跑**：`tests/smoke-workspace-restart.sh` 依赖
+#     `setsid` / `timeout` / `sha256sum` / `ss`，macOS 都没有对应物。
+#
+# 另：`scripts/release/external-modules.sh` 在 macOS 上由 `/bin/bash`（3.2）跑，
+# 所以它不能再用 `local -A` 这类 bash 4 语法。
+#
+# ## 可复现性
+#
 # ## 可复现性
 #
 # `--locked` + Cargo.lock 里 pin 住的 git 依赖 commit：同一个 tag 必须构建出

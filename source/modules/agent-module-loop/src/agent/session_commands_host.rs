@@ -142,6 +142,21 @@ impl SessionCommandHost for AgentSessionCommandHost {
         // 会话生命周期结束，不该再留任何偏好。留着空条目会让重建的同名对话
         // （`scope_id` 相同）继承上一条的"跟随默认"决定，而它本该是全新会话。
         self.agent.model.session_api.remove(session_id);
+        // 2026-12 修：覆盖表变了要告诉面板。`SessionApiOverrides` 在面板是
+        // 「整体替换」语义（`team_id: None` 且跨全部人格），此前删除后一条
+        // 事件都不发——该会话的「API 覆盖」徽标一直挂到刷新。`remove` 是同步
+        // 的（在命令处理路径里），装配覆盖快照是异步的（要读全部人格），
+        // 故 spawn 出去发。
+        let agent = Arc::clone(&self.agent);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let overrides = agent.all_session_api_overrides().await;
+                agent.emit(BackendEvent::SessionApiOverrides {
+                    team_id: None,
+                    overrides,
+                });
+            });
+        }
     }
 
     /// 在 clear / archive **动手之前**把目标会话的在途 turn 停下来。

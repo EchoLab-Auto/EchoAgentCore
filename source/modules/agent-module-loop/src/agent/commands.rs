@@ -657,8 +657,13 @@ impl Agent {
                     .map(|file| save_pending_file(&sid, file))
                     .collect();
                 // Notify TUI that a session exists so it can set active_session_id.
+                // 2026-12 修：这里原来传 `String::new()` 当 last_message，增量
+                // 事件里「最后一句」恒为空串——面板侧栏的摘要/排序只在整份
+                // 快照（`RequestState` / `sessions.list`）里才对得上，日常
+                // 收发消息后一直显示空（只有刷新才变）。改用与快照同一口径
+                // 的 `session_view_row`（从 history 末条取内容）。
                 self.emit(BackendEvent::SessionUpdated {
-                    session: session.info(String::new(), &self.node_identity()),
+                    session: super::session_view_row(&session, &self.node_identity()),
                 });
                 self.emit(BackendEvent::MessageReceived {
                     session_id: sid.clone(),
