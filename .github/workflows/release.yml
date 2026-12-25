@@ -255,7 +255,15 @@ jobs:
           # 依赖图里**（根 `Cargo.toml` 刻意没有它），所以 `-p` 不可用——
           # 它是"模块只有二进制、宿主不认识源码"的第一个实例。它的产物由
           # 下一步单独克隆 + 构建，两边互不参与对方的编译期。
-          cargo build --release --locked -p echo-agent-core
+          #
+          # 失败时把日志尾部经 check-run annotation 回传（公开 API 可读）：
+          # 未登录看不了 Actions 日志时，这是拿到真实报错的唯一渠道。
+          if ! cargo build --release --locked -p echo-agent-core > /tmp/build-core.log 2>&1; then
+            tail -n 60 /tmp/build-core.log
+            echo "::error::$(tail -n 40 /tmp/build-core.log | tr '\n' ' ' | cut -c1-3500)"
+            exit 1
+          fi
+          tail -n 3 /tmp/build-core.log
 
       # 外部模块：**独立 workspace** 构建，提交来自唯一锁定表。
       #
