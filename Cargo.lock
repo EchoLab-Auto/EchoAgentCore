@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-federation"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-host"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "agent-module-federation",
  "agent-module-management",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-loop"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "agent-module-federation",
  "agent-module-host",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-management"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "agent-module-federation",
  "anyhow",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-mcp"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "async-trait",
  "echo-defs",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-provider-llm"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-proxy"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "async-trait",
  "chrono",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-sanitize"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "aho-corasick",
  "echo-context",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-self-update"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "agent-module-management",
  "echo-context",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-session"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-shell"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "agent-module-management",
  "agent-module-tools",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-skills"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-tools"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "agent-module-management",
  "async-trait",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "agent-module-transcript"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "agent-module-management",
  "chrono",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "echo-agent-core"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "agent-module-federation",
  "agent-module-host",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "echo-config"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "thiserror",
  "toml 1.2.3+spec-1.1.0",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "echo-defs"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1348,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "echo-module-package"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "clap",
  "flate2",
@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "echo-protocol"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "echo-context",
  "echo-defs",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "echo-session"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "chrono",
  "echo-defs",
@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "echo-test-utils"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "async-trait",
  "echo-defs",
@@ -3854,7 +3854,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
