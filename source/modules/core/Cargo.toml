@@ -37,7 +37,10 @@ agent-module-self-update = { workspace = true }
 agent-module-proxy = { workspace = true }
 agent-module-sanitize = { workspace = true }
 echo-module-package = { workspace = true }
-getrandom = "0.2"
+# getrandom 0.2 的 `Error` 只在 `std` 特性下实现 `std::error::Error`，而这里
+# 要对它调 `anyhow::Context`——必须显式开 `std`，不能靠别的 crate 的 feature
+# 统一顺带打开（面板依赖升级后旧的 rand 0.8 消失，那个「顺带」就没了）。
+getrandom = { version = "0.2", features = ["std"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
