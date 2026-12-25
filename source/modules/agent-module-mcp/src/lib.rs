@@ -43,7 +43,8 @@
 //!   （只有显式 `add_proxy` 才会关掉），所以环境变量会被读到。这是刻意的取舍：
 //!   为了拿一个地址而把模块改成进程内，会让"第三方 server 崩了连累宿主"变成
 //!   真实风险。
-//!   persona）。所以新增 server / server 升级工具之后**要重启 Core**。
+//!   persona）。所以新增 server / server 升级工具之后要**重载模块配置**
+//!   （`ReloadModules`；面板「MCP 服务器」保存后会自动发）。
 //! - **`sampling` / `roots` / `elicitation`**（服务端反向请求）：rmcp 的客户端
 //!   handler 是 `()`，这些能力没协商，server 也就不会发。
 
@@ -52,6 +53,8 @@
 // 复述型注释。真正需要解释的东西——为什么这样接线、失败形态长什么样——写在
 // 各模块头部的长注释里，那些才是下次改代码时要读的部分。
 
+/// 面板管理命令（`mcp.servers` / `mcp.servers.set` / `mcp.servers.reset`）。
+pub mod admin;
 /// 工具清单缓存（`tools-cache.json`）。
 pub mod cache;
 /// 一个 server 的连接与监督循环。

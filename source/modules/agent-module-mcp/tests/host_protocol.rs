@@ -211,9 +211,180 @@ async fn broken_server_does_not_break_the_handshake() {
             }]
         }))
         .await;
-    // 没有任何工具贡献（只有一个 server，而它起不来）。
+    // 没有任何**工具**贡献（只有一个 server，而它起不来）。面板管理命令
+    // （`Contribution::Command`）恒在，不算工具。
+    let tools: Vec<&Value> = contributions
+        .iter()
+        .filter(|item| item.get("kind").and_then(Value::as_str) == Some("custom"))
+        .collect();
+    assert!(tools.is_empty(), "起不来的 server 不该贡献工具：{tools:?}");
     assert!(
-        contributions.is_empty(),
-        "起不来的 server 不该贡献工具：{contributions:?}"
+        contributions
+            .iter()
+            .any(
+                |item| item.get("kind").and_then(Value::as_str) == Some("command")
+                    && item.get("name").and_then(Value::as_str) == Some("mcp.servers")
+            ),
+        "面板管理命令应当注册：{contributions:?}"
     );
+}
+
+/// 面板管理命令的端到端路径：`mcp.servers` 读清单+状态、`mcp.servers.set`
+/// 校验后经宿主 `config` 服务写覆盖层、`mcp.servers.reset` 清覆盖层。
+///
+/// 这条测试复刻的是面板走 `InvokeModuleOp` 的全部线上形状：`Invoke`（贡献名 =
+/// 方法名）→ `InvokeResult.result`（case 里传的结构化数据）。
+#[tokio::test]
+async fn admin_commands_round_trip_through_invoke() {
+    let mut host = Host::spawn();
+    let data_dir = std::env::temp_dir().join(format!(
+        "echo-mcp-admin-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let contributions = host
+        .handshake(json!({
+            "data_dir": data_dir.to_string_lossy(),
+            "startup_budget_ms": 300,
+            "servers": [{
+                "name": "off",
+                "command": "/nonexistent/mcp-off",
+                "enabled": false
+            }, {
+                "name": "broken",
+                "command": "/nonexistent/mcp-broken",
+                "call_timeout_secs": 5
+            }]
+        }))
+        .await;
+    assert!(contributions.iter().any(|item| {
+        item.get("kind").and_then(Value::as_str) == Some("command")
+            && item.get("name").and_then(Value::as_str) == Some("mcp.servers.set")
+    }));
+
+    // ① `mcp.servers`：返回两条配置 + override 标志（宿主 config.get 回「无覆盖」）。
+    let listed = invoke_admin(&mut host, "mcp.servers", json!({})).await;
+    assert_eq!(listed.get("override"), Some(&Value::Bool(false)));
+    let servers = listed
+        .get("servers")
+        .and_then(Value::as_array)
+        .expect("servers 数组");
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[0].get("name").and_then(Value::as_str), Some("off"));
+    assert_eq!(servers[0].get("enabled"), Some(&Value::Bool(false)));
+    assert!(
+        servers[0]
+            .get("status")
+            .map(Value::is_null)
+            .unwrap_or(false),
+        "停用的 server 没有状态"
+    );
+    assert_eq!(
+        servers[1].get("name").and_then(Value::as_str),
+        Some("broken")
+    );
+
+    // ② `mcp.servers.set`：非法（重名）在落盘前就被拒 —— 错误码 mcp_bad_config。
+    let rejected = invoke_admin(
+        &mut host,
+        "mcp.servers.set",
+        json!({"servers": [
+            {"name": "a", "command": "x"},
+            {"name": "a", "command": "y"}
+        ]}),
+    )
+    .await;
+    assert!(rejected.get("error").is_some(), "重名必须报错：{rejected}");
+
+    // ③ 合法清单：模块发 HostCall `config.set`，把含缺省值的完整形状写进覆盖层。
+    let saved = invoke_admin(
+        &mut host,
+        "mcp.servers.set",
+        json!({"servers": [{"name": "fs", "command": "npx", "args": ["-y", "pkg"]}]}),
+    )
+    .await;
+    assert_eq!(saved.get("saved"), Some(&Value::Bool(true)), "{saved}");
+    let written = LAST_CONFIG_SET.with(|cell| cell.borrow().clone());
+    let servers = written
+        .as_ref()
+        .and_then(|payload| payload.pointer("/values/servers"))
+        .and_then(Value::as_array)
+        .expect("config.set 必须带 values.servers");
+    assert_eq!(servers[0].get("name").and_then(Value::as_str), Some("fs"));
+    assert_eq!(
+        servers[0].get("transport").and_then(Value::as_str),
+        Some("stdio")
+    );
+    assert_eq!(
+        servers[0].get("call_timeout_secs").and_then(Value::as_u64),
+        Some(120)
+    );
+
+    // ④ `mcp.servers.reset`：走宿主 config.reset。
+    let cleared = invoke_admin(&mut host, "mcp.servers.reset", json!({})).await;
+    assert_eq!(
+        cleared.get("cleared"),
+        Some(&Value::Bool(true)),
+        "{cleared}"
+    );
+}
+
+thread_local! {
+    /// 最近一次 `config.set` 的 HostCall 载荷（替身宿主记录，断言用）。
+    static LAST_CONFIG_SET: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 调一条管理命令；期间替身宿主自动应答模块发出的 `HostCall`（`config`
+/// 服务的 get/set/reset）。返回 `InvokeResult.result`，或 `{"error": message}`。
+async fn invoke_admin(host: &mut Host, method: &str, payload: Value) -> Value {
+    host.send(&HostToModule::Invoke(echo_module_api::Invoke {
+        call_id: format!("admin-{method}"),
+        contribution: method.to_string(),
+        ctx: Default::default(),
+        payload,
+    }))
+    .await;
+    loop {
+        match host.recv().await {
+            ModuleToHost::Log(_) => {}
+            ModuleToHost::HostCall(call) => {
+                let result = answer_config_call(&call);
+                host.send(&HostToModule::HostCallResult(
+                    echo_module_api::HostCallResult {
+                        call_id: call.call_id,
+                        outcome: echo_module_api::HostCallOutcome::Ok { result },
+                    },
+                ))
+                .await;
+            }
+            ModuleToHost::InvokeResult(result) => match result.outcome {
+                echo_module_api::InvokeOutcome::Ok { result, .. } => return result,
+                echo_module_api::InvokeOutcome::Error { code, message } => {
+                    return json!({"error": format!("{code}: {message}")})
+                }
+            },
+            other => panic!("等管理命令回执时出现意外帧：{other:?}"),
+        }
+    }
+}
+
+/// 替身宿主的 `config` 服务：get 返回 `{"config": {}, "overrides": {}}`（无覆盖），
+/// set / reset 记一下并回成功。
+fn answer_config_call(call: &echo_module_api::HostCall) -> Value {
+    assert_eq!(call.service, "config", "只应调 config 服务：{call:?}");
+    match call.method.as_str() {
+        "get" => json!({"config": {}, "overrides": {}}),
+        "set" => {
+            LAST_CONFIG_SET.with(|cell| *cell.borrow_mut() = Some(call.payload.clone()));
+            json!({"saved": true, "restart_required": true})
+        }
+        "reset" => {
+            LAST_CONFIG_SET.with(|cell| *cell.borrow_mut() = None);
+            json!({"cleared": true, "restart_required": true})
+        }
+        other => json!({"error": format!("unexpected config method {other}")}),
+    }
 }

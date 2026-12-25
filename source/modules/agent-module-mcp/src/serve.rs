@@ -118,6 +118,30 @@ impl McpModule {
             .cloned()
     }
 
+    /// 正在生效的配置（`configure` 解析后的那份）副本：面板管理命令读它。
+    pub(crate) fn running_config(&self) -> ModuleConfig {
+        self.config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 当前各 server 的句柄快照（只有启用的 server 才有句柄）。
+    pub(crate) fn handles_snapshot(&self) -> Vec<Arc<ServerHandle>> {
+        self.handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `on_ready` 交付的宿主回呼句柄（写配置 / 读覆盖层用）。
+    pub(crate) fn host_client(&self) -> Option<HostClient> {
+        self.host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// 清掉上一代监督任务（重复 `configure` 时）。
     fn abort_tasks(&self) {
         let mut tasks = self
@@ -250,7 +274,7 @@ impl ModuleHandler for McpModule {
             .map(|spec| (spec.name.clone(), spec.call_timeout_secs))
             .collect::<std::collections::BTreeMap<_, _>>();
         let table = self.table();
-        table
+        let mut contributions: Vec<Contribution> = table
             .entries()
             .iter()
             .map(|entry| {
@@ -273,16 +297,24 @@ impl ModuleHandler for McpModule {
                     payload,
                 }
             })
-            .collect()
+            .collect();
+        // 面板管理命令（`InvokeModuleOp`，见 `admin`）：不是工具，不进工具表——
+        // `Contribution::Command` 只登记方法名与说明。
+        contributions.extend(crate::admin::command_contributions());
+        contributions
     }
 
     async fn invoke(&self, req: InvokeRequest) -> InvokeOutcome {
         let exposed = req.contribution.as_str();
+        // 面板管理命令先分流：它们不在工具表里（上面 `invoke` 的查表路径找不到）。
+        if crate::admin::is_admin_method(exposed) {
+            return crate::admin::handle(self, exposed, req.payload).await;
+        }
         let Some(entry) = self.table().find(exposed).cloned() else {
             return InvokeOutcome::Error {
                 code: "mcp_unknown_tool".to_string(),
                 message: format!(
-                    "没有这个 MCP 工具：{exposed}。它可能来自一个已经从配置里移除的 server（改配置后需重启 Core）"
+                    "没有这个 MCP 工具：{exposed}。它可能来自一个已经从配置里移除的 server（改完配置后在面板重载模块配置，或重启 Core）"
                 ),
             };
         };
@@ -377,12 +409,36 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// 无配置 = 无工具 = 合法部署（模块挂着，什么都不贡献）。
+    /// 无配置 = 无工具 = 合法部署（模块挂着，工具表里什么都不出现）。
+    ///
+    /// 「什么都不贡献」只对**工具**成立：面板管理命令（`mcp.servers*`）恒在——
+    /// 一个 server 都没配时，面板正是靠它把第一条配置写进来。
     #[tokio::test]
-    async fn empty_config_contributes_nothing() {
+    async fn empty_config_contributes_no_tools() {
         let module = McpModule::new();
         module.configure(Value::Null).await.expect("空配置合法");
-        assert!(module.contributions().is_empty());
+        let contributions = module.contributions();
+        assert!(
+            !contributions
+                .iter()
+                .any(|c| matches!(c, Contribution::Custom { .. })),
+            "空配置不应贡献任何工具：{contributions:?}"
+        );
+        let commands: Vec<&str> = contributions
+            .iter()
+            .filter_map(|c| match c {
+                Contribution::Command(command) => Some(command.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            commands,
+            vec![
+                crate::admin::LIST_METHOD,
+                crate::admin::SET_METHOD,
+                crate::admin::RESET_METHOD
+            ]
+        );
     }
 
     /// 拼错的配置必须让 `configure` 失败——宿主会把它记成启动失败并打日志，
@@ -450,8 +506,12 @@ mod tests {
 
         // server 永远起不来，但缓存里的工具必须在握手时就看得见。
         let contributions = module.contributions();
-        assert_eq!(contributions.len(), 1);
-        let Contribution::Custom { name, payload, .. } = &contributions[0] else {
+        let tools: Vec<&Contribution> = contributions
+            .iter()
+            .filter(|c| matches!(c, Contribution::Custom { .. }))
+            .collect();
+        assert_eq!(tools.len(), 1, "工具只该有缓存里那一个：{contributions:?}");
+        let Contribution::Custom { name, payload, .. } = tools[0] else {
             panic!("必须是 Custom 贡献");
         };
         assert_eq!(name, "mcp__fs__read");
@@ -467,7 +527,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 未知工具给出可执行的说明（"改配置后需重启 Core"），不是一个空错误。
+    /// 未知工具给出可执行的说明（"改配置后重载模块配置"），不是一个空错误。
     #[tokio::test]
     async fn unknown_tool_error_is_actionable() {
         let module = McpModule::new();
@@ -483,7 +543,7 @@ mod tests {
         match outcome {
             InvokeOutcome::Error { code, message } => {
                 assert_eq!(code, "mcp_unknown_tool");
-                assert!(message.contains("重启 Core"), "{message}");
+                assert!(message.contains("重载模块配置"), "{message}");
             }
             other => panic!("应为 Error，实际 {other:?}"),
         }

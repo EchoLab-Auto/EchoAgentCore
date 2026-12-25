@@ -71,14 +71,11 @@ Authorization = "Bearer lin_api_xxx"
 中途挂掉不会有日志，失败只从调用侧暴露——错误消息里带 URL。工具表两种情况下
 都**不撤**。
 
-**改 `servers` 之后要重启 Core**：模块自己会重连、会更新它的工具表，但宿主
-那份工具清单是启动时定下的快照（`main.rs` 把它抓成 `Arc<Vec<...>>` 分发给
-每个 persona）。
-| `max_result_bytes` | 262144 | 单次结果文本上限，超出截断并注明 |
-
-**改 `servers` 之后要重启 Core**：模块自己会重连、会更新它的工具表，但宿主
-那份工具清单是启动时定下的快照（`main.rs` 把它抓成 `Arc<Vec<...>>` 分发给
-每个 persona）。
+**改 `servers` 之后要重载模块配置**（`ReloadModules`，不用重启 Core）：宿主
+重读 `modules.toml` + 用户覆盖层 → 本模块热替换重启（新 `Hello.config`）→ 每个
+人格的模块工具表从新贡献重建。面板「设置 → 工具 → MCP 服务器」保存时自动发这
+条命令。注意：新加的 server 若在握手预算（`startup_budget_ms`）内没连上，它的
+工具还不在新贡献里——等它连上后再重载一次（面板会自动补一次）。
 
 ## 工具长什么样
 
@@ -88,6 +85,10 @@ Authorization = "Bearer lin_api_xxx"
 - 描述里附一行 `（来自 MCP server「<name>」）`，让模型知道该优先用内置工具
   还是外部工具。
 - 面板「工具」页里每个 server 是一个包（`mcp:<server>`），可以整组关掉。
+- 同一页顶部的「MCP 服务器」区可以新增 / 编辑 / 启停 / 删除 server：读的是本
+  模块的 `mcp.servers` 命令，写入走宿主 `config` 服务落在**用户覆盖层**
+  （`<data>/modules/echo-agent.mcp/config.json`，不改 `modules.toml`），保存后
+  面板自动发 `ReloadModules`。
 
 ## 三个设计取舍
 

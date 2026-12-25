@@ -567,12 +567,18 @@ impl ModuleRuntime {
 
         let (report, snapshot) = {
             let mut set = self.set.lock().await;
-            let report = set
-                .reconcile(
-                    desired,
-                    &echo_module_host::reconcile::ReconcileOptions::default(),
-                )
-                .await;
+            // `preserve_contributions: false`：运行期重载**就是宿主级重装配**——
+            // 组合根 `main.rs` 在 reload 返回后按对账后的句柄重算人格工具表
+            // （`replace_module_tools`）、技能表、面板 UI 贡献与门控（步骤 ①-⑥）。
+            // 若沿用默认 `true`，只改 `[module.config]` 的条目（如 mcp 的
+            // `servers`：改了 server 清单，工具名/描述/超时随之变化）会在热替换
+            // 时因「贡献集变了」被拒（supervisor 日志：replacement contributions
+            // changed; keeping current instance），配置写了却不生效。
+            let options = echo_module_host::reconcile::ReconcileOptions {
+                preserve_contributions: false,
+                ..echo_module_host::reconcile::ReconcileOptions::default()
+            };
+            let report = set.reconcile(desired, &options).await;
             let snapshot = StartedModules {
                 handles: set.handles(),
                 errors: set.errors(),

@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// 握手阶段等待 server 就绪的总预算（毫秒）。
 pub const DEFAULT_STARTUP_BUDGET_MS: u64 = 3500;
@@ -85,7 +85,7 @@ impl Default for ModuleConfig {
 ///
 /// 缺省是 `Stdio`，且带 `#[serde(default)]`：存量 `modules.toml` 里没有这个键，
 /// 行为必须和"只有 stdio 的时代"一模一样。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TransportKind {
     /// 拉起本地子进程，走 stdin/stdout。
@@ -110,7 +110,11 @@ impl TransportKind {
 }
 
 /// 一个 MCP server 的启动方式。
-#[derive(Debug, Clone, Deserialize)]
+///
+/// 也 `Serialize`：面板管理命令 `mcp.servers.set` 写用户覆盖层时要把「含缺省值
+/// 的完整形状」写回 `config.json`（而不是用户发来的那份可能缺字段的原始 JSON），
+/// 这样覆盖层读出来就是一份自解释的清单。
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSpec {
     /// server 名：参与工具名（`mcp__<name>__<tool>`），必须唯一且能进工具名。
@@ -294,10 +298,32 @@ impl ModuleConfig {
         Ok(())
     }
 
+    /// 换一份 server 清单并走与启动**同一套** `validate`（面板改清单用）。
+    ///
+    /// 只校验候选本身，不落盘、不改 `self`：落盘由调用方走宿主 `config` 服务
+    /// （模块不能自己写覆盖层——那是宿主管理的数据目录文件）。
+    pub fn with_servers(&self, servers: Vec<ServerSpec>) -> Result<Self, String> {
+        let candidate = Self {
+            servers,
+            ..self.clone()
+        };
+        candidate.validate()?;
+        Ok(candidate)
+    }
+
     /// 启用的 server（`enabled = false` 的跳过）。
     pub fn active_servers(&self) -> impl Iterator<Item = &ServerSpec> {
         self.servers.iter().filter(|server| server.enabled)
     }
+}
+
+/// 解析一份 `servers` 数组（面板 `mcp.servers.set` 的入参形状）。
+///
+/// 只做单个元素的解析（未知字段会被 `deny_unknown_fields` 拒掉）；跨项的
+/// 约束（重名 / transport 与字段互斥）由 [`ModuleConfig::with_servers`] 校验。
+pub fn parse_servers(value: &serde_json::Value) -> Result<Vec<ServerSpec>, String> {
+    serde_json::from_value::<Vec<ServerSpec>>(value.clone())
+        .map_err(|error| format!("servers 解析失败：{error}"))
 }
 
 /// "没写"：缺失、空串、全空白都算（配置文件里手敲出一个空格很常见）。
@@ -539,5 +565,80 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(base.fingerprint(), same.fingerprint());
+    }
+
+    /// 面板改清单（`with_servers`）：与启动同一套校验——重名 / stdio 缺 command /
+    /// http 带 command 都要在落盘**之前**被拒掉（否则重载后模块起不来）。
+    #[test]
+    fn with_servers_reuses_startup_validation() {
+        let base = ModuleConfig::default();
+        let servers = parse_servers(&json!([
+            {"name": "fs", "command": "npx", "args": ["-y", "pkg"]},
+            {"name": "web", "transport": "http", "url": "https://mcp.example/mcp"}
+        ]))
+        .expect("合法清单应能解析");
+        let candidate = base.with_servers(servers).expect("合法清单应通过校验");
+        assert_eq!(candidate.servers.len(), 2);
+        // 其它字段来自当前配置（只换 servers）。
+        assert_eq!(candidate.startup_budget_ms, base.startup_budget_ms);
+        assert_eq!(candidate.tool_prefix, base.tool_prefix);
+
+        let duplicate = parse_servers(&json!([
+            {"name": "fs", "command": "a"},
+            {"name": "fs", "command": "b"}
+        ]))
+        .unwrap();
+        assert!(base.with_servers(duplicate).unwrap_err().contains("重复"));
+
+        let missing = parse_servers(&json!([{"name": "fs", "command": "  "}])).unwrap();
+        assert!(base
+            .with_servers(missing)
+            .unwrap_err()
+            .contains("缺少 command"));
+
+        let mixed = parse_servers(&json!([
+            {"name": "web", "transport": "http", "url": "https://x/mcp", "command": "npx"}
+        ]))
+        .unwrap();
+        assert!(base.with_servers(mixed).unwrap_err().contains("command"));
+    }
+
+    /// `ServerSpec` 可序列化回 JSON（面板写覆盖层要用完整形状）：写出去再读回来
+    /// 必须等价——多一个 `null` / 少一个缺省键都会让 `deny_unknown_fields` 或
+    /// 校验翻脸。
+    #[test]
+    fn server_spec_round_trips_through_json() {
+        let specs = parse_servers(&json!([
+            {"name": "fs", "command": "npx", "args": ["-y", "pkg"], "env": {"A": "1"}},
+            {"name": "web", "transport": "http", "url": "https://x/mcp",
+             "headers": {"Authorization": "Bearer t"}, "enabled": false,
+             "call_timeout_secs": 30}
+        ]))
+        .unwrap();
+        let written = serde_json::to_value(&specs).expect("序列化 servers");
+        let back = parse_servers(&written).expect("写出去的形状必须还能读回来");
+        let config = ModuleConfig::default()
+            .with_servers(back)
+            .expect("读回来仍合法");
+        assert_eq!(config.servers.len(), 2);
+        assert_eq!(config.servers[0].args, vec!["-y", "pkg"]);
+        assert_eq!(config.servers[1].transport, TransportKind::Http);
+        assert!(!config.servers[1].enabled);
+        assert_eq!(config.servers[1].call_timeout_secs, 30);
+        assert_eq!(
+            config.servers[1]
+                .headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer t")
+        );
+    }
+
+    /// 未知字段必须拒（否则面板表单的拼写错误会被静默吞掉）。
+    #[test]
+    fn parse_servers_rejects_unknown_fields() {
+        let error =
+            parse_servers(&json!([{"name": "fs", "command": "npx", "status": {}}])).unwrap_err();
+        assert!(error.contains("servers 解析失败"), "{error}");
     }
 }
