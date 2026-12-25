@@ -1031,7 +1031,18 @@ fn macos_portability_shims_are_in_place() {
         1,
         "其它地方都要经 sed_inplace（BSD sed 的 -i 与 GNU 不同）"
     );
-
+    // macOS 的 chmod 不认 `--` 分隔符：`chmod 644 -- file` 会把 `--` 当文件名，
+    // 报 `chmod: --: No such file or directory`，安装事务随即回滚（2026-12 实测）。
+    for line in script.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        assert!(
+            !(trimmed.starts_with("chmod ") && trimmed.contains(" -- ")),
+            "chmod 不能带 `--` 分隔符（macOS 的 BSD chmod 不认）：{line}"
+        );
+    }
     // 卸载器也要认这个 LaunchAgent（否则卸载留一个还会自启的 plist）。
     let uninstall = read_script("uninstall.sh");
     assert!(

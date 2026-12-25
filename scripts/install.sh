@@ -2044,7 +2044,10 @@ write_modules_config() {
         fi
     } >>"$modtmp"
     mv -f -- "$modtmp" "$MODULES_CONFIG"
-    chmod 644 -- "$MODULES_CONFIG"
+    # 不给 `--`：macOS 的 chmod 不认这个分隔符（会把它当成一个文件名，
+    # 报 `chmod: --: No such file or directory`）。这里的路径来自 $HOME，不会
+    # 以 `-` 开头，不需要它。
+    chmod 644 "$MODULES_CONFIG"
     echo "==> Wrote modules config: $MODULES_CONFIG"
 }
 
