@@ -45,6 +45,9 @@ curl -fsSL https://raw.githubusercontent.com/EchoLab-Auto/EchoAgentCore/main/scr
 
 **系统要求**：x86_64 需 glibc ≥ 2.34，aarch64 需 ≥ 2.39。基线读自产物 `manifest.json`，
 不匹配直接拒绝（比启动时报 `GLIBC_2.xx not found` 清楚）；`--allow-glibc-mismatch` 可强行尝试。
+macOS（Intel / Apple Silicon）同样支持二进制安装：产物名 `echo-agent-core-<ver>-macos-<arch>.tar.gz`，
+服务装成 `~/Library/LaunchAgents/com.echolab.echo-agent-core.plist`（launchd，无 glibc 基线）；
+macOS 上只有二进制模式与 user 作用域（`--mode source` / `--scope system` 会被拒绝）。
 
 **与源码安装的差异**：没有源码检出，所以不装 updater 单元、`modules.toml` 里
 `echo-agent.selfupdate` 关掉，更新方式是重跑本脚本（幂等，配置保留）。

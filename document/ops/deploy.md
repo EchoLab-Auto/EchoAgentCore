@@ -139,8 +139,9 @@ curl -fsSL .../install.sh | bash -s -- --version v0.2.0
 ./scripts/install.sh --dry-run          # 只打印计划，不联网不落盘
 ```
 
-预构建产物由 `.github/workflows/release.yml` 在 tag `v*` 上生成，每个架构一个
-tarball（`echo-agent-core-<ver>-linux-<arch>.tar.gz`）加 `.sha256` 侧车。产物内容
+预构建产物由 `.github/workflows/release.yml` 在 tag `v*` 上生成，每个平台 × 架构一个
+tarball（`echo-agent-core-<ver>-<platform>-<arch>.tar.gz`，platform = `linux`｜`macos`）
+加 `.sha256` 侧车。产物内容
 （去向按默认 user 作用域写；`--scope system` 把 `~/.local` 换成 `/usr/local`）：
 
 | 路径 | 去向 |
@@ -170,6 +171,26 @@ tarball（`echo-agent-core-<ver>-linux-<arch>.tar.gz`）加 `.sha256` 侧车。�
 | 更新方式 | `echo-agent-core-update.service` 跑 `cargo build` | 重跑 `install.sh --mode binary`（幂等） |
 | 自更新模块 | 启用 | 在 `modules.toml` 里 `enabled = false` |
 
+### macOS（仅二进制模式，LaunchAgent）
+
+macOS 上同一份 `install.sh` 只支持 **binary 模式** 与 **user 作用域**（两条越界的
+路径都明确报错，不静默降级）：
+
+- 产物名 `echo-agent-core-<ver>-macos-<arch>.tar.gz`（由 `release.yml` 的 macOS 构建机产出，
+  x86_64 = `macos-15-intel`、aarch64 = `macos-15`），`manifest.json` 带 `platform: "macos"`
+  且 `glibc_min` 为空串（macOS 没有 glibc）；
+- 服务定义从 systemd unit 换成 **LaunchAgent**：`~/Library/LaunchAgents/com.echolab.echo-agent-core.plist`
+  （`RunAtLoad` + `KeepAlive`，等价于自启 + `Restart=always`）；日志走
+  `~/.local/state/echo-agent-core/core.log`（没有 journald）；
+- 加载 / 重启 / 查询都经 `launchctl`：`bootstrap` 加载、`bootout` 卸下、
+  `launchctl list` 看该 label 的 PID；没有 GUI 登录的机器（只有 SSH）退回
+  `user/<uid>` 域加载；
+- 不支持 `--mode source`（要发行版包管理器 + systemd 更新单元）与 `--scope system`
+  （LaunchDaemon 布局未实现）；
+- 代理模块（systemd-run 托管 mihomo）与自更新在 macOS 上不可用；
+  `scripts/uninstall.sh` 同样认识这个 LaunchAgent（bootout + 删 plist）。
+
+### 内嵌 Panel（零配置）
 ### 内嵌 Panel（零配置）
 
 Panel 的**模块代码编译在 Core 二进制里**（`agent-module-panel`，id

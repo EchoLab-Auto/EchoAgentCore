@@ -5,14 +5,20 @@ set -Eeuo pipefail
 # EchoAgentCore 安装器（统一入口，2026-11 合并）
 #
 #   --mode binary  （**默认**）下载预构建 release 产物并落盘。不需要 rust /
-#                  cargo / git / cc，只要 curl tar sha256sum systemd。
+#                  cargo / git / cc，只要 curl tar sha256sum systemd（macOS 上
+#                  是 shasum + launchctl）。
 #                  没有源码检出 → 不装 updater 单元，并在 modules.toml 里把
 #                  `echo-agent.selfupdate` 关掉；内嵌 Web Panel 前端一并安装
 #                  并启用（`--no-panel` 可跳过）。更新方式 = 重跑本脚本。
 #   --mode source  克隆受管检出 → `cargo build --release --locked` → 装。
 #                  需要 rust / cargo / git / cc；装 updater 单元（可自更新）；
 #                  **从不创建或改写 modules.toml**，因此内嵌 Panel 与外部模块
-#                  都不会被启用。
+#                  都不会被启用。仅 Linux/systemd。
+#
+# 平台（2026-12）：Linux/systemd 与 macOS/launchd 两种宿主。macOS 只支持
+# binary 模式、只有 user 作用域：服务装成 ~/Library/LaunchAgents 下的
+# LaunchAgent（登录即起，KeepAlive 等价 Restart=always）；`--scope system`
+# 与源码模式在 macOS 上直接拒绝（不是静默降级）。
 #
 # 两条路的**安装布局完全一致**（同一套 derive_paths、同一个 launcher、同一份
 # systemd unit 模板、同一份 core.toml 模板），所以：
@@ -299,6 +305,43 @@ derive_paths() {
 }
 derive_paths "$HOME" 1
 
+# ── 宿主平台（2026-12）────────────────────────────────────────────────
+# 两种宿主：Linux 用 systemd（user/system 两个作用域）；macOS 用 launchd
+# （LaunchAgent，只有 user 作用域）。平台在参数解析之前定下来——`--dry-run`
+# 的计划输出、作用域校验、产物名都按它分支。其它系统 fail-closed。
+HOST_OS=$(uname -s)
+case "$HOST_OS" in
+    Linux)  SERVICE_PLATFORM=linux ;;
+    Darwin) SERVICE_PLATFORM=macos ;;
+    *)
+        echo "error: unsupported operating system: $HOST_OS (supported: Linux, macOS)" >&2
+        exit 1
+        ;;
+esac
+
+# BSD sed（macOS）的 `-i` 必须跟一个空串参数（`-i ''`），GNU sed 不认那个空串。
+sed_inplace() { # <sed 参数...>：就地改文件，GNU/BSD 通用
+    if [[ "$SERVICE_PLATFORM" == macos ]]; then
+        sed -i '' "$@"
+    else
+        sed -i "$@"
+    fi
+}
+
+# 在文件里第一个匹配 <regex> 的行**之后**插入一行（GNU 的 `sed a text` 同行写法
+# 在 BSD sed 上要 `a\` 换行，不可移植；awk 重写两边一样）。写回时经 `cat >文件`
+# 而不是 mv：保持 inode 与权限位（core.toml 是 600、含 management_access_token）。
+awk_insert_after() { # <regex> <line> <file>
+    local regex=$1 line=$2 file=$3 tmp
+    tmp=$(mktemp "$file.new.XXXXXX")
+    awk -v pat="$regex" -v line="$line" '
+        { print }
+        !done && $0 ~ pat { print line; done = 1 }
+    ' "$file" >"$tmp"
+    cat "$tmp" >"$file"
+    rm -f -- "$tmp"
+}
+
 # ── system 作用域的命令行落点 ─────────────────────────────────────────
 #
 # 两种作用域不能用同一个 `bin/`：
@@ -457,12 +500,15 @@ Source (source mode):
                          (only check and report).
 
 Service:
-  --scope <user|system>  Which systemd scope to install into (default: user).
-                         `user` writes ~/.config/systemd/user units, drives them
-                         with `systemctl --user`, and enables linger so the
-                         service survives logout.
-                         `system` writes /etc/systemd/system units, requires
-                         root, and does not touch linger.
+  --scope <user|system>  Which service scope to install into (default: user).
+                          Linux `user` writes ~/.config/systemd/user units, drives
+                          them with `systemctl --user`, and enables linger so the
+                          service survives logout.
+                          Linux `system` writes /etc/systemd/system units, requires
+                          root, and does not touch linger.
+                          macOS has only `user`: a LaunchAgent in
+                          ~/Library/LaunchAgents (starts at login, KeepAlive).
+                          `--scope system` and `--mode source` are Linux-only.
   --service-user <name>  Service account for system scope (currently root only).
   --no-start             Install and enable the unit without starting Core.
 
@@ -651,6 +697,14 @@ else
     fi
 fi
 
+# macOS 只有二进制安装：源码模式依赖发行版包管理器（apt/dnf/...）装编译链，
+# 且装的是 systemd oneshot 更新单元（launchd 没有等价物），直接拒绝，不半吊子装。
+if [[ "$SERVICE_PLATFORM" == macos && "$INSTALL_MODE" == source ]]; then
+    echo "error: --mode source is not supported on macOS (Linux/systemd only)" >&2
+    echo "       use the default binary install: scripts/install.sh --mode binary" >&2
+    exit 1
+fi
+
 # `--prefix` 会在解析后被 derive_paths 重新读一次（ECHO_PREFIX）。
 if [[ -n "${ECHO_PREFIX:-}" ]]; then
     derive_paths "$HOME" 1
@@ -671,6 +725,13 @@ case "$SERVICE_SCOPE" in
         ;;
 esac
 
+if [[ "$SERVICE_SCOPE" == system && "$SERVICE_PLATFORM" == macos ]]; then
+    # macOS 的 system 作用域需要 LaunchDaemon（/Library/LaunchDaemons，root 域），
+    # 本版没实现——不静默当成 user 装，直接说清楚。
+    echo "error: --scope system is not supported on macOS (LaunchDaemon layout is not implemented)" >&2
+    echo "       macOS installs a per-user LaunchAgent: re-run without --scope system." >&2
+    exit 1
+fi
 if [[ "$SERVICE_SCOPE" == system ]]; then
     # system 作用域要写 /etc/systemd/system 并操作 PID 1 的 manager——必须 root。
     # 不自动 re-exec sudo：提权失败点埋在执行流中段时，回滚会非常难看。
@@ -708,34 +769,164 @@ else
     # 而服务以 root 运行，运维以为装到了自己名下）。要 root 就显式 --scope system。
     if ((EUID == 0)) && [[ -n "${SUDO_USER:-}" ]]; then
         echo "warning: running as root via sudo but installing the **user** scope:" >&2
-        echo "         units go to $SYSTEMD_DIR (root's home), not to $SUDO_USER's." >&2
-        echo "         To install a system-wide service instead:" >&2
-        echo "           sudo $0 --scope system --service-user $SUDO_USER" >&2
+        if [[ "$SERVICE_PLATFORM" == macos ]]; then
+            echo "         the LaunchAgent goes to $HOME/Library/LaunchAgents (root's home), not to $SUDO_USER's." >&2
+        else
+            echo "         units go to $SYSTEMD_DIR (root's home), not to $SUDO_USER's." >&2
+            echo "         To install a system-wide service instead:" >&2
+            echo "           sudo $0 --scope system --service-user $SUDO_USER" >&2
+        fi
     fi
     # 可用性检查在 `--dry-run` 下只告警不退出：预演的意义正是"先看清要装到哪，
     # 再决定要不要在这台机器上装"。何况容器 / CI 里根本没有 user manager，硬
     # 拦截会让 dry-run 在最需要它预览的环境里失效（2026-11 在 ubuntu:24.04
     # 容器里实测踩到）。
-    if ! systemctl --user show-environment >/dev/null 2>&1; then
-        if ((DRY_RUN)); then
-            echo "warning: systemd user manager is unavailable here; a real install" >&2
-            echo "         would fail unless this host has one (or use --scope system)." >&2
-        else
-            echo "error: systemd user manager is unavailable for this user" >&2
-            echo "       (user scope needs a running user manager; on servers that lack one," >&2
-            echo "        use --scope system instead)" >&2
+    if [[ "$SERVICE_PLATFORM" == macos ]]; then
+        # launchd 没有"user manager 连不上"这回事：launchctl 随系统自带，缺了才异常。
+        if ! command -v launchctl >/dev/null 2>&1; then
+            if ((DRY_RUN)); then
+                echo "warning: launchctl is unavailable here; a real install would fail." >&2
+            else
+                echo "error: launchctl is unavailable; cannot install a LaunchAgent" >&2
+                exit 1
+            fi
+        fi
+    else
+        if ! systemctl --user show-environment >/dev/null 2>&1; then
+            if ((DRY_RUN)); then
+                echo "warning: systemd user manager is unavailable here; a real install" >&2
+                echo "         would fail unless this host has one (or use --scope system)." >&2
+            else
+                echo "error: systemd user manager is unavailable for this user" >&2
+                echo "       (user scope needs a running user manager; on servers that lack one," >&2
+                echo "        use --scope system instead)" >&2
+                exit 1
+            fi
+        fi
+        # 已经有 system 作用域的单元时不要静默覆盖布局：两套会同时抢端口。
+        if [[ -e /etc/systemd/system/echo-agent-core.service ]]; then
+            echo "error: system-scope units already exist (/etc/systemd/system/echo-agent-core.service)" >&2
+            echo "       refusing to add a user-scope installation next to them (both would" >&2
+            echo "       bind the same ports). Run: sudo scripts/uninstall.sh --scope system" >&2
+            echo "       or re-install in place with: sudo scripts/install.sh --scope system" >&2
             exit 1
         fi
     fi
-    # 已经有 system 作用域的单元时不要静默覆盖布局：两套会同时抢端口。
-    if [[ -e /etc/systemd/system/echo-agent-core.service ]]; then
-        echo "error: system-scope units already exist (/etc/systemd/system/echo-agent-core.service)" >&2
-        echo "       refusing to add a user-scope installation next to them (both would" >&2
-        echo "       bind the same ports). Run: sudo scripts/uninstall.sh --scope system" >&2
-        echo "       or re-install in place with: sudo scripts/install.sh --scope system" >&2
-        exit 1
-    fi
 fi
+
+# ── 服务定义落点（systemd unit / launchd plist）────────────────────────
+# 之后所有"写 / 快照 / 还原 / 渲染"服务定义的地方只经这三个变量，不再直接
+# 拼 $SYSTEMD_DIR——Linux 有两个作用域（user 目录 / /etc/systemd/system），
+# macOS 只有一个 ~/Library/LaunchAgents。
+if [[ "$SERVICE_PLATFORM" == macos ]]; then
+    LAUNCHD_LABEL="com.echolab.echo-agent-core"
+    LAUNCHD_LOG="$STATE_DIR/core.log"
+    UNIT_DIR="$HOME/Library/LaunchAgents"
+    CORE_UNIT_FILE="$UNIT_DIR/$LAUNCHD_LABEL.plist"
+    UPDATE_UNIT_FILE="" # macOS 只有二进制模式：没有 updater 单元
+    SYSTEMCTL=(launchd_ctl)
+else
+    UNIT_DIR="$SYSTEMD_DIR"
+    CORE_UNIT_FILE="$SYSTEMD_DIR/echo-agent-core.service"
+    UPDATE_UNIT_FILE="$SYSTEMD_DIR/echo-agent-core-update.service"
+fi
+
+# ── macOS：launchd 替身（launchd_ctl / 辅助函数）────────────────────────
+# 脚本其余部分只认 SYSTEMCTL 数组的这几个动词，这里翻译成 launchctl：
+#
+#   systemd（user 作用域）                 launchd
+#   ────────────────────────────────────   ─────────────────────────────────────
+#   ~/.config/systemd/user/*.service   →   ~/Library/LaunchAgents/<label>.plist
+#   systemctl --user enable            →   plist 在 LaunchAgents 目录里即"已登记"（登录自启）
+#   systemctl --user restart           →   launchctl bootout + bootstrap（RunAtLoad 启动）
+#   systemctl --user is-active         →   launchctl list 里该 label 有 PID
+#   systemctl --user show -p MainPID   →   同一个 PID
+#   loginctl enable-linger             →   无对应物（见 ensure_service_linger）
+#
+# LaunchAgent 挂在登录用户的 gui/<uid> 域；没有 GUI 登录的机器（只有 SSH）该域
+# 不存在，退回 user/<uid> 域加载——同样立即运行，只是下次登录不会自动拉起，
+# 那是 launchd 自己的会话模型，不是本脚本能补的。
+launchd_pid() { # 该 label 当前 PID（没在跑则为空）
+    local pid
+    pid=$(launchctl list 2>/dev/null | awk -v l="$LAUNCHD_LABEL" '$3 == l { print $1; exit }') || true
+    [[ "$pid" =~ ^[0-9]+$ ]] || pid=""
+    printf '%s' "$pid"
+}
+
+pid_running() { # <pid>：进程是否还活着（Linux 看 /proc，macOS 用 kill -0）
+    if [[ -d /proc ]]; then
+        [[ -d "/proc/$1" ]]
+    else
+        kill -0 "$1" 2>/dev/null
+    fi
+}
+
+launchd_bootout() { # 卸下（没加载过 / 已卸下都当成功：restart 必须幂等）
+    local uid
+    uid=$(id -u)
+    launchctl bootout "gui/$uid/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+    launchctl bootout "user/$uid/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+}
+
+launchd_bootstrap() { # 加载并启动（plist 里 RunAtLoad=true）
+    local uid domain
+    uid=$(id -u)
+    if launchctl print "gui/$uid" >/dev/null 2>&1; then
+        domain="gui/$uid"
+    else
+        domain="user/$uid"
+    fi
+    # 用户在别的工具里 `launchctl disable` 过这个 label 的话，bootstrap 仍会成功但
+    # 不会跑；先清掉 disabled 标记（没有该标记时这个调用无害）。
+    launchctl enable "$domain/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+    launchctl bootstrap "$domain" "$CORE_UNIT_FILE"
+}
+
+launchd_ctl() { # SYSTEMCTL 的 macOS 替身：认脚本里用到的那些 systemctl 动词
+    local verb=""
+    while (($#)); do
+        case "$1" in
+            is-active|is-enabled|daemon-reload|enable|disable|restart|show) verb=$1 ;;
+        esac
+        shift
+    done
+    case "$verb" in
+        daemon-reload) return 0 ;;
+        # plist 在 LaunchAgents 里 = 登录自启已登记，没有第二步。
+        enable) return 0 ;;
+        disable)
+            launchd_bootout
+            return 0
+            ;;
+        is-active) [[ -n "$(launchd_pid)" ]] ;;
+        is-enabled) [[ -f "$CORE_UNIT_FILE" ]] ;;
+        show)
+            local pid
+            pid=$(launchd_pid)
+            printf 'MainPID=%s\n' "${pid:-0}"
+            ;;
+        restart)
+            local old_pid waited=0
+            old_pid=$(launchd_pid)
+            launchd_bootout
+            if [[ -n "$old_pid" ]]; then
+                while ((waited < 300)) && pid_running "$old_pid"; do
+                    sleep 0.1
+                    waited=$((waited + 1))
+                done
+                if pid_running "$old_pid"; then
+                    echo "==> Previous Core (pid $old_pid) did not exit in 30s; sending SIGKILL" >&2
+                    kill -KILL "$old_pid" 2>/dev/null || true
+                fi
+            fi
+            launchd_bootstrap
+            ;;
+        *)
+            echo "error: launchd_ctl: unsupported operation '$verb'" >&2
+            return 2
+            ;;
+    esac
+}
 
 # ── 自动脱会话（2026-12）──────────────────────────────────────────────
 # 安装器若身处 `echo-agent-core.service` 的 cgroup 里，激活段的 `systemctl
@@ -750,7 +941,10 @@ fi
 #
 # 只有脚本是**真实文件**时才能重执行：`curl … | bash` 的正文是 stdin，没有可
 # 重执行的路径——那种情况只能提前告警（补救办法：先落盘再跑）。
-if [[ "${ECHO_INSTALL_DETACHED:-}" != 1 ]] && ((DRY_RUN == 0)); then
+#
+# 只在 Linux 做：判据是 /proc/self/cgroup，瞬态单元是 systemd-run（macOS 上
+# `/proc/self/cgroup` 读到空串，整段自然跳过，但显式限定平台更清楚）。
+if [[ "$SERVICE_PLATFORM" == linux && "${ECHO_INSTALL_DETACHED:-}" != 1 ]] && ((DRY_RUN == 0)); then
     installer_cgroup=$(cat /proc/self/cgroup 2>/dev/null || true)
     if [[ "$installer_cgroup" == *echo-agent-core.service* ]]; then
         if [[ -z "${BASH_SOURCE[0]:-}" ]]; then
@@ -848,7 +1042,7 @@ if [[ "$INSTALL_MODE" == binary ]]; then
             http://*|https://*)
                 artifact_url=$ARTIFACT
                 # 从 URL 里反推版本号，仅用于 manifest 交叉核对与状态文件。
-                release_tag=${release_tag:-$(basename -- "${ARTIFACT%%\?*}" | sed -E 's/^echo-agent-core-(.*)-linux-[a-z0-9_]+\.tar\.gz$/\1/')}
+                release_tag=${release_tag:-$(basename -- "${ARTIFACT%%\?*}" | sed -E 's/^echo-agent-core-(.*)-(linux|macos)-[a-z0-9_]+\.tar\.gz$/\1/')}
                 ;;
             *)
                 if [[ ! -f "$ARTIFACT" ]]; then
@@ -895,11 +1089,12 @@ if ((DRY_RUN)); then
         elif [[ -n "$artifact_url" ]]; then
             artifact_desc=$(mirror_url "$artifact_url")
         elif [[ -n "$release_tag" ]]; then
-            artifact_desc=$(mirror_url "$CANONICAL_PREFIX/$REPOSITORY/releases/download/$release_tag/echo-agent-core-${release_tag#v}-linux-$artifact_arch.tar.gz")
+            artifact_desc=$(mirror_url "$CANONICAL_PREFIX/$REPOSITORY/releases/download/$release_tag/echo-agent-core-${release_tag#v}-${SERVICE_PLATFORM}-$artifact_arch.tar.gz")
         else
-            artifact_desc="latest release of $REPOSITORY for linux-$artifact_arch (resolved at run time)"
+            artifact_desc="latest release of $REPOSITORY for ${SERVICE_PLATFORM}-$artifact_arch (resolved at run time)"
         fi
         echo "EchoAgentCore install plan (mode: binary)"
+        echo "  platform:   $SERVICE_PLATFORM"
         echo "  scope:      $SERVICE_SCOPE$( [[ "$SERVICE_SCOPE" == system ]] && echo " (root)" )"
         echo "  artifact:   $artifact_desc"
         echo "  prefix:     $PREFIX"
@@ -915,7 +1110,11 @@ if ((DRY_RUN)); then
         echo "  config:     $CONFIG_DIR"
         echo "  data:       $DATA_DIR"
         echo "  state:      $STATE_DIR"
-        echo "  systemd:    $SYSTEMD_DIR ($SERVICE_SCOPE scope)"
+        if [[ "$SERVICE_PLATFORM" == macos ]]; then
+            echo "  launchd:    $CORE_UNIT_FILE ($LAUNCHD_LABEL)"
+        else
+            echo "  systemd:    $SYSTEMD_DIR ($SERVICE_SCOPE scope)"
+        fi
         echo "  updater:    not installed (binary install has no source checkout)"
         exit 0
     fi
@@ -944,11 +1143,6 @@ EOF
     exit 0
 fi
 
-if [[ "$(uname -s)" != "Linux" ]]; then
-    echo "error: the installer currently supports Linux/systemd only" >&2
-    exit 1
-fi
-
 # ═══════════════════════════════════════════════════════════════════════
 # 阶段一：取产物（模式相关）
 #
@@ -964,9 +1158,17 @@ fi
 if [[ "$INSTALL_MODE" == binary ]]; then
     # ── 前置工具（二进制模式的全部依赖）────────────────────────────────
     missing_tools=()
-    for tool in tar install sha256sum sed awk grep; do
+    for tool in tar install sed awk grep; do
         command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
     done
+    # 校验和工具：GNU coreutils 的 sha256sum 在 macOS 上没有，那边叫 `shasum -a 256`。
+    if [[ "$SERVICE_PLATFORM" == macos ]]; then
+        if ! command -v shasum >/dev/null 2>&1 && ! command -v sha256sum >/dev/null 2>&1; then
+            missing_tools+=(shasum)
+        fi
+    else
+        command -v sha256sum >/dev/null 2>&1 || missing_tools+=(sha256sum)
+    fi
     if [[ -z "$artifact_file" ]]; then
         command -v curl >/dev/null 2>&1 || missing_tools+=("curl")
     fi
@@ -975,6 +1177,17 @@ if [[ "$INSTALL_MODE" == binary ]]; then
         echo "       install them with your package manager and re-run." >&2
         exit 1
     fi
+
+    # 文件摘要：Linux 走 sha256sum，macOS 走 shasum（输出格式一致：hash + 空格 + 文件名）。
+    sha256_file() {
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print $1}'
+        elif command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 "$1" | awk '{print $1}'
+        else
+            openssl dgst -sha256 "$1" | awk '{print $NF}'
+        fi
+    }
 
     WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/echo-agent-install.XXXXXX")
     cleanup_work_dir() { rm -rf -- "$WORK_DIR"; }
@@ -1053,10 +1266,10 @@ if [[ "$INSTALL_MODE" == binary ]]; then
             fi
             release_tag=$(normalize_tag "$release_tag")
             if [[ -z "$artifact_url" ]]; then
-                artifact_url="$CANONICAL_PREFIX/$REPOSITORY/releases/download/$release_tag/echo-agent-core-${release_tag#v}-linux-$artifact_arch.tar.gz"
+                artifact_url="$CANONICAL_PREFIX/$REPOSITORY/releases/download/$release_tag/echo-agent-core-${release_tag#v}-${SERVICE_PLATFORM}-$artifact_arch.tar.gz"
             fi
             artifact_file="$WORK_DIR/$(basename -- "${artifact_url%%\?*}")"
-            echo "==> Downloading $release_tag for linux-$artifact_arch"
+            echo "==> Downloading $release_tag for ${SERVICE_PLATFORM}-$artifact_arch"
             if ! download "$(mirror_url "$artifact_url")" "$artifact_file"; then
                 echo "error: download failed: $artifact_url" >&2
                 if [[ -n "$DOWNLOAD_MIRROR" ]]; then
@@ -1104,7 +1317,7 @@ if [[ "$INSTALL_MODE" == binary ]]; then
                 exit 1
             fi
             expected=$(awk 'NR==1{print $1}' "$checksum_source")
-            actual=$(sha256sum "$artifact_file" | awk '{print $1}')
+            actual=$(sha256_file "$artifact_file")
             if [[ -z "$expected" || "$expected" != "$actual" ]]; then
                 echo "error: checksum mismatch for $(basename -- "$artifact_file")" >&2
                 echo "       expected: ${expected:-<empty>}" >&2
@@ -1135,18 +1348,25 @@ if [[ "$INSTALL_MODE" == binary ]]; then
             exit 1
         fi
 
-        # manifest 是构建系统写的**事实来源**：架构与 glibc 基线都在里面。
+        # manifest 是构建系统写的**事实来源**：平台、架构与 glibc 基线都在里面。
         manifest="$UNPACK_DIR/manifest.json"
+        manifest_platform=$(json_string "$manifest" platform)
         manifest_arch=$(json_string "$manifest" arch)
         manifest_glibc=$(json_string "$manifest" glibc_min)
         manifest_version=$(json_string "$manifest" version)
         manifest_revision=$(json_string "$manifest" revision)
 
+        # 平台字段是 2026-12 加的（此前只有 linux 一种产物，旧产物没有这个字段，
+        # 空值时不判——它们的 arch 检查仍然有效）。
+        if [[ -n "$manifest_platform" && "$manifest_platform" != "$SERVICE_PLATFORM" ]]; then
+            echo "error: artifact is built for '$manifest_platform' but this host is '$SERVICE_PLATFORM'" >&2
+            exit 1
+        fi
+
         if [[ -n "$manifest_arch" && "$manifest_arch" != "$artifact_arch" ]]; then
             echo "error: artifact is built for '$manifest_arch' but this host is '$artifact_arch'" >&2
             exit 1
         fi
-
         # glibc 基线：二进制在较新的发行版上构建，老发行版缺符号时的报错是
         # `version 'GLIBC_2.xx' not found`，那一行对用户毫无指向性——在安装阶段
         # 拦住并说清版本差，比装完启动失败好得多。
@@ -1169,7 +1389,7 @@ if [[ "$INSTALL_MODE" == binary ]]; then
             fi
         fi
 
-        echo "==> Artifact: version=${manifest_version:-unknown} arch=${manifest_arch:-unknown} revision=${manifest_revision:-unknown}"
+        echo "==> Artifact: version=${manifest_version:-unknown} platform=${manifest_platform:-${SERVICE_PLATFORM}} arch=${manifest_arch:-unknown} revision=${manifest_revision:-unknown}"
 
         BINARY_SOURCE="$UNPACK_DIR/bin/echo-agent-core-bin"
         SKILLS_SOURCE="$UNPACK_DIR/skills"
@@ -1469,7 +1689,7 @@ if "${SYSTEMCTL[@]}" is-enabled --quiet echo-agent-core.service 2>/dev/null; the
     core_was_enabled=1
 fi
 
-install -d -m 755 "$BIN_DIR" "$LIBEXEC_DIR" "$MODULES_DIR" "$CONFIG_DIR" "$DATA_DIR" "$STATE_DIR" "$SYSTEMD_DIR"
+install -d -m 755 "$BIN_DIR" "$LIBEXEC_DIR" "$MODULES_DIR" "$CONFIG_DIR" "$DATA_DIR" "$STATE_DIR" "$UNIT_DIR"
 
 ROLLBACK_DIR="$STATE_DIR/install-rollback"
 install -d -m 700 "$ROLLBACK_DIR"
@@ -1499,8 +1719,10 @@ restore_file() {
 snapshot_file "$LIBEXEC_DIR/echo-agent-core-bin" "$ROLLBACK_DIR/binary"
 snapshot_file "$LIBEXEC_DIR/update.sh" "$ROLLBACK_DIR/updater"
 snapshot_file "$BIN_DIR/echo-agent-core" "$ROLLBACK_DIR/launcher"
-snapshot_file "$SYSTEMD_DIR/echo-agent-core.service" "$ROLLBACK_DIR/core_unit"
-snapshot_file "$SYSTEMD_DIR/echo-agent-core-update.service" "$ROLLBACK_DIR/update_unit"
+snapshot_file "$CORE_UNIT_FILE" "$ROLLBACK_DIR/core_unit"
+if [[ -n "$UPDATE_UNIT_FILE" ]]; then
+    snapshot_file "$UPDATE_UNIT_FILE" "$ROLLBACK_DIR/update_unit"
+fi
 snapshot_file "$CORE_CONFIG" "$ROLLBACK_DIR/core_config"
 snapshot_file "$MODULES_CONFIG" "$ROLLBACK_DIR/modules_config"
 snapshot_file "$STATE_DIR/installed-revision" "$ROLLBACK_DIR/revision"
@@ -1531,8 +1753,10 @@ install_rollback() {
             restore_file "$MODULES_DIR/$_module/$_module" "$ROLLBACK_DIR/module-$_module"
         done
         restore_file "$BIN_DIR/echo-agent-core" "$ROLLBACK_DIR/launcher"
-        restore_file "$SYSTEMD_DIR/echo-agent-core.service" "$ROLLBACK_DIR/core_unit"
-        restore_file "$SYSTEMD_DIR/echo-agent-core-update.service" "$ROLLBACK_DIR/update_unit"
+        restore_file "$CORE_UNIT_FILE" "$ROLLBACK_DIR/core_unit"
+        if [[ -n "$UPDATE_UNIT_FILE" ]]; then
+            restore_file "$UPDATE_UNIT_FILE" "$ROLLBACK_DIR/update_unit"
+        fi
         restore_file "$CORE_CONFIG" "$ROLLBACK_DIR/core_config"
         # modules.toml **只有二进制模式才归安装器管**：源码模式从不创建/改写它，
         # 回滚时删掉它等于替用户销毁一份手写计划文件。
@@ -1682,25 +1906,25 @@ if [[ ! -f "$CORE_CONFIG" ]] || ((OVERWRITE_CONFIG)); then
     install -m 600 "$CONFIG_TEMPLATE" "$CORE_CONFIG"
     escaped_builtin=${BUILTIN_SKILLS_DIR//&/\\&}
     escaped_user=${USER_SKILLS_DIR//&/\\&}
-    sed -i "s|^skills_dir = .*|skills_dir = \"$escaped_user\"|" "$CORE_CONFIG"
+    sed_inplace "s|^skills_dir = .*|skills_dir = \"$escaped_user\"|" "$CORE_CONFIG"
     # 出厂层作为只读附加目录写入（skills_dirs 数组）。
     if grep -q '^skills_dirs' "$CORE_CONFIG"; then
-        sed -i "s|^skills_dirs = .*|skills_dirs = [\"$escaped_builtin\"]|" "$CORE_CONFIG"
+        sed_inplace "s|^skills_dirs = .*|skills_dirs = [\"$escaped_builtin\"]|" "$CORE_CONFIG"
     else
-        sed -i "/^skills_dir = /a skills_dirs = [\"$escaped_builtin\"]" "$CORE_CONFIG"
+        awk_insert_after '^skills_dir = ' "skills_dirs = [\"$escaped_builtin\"]" "$CORE_CONFIG"
     fi
     # management_access_token：有旧值优先沿用（重写配置不换凭证）；无
     # 旧值（首装）时生成 32 字节随机 hex——暴露 management WS 到局域网
     # 时开箱即有认证。
     if [[ -n "$previous_token" ]]; then
         escaped_token=${previous_token//&/\&}
-        sed -i "s|^management_access_token = \"\"|management_access_token = \"$escaped_token\"|" "$CORE_CONFIG"
+        sed_inplace "s|^management_access_token = \"\"|management_access_token = \"$escaped_token\"|" "$CORE_CONFIG"
         echo "==> Kept existing management_access_token (see $CORE_CONFIG)"
     elif grep -q '^management_access_token = ""' "$CORE_CONFIG"; then
         generated_token=$(openssl rand -hex 32 2>/dev/null \
             || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
         escaped_token=${generated_token//&/\&}
-        sed -i "s|^management_access_token = \"\"|management_access_token = \"$escaped_token\"|" "$CORE_CONFIG"
+        sed_inplace "s|^management_access_token = \"\"|management_access_token = \"$escaped_token\"|" "$CORE_CONFIG"
         echo "==> Generated management_access_token (see $CORE_CONFIG)"
     fi
     echo "==> Installed Core config: $CORE_CONFIG"
@@ -1825,11 +2049,13 @@ write_modules_config() {
 }
 
 remove_stale_updater_unit() {
-    # 清理可能残留的 updater 单元（此前用 --mode source 装过、这次改用二进制
-    # 装法）：留着它等于留一个"会去跑 cargo build 但源码已经不在"的定时炸弹。
-    if [[ -e "$SYSTEMD_DIR/echo-agent-core-update.service" ]]; then
-        rm -f -- "$SYSTEMD_DIR/echo-agent-core-update.service"
-        echo "==> Removed stale updater unit: $SYSTEMD_DIR/echo-agent-core-update.service"
+    # 清理可能残留的 updater 单元（echo-agent-core-update.service：此前用
+    # --mode source 装过、这次改用二进制装法）：留着它等于留一个"会去跑 cargo
+    # build 但源码已经不在"的定时炸弹。macOS 没有这个单元（UPDATE_UNIT_FILE 为空）。
+    [[ -n "$UPDATE_UNIT_FILE" ]] || return 0
+    if [[ -e "$UPDATE_UNIT_FILE" ]]; then
+        rm -f -- "$UPDATE_UNIT_FILE"
+        echo "==> Removed stale updater unit: $UPDATE_UNIT_FILE"
     fi
 }
 
@@ -1940,7 +2166,7 @@ render_unit() {
     # @SCOPE_LINES@ 替换成**多行**片段（或整行删掉）。sed 的替换串里嵌换行
     # 可读性太差，改用 awk 整行替换；值经环境传入（awk -v 传不了换行）。
     if [[ -z "$UNIT_SCOPE_LINES" ]]; then
-        sed -i '/@SCOPE_LINES@/d' "$destination"
+        sed_inplace '/@SCOPE_LINES@/d' "$destination"
     else
         ECHO_UNIT_SCOPE_LINES="$UNIT_SCOPE_LINES" awk '
             $0 == "@SCOPE_LINES@" { print ENVIRON["ECHO_UNIT_SCOPE_LINES"]; next }
@@ -1950,7 +2176,6 @@ render_unit() {
     fi
     chmod 644 "$destination"
 }
-
 # 常驻用户管理器（linger）：user 作用域服务的**生命周期前提**。
 #
 # 不加这一步会发生什么（2026-10 实测，A100 节点）：unit 是 `--user` 作用域，
@@ -1972,6 +2197,12 @@ render_unit() {
 # 失败**不中断安装**（服务已经装好了，缺 linger 只是会在登出时停），但必须
 # 显式告警并给出修复命令——静默降级正是这次排查花掉一小时的原因。
 ensure_service_linger() {
+    if [[ "$SERVICE_PLATFORM" == macos ]]; then
+        # macOS 没有 linger：LaunchAgent 随用户的 gui 域加载（登录即起）、
+        # KeepAlive 负责崩溃重启。登出/重启后的自启是 LaunchAgents 目录的语义，
+        # 装完就生效，不需要额外一步。
+        return 0
+    fi
     if [[ "${ECHO_SKIP_LINGER:-0}" == 1 ]]; then
         # system 作用域单元挂 multi-user.target，开机即起、与会话无关，
         # 没有"用户管理器随会话死掉"这个问题，也就不需要 linger。
@@ -1994,11 +2225,92 @@ ensure_service_linger() {
     return 0
 }
 
+# ── launchd LaunchAgent（macOS）─────────────────────────────────────────
+# plist 的字段与 systemd 单元同源：
+#   ExecStart           → ProgramArguments
+#   WorkingDirectory    → WorkingDirectory
+#   Environment=        → EnvironmentVariables
+#   Restart=always      → KeepAlive（true）
+#   WantedBy=（开机自启） → RunAtLoad（true）：plist 在 ~/Library/LaunchAgents 里，
+#                         用户登录即加载
+#   TimeoutStopSec=180  → ExitTimeOut（SIGTERM 后的排空窗口，超时 SIGKILL）
+#   UMask=0077          → Umask（十进制 63）
+# journald 在 macOS 上没有对应物：stdout/stderr 落到 $LAUNCHD_LOG（$STATE_DIR/core.log）。
+xml_escape() {
+    sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+render_launchd_plist() { # <destination>
+    local destination=$1
+    local xml_bin xml_config xml_dir xml_status xml_path xml_log xml_home
+    xml_bin=$(printf '%s' "$LIBEXEC_DIR/echo-agent-core-bin" | xml_escape)
+    xml_config=$(printf '%s' "$CORE_CONFIG" | xml_escape)
+    xml_dir=$(printf '%s' "$UNIT_SOURCE_DIR" | xml_escape)
+    xml_status=$(printf '%s' "$STATUS_FILE" | xml_escape)
+    xml_path=$(printf '%s' "$SERVICE_PATH" | xml_escape)
+    xml_log=$(printf '%s' "$LAUNCHD_LOG" | xml_escape)
+    xml_home=$(printf '%s' "$HOME" | xml_escape)
+    cat >"$destination" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LAUNCHD_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$xml_bin</string>
+        <string>--config</string>
+        <string>$xml_config</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>$xml_dir</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>ECHO_SERVICE_SCOPE</key>
+        <string>user</string>
+        <key>ECHO_UPDATE_STATUS_FILE</key>
+        <string>$xml_status</string>
+        <key>HOME</key>
+        <string>$xml_home</string>
+        <key>PATH</key>
+        <string>$xml_path</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>ExitTimeOut</key>
+    <integer>180</integer>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>$xml_log</string>
+    <key>StandardErrorPath</key>
+    <string>$xml_log</string>
+</dict>
+</plist>
+EOF
+    chmod 644 "$destination"
+}
+
 INSTALL_PHASE=units
-render_unit "$UNIT_TEMPLATE" "$SYSTEMD_DIR/echo-agent-core.service"
-if [[ "$INSTALL_MODE" == source ]]; then
-    render_unit "$PROJECT_ROOT/packaging/systemd/echo-agent-core-update.service.in" \
-        "$SYSTEMD_DIR/echo-agent-core-update.service"
+if [[ "$SERVICE_PLATFORM" == macos ]]; then
+    # macOS：LaunchAgent plist（只有 user 作用域——system scope 在上面已拒）。
+    # 先写同目录临时文件再原子替换；失败由事务守卫回滚到快照。
+    plist_temporary=$(mktemp "$UNIT_DIR/.echo-agent-core.plist.new.XXXXXX")
+    render_launchd_plist "$plist_temporary"
+    mv -f "$plist_temporary" "$CORE_UNIT_FILE"
+else
+    render_unit "$UNIT_TEMPLATE" "$CORE_UNIT_FILE"
+    if [[ "$INSTALL_MODE" == source ]]; then
+        render_unit "$PROJECT_ROOT/packaging/systemd/echo-agent-core-update.service.in" \
+            "$UPDATE_UNIT_FILE"
+    fi
 fi
 
 # ── 状态文件 ──────────────────────────────────────────────────────────
@@ -2053,7 +2365,12 @@ port_listener_pids() { # <port>
 }
 
 pid_cmdline() { # <pid>
-    tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null || true
+    if [[ -r "/proc/$1/cmdline" ]]; then
+        tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null || true
+    else
+        # macOS 没有 /proc：ps 的 command 列就是完整命令行。
+        ps -o command= -p "$1" 2>/dev/null || true
+    fi
 }
 
 # 激活前的端口预检：清掉遗留 Core，其它占用者直接拒绝激活。
@@ -2104,7 +2421,7 @@ ensure_management_port_available() {
             still=0
             for pid in $pids; do
                 [[ -n "$own_pid" && "$pid" == "$own_pid" ]] && continue
-                [[ -d "/proc/$pid" ]] && still=1
+                pid_running "$pid" && still=1
             done
             ((still == 0)) && break
             sleep 0.1
@@ -2112,7 +2429,7 @@ ensure_management_port_available() {
         done
         for pid in $pids; do
             [[ -n "$own_pid" && "$pid" == "$own_pid" ]] && continue
-            [[ -d "/proc/$pid" ]] || continue
+            pid_running "$pid" || continue
             echo "==> pid $pid ignored SIGTERM for 5s; sending SIGKILL"
             kill -KILL "$pid" 2>/dev/null || true
         done
@@ -2226,7 +2543,11 @@ if [[ -n "${LEGACY_SYSTEM_PREFIX:-}" ]]; then
     fi
 fi
 # ── 收尾 ──────────────────────────────────────────────────────────────
-if [[ "$SERVICE_SCOPE" == system ]]; then
+if [[ "$SERVICE_PLATFORM" == macos ]]; then
+    scope_hint="launchctl print gui/$(id -u)/$LAUNCHD_LABEL"
+    log_hint="tail -f $LAUNCHD_LOG"
+    update_hint="(not on macOS: binary install only)"
+elif [[ "$SERVICE_SCOPE" == system ]]; then
     scope_hint="systemctl status echo-agent-core.service"
     log_hint="journalctl -u echo-agent-core.service -f"
     update_hint="systemctl start echo-agent-core-update.service"

@@ -27,6 +27,23 @@ derive_paths() {
 }
 derive_paths "$HOME" 1
 
+# ── 宿主平台（2026-12）：与 install.sh 同口径 ──────────────────────────
+# Linux 是 systemd（user/system 两作用域）；macOS 是 launchd（只有 user 作用域
+# 的 LaunchAgent，与 install.sh 的 macOS 支持对齐）。其它系统 fail-closed。
+HOST_OS=$(uname -s)
+case "$HOST_OS" in
+    Linux)  SERVICE_PLATFORM=linux ;;
+    Darwin) SERVICE_PLATFORM=macos ;;
+    *)
+        echo "error: unsupported operating system: $HOST_OS (supported: Linux, macOS)" >&2
+        exit 1
+        ;;
+esac
+
+# macOS 的 LaunchAgent（install.sh 的 LAUNCHD_LABEL 必须与这里一致）。
+LAUNCHD_LABEL="com.echolab.echo-agent-core"
+LAUNCHD_PLIST="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
+
 # system 作用域的命令行落点（与 install.sh 的 resolve_system_prefix 同规则）。
 #
 # 卸载的方向必须与安装一致，否则会出现"装到了 /usr/local、卸载却在删
@@ -157,6 +174,11 @@ case "$SERVICE_SCOPE" in
         ;;
 esac
 
+if [[ "$SERVICE_SCOPE" == system && "$SERVICE_PLATFORM" == macos ]]; then
+    echo "error: --scope system is not supported on macOS (the installer only writes a per-user LaunchAgent)" >&2
+    exit 1
+fi
+
 if [[ "$SERVICE_SCOPE" == system ]]; then
     SERVICE_HOME=$(getent passwd root 2>/dev/null | cut -d: -f6)
     resolve_system_prefix "${SERVICE_HOME:-/root}"
@@ -172,7 +194,7 @@ if [[ "$SERVICE_SCOPE" == system ]]; then
     [[ -x /run/systemd/system ]] || systemd_available=0
 else
     systemd_available=0
-    if systemctl --user show-environment >/dev/null 2>&1; then
+    if [[ "$SERVICE_PLATFORM" == linux ]] && systemctl --user show-environment >/dev/null 2>&1; then
         systemd_available=1
     fi
 fi
@@ -209,6 +231,8 @@ linger_note() {
 if ((DRY_RUN)); then
     if [[ "$SERVICE_SCOPE" == system ]]; then
         units="$SYSTEM_UNIT_DIR/{echo-agent-core.service,echo-agent-core-update.service} (system scope)"
+    elif [[ "$SERVICE_PLATFORM" == macos ]]; then
+        units="$LAUNCHD_PLIST (launchd user agent)"
     elif ((systemd_available)); then
         units="$SYSTEMD_DIR/echo-agent-core.service, echo-agent-core-update.service (user scope)"
     else
@@ -226,7 +250,7 @@ if ((DRY_RUN)); then
     cat <<EOF
 EchoAgentCore uninstall plan
   scope:     $SERVICE_SCOPE
-  systemd:   $units
+  service:   $units
   system:    $system_units
   launcher:  $BIN_DIR/echo-agent-core
   libexec:   $LIBEXEC_DIR
@@ -242,7 +266,16 @@ fi
 # Stop and disable the services before removing their units and binary, so a
 # running Core cannot hold the removed files open or restart mid-uninstall.
 if [[ "$SERVICE_SCOPE" == user ]]; then
-    if ((systemd_available)); then
+    if [[ "$SERVICE_PLATFORM" == macos ]]; then
+        # macOS：LaunchAgent —— bootout 停掉并摘掉，再删 plist（见下文 remove_file）。
+        if [[ -e "$LAUNCHD_PLIST" ]]; then
+            _uid=$(id -u)
+            echo "==> Stopping LaunchAgent $LAUNCHD_LABEL"
+            launchctl bootout "gui/$_uid/$LAUNCHD_LABEL" 2>/dev/null || true
+            launchctl bootout "user/$_uid/$LAUNCHD_LABEL" 2>/dev/null || true
+            unset _uid
+        fi
+    elif ((systemd_available)); then
         for unit in "${USERS_INSTALLED_UNITS[@]}"; do
             if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
                 echo "==> Stopping $unit"
@@ -334,7 +367,11 @@ else
     fi
 fi
 
-if [[ "$SERVICE_SCOPE" == user ]] && ((systemd_available)); then
+if [[ "$SERVICE_PLATFORM" == macos ]]; then
+    if [[ "$SERVICE_SCOPE" == user ]]; then
+        remove_file "$LAUNCHD_PLIST" "LaunchAgent plist"
+    fi
+elif [[ "$SERVICE_SCOPE" == user ]] && ((systemd_available)); then
     for unit in "${USERS_INSTALLED_UNITS[@]}"; do
         remove_file "$SYSTEMD_DIR/$unit" "systemd unit"
     done

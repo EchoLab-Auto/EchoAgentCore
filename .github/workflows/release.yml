@@ -55,8 +55,6 @@
 #
 # ## 可复现性
 #
-# ## 可复现性
-#
 # `--locked` + Cargo.lock 里 pin 住的 git 依赖 commit：同一个 tag 必须构建出
 # 相同内容，否则"v0.1.0 的二进制"就不是一个确定的东西。web 侧同理——panel
 # 仓的 commit 从 Cargo.lock 里解析，不用 `branch = main` 的浮动引用。
@@ -192,19 +190,29 @@ jobs:
           path: ${{ runner.temp }}/protocol-release/protocol-contract-*.tar.gz*
           if-no-files-found: error
 
-  # ── 二进制（每个架构一个原生 runner）──────────────────────────────
+  # ── 二进制（每个平台 × 架构一个原生 runner）─────────────────────────
   build:
-    name: build (${{ matrix.arch }})
+    name: build (${{ matrix.platform }}-${{ matrix.arch }})
     needs: web
     strategy:
       fail-fast: false
       matrix:
         include:
           # x86_64 刻意用 22.04：构建机 glibc 就是产物下限（见文件头「glibc 基线」）。
-          - runner: ubuntu-22.04
+          - platform: linux
+            runner: ubuntu-22.04
             arch: x86_64
           # arm64 只有 24.04 的托管 runner；该产物下限 2.39，由 manifest 如实申报。
-          - runner: ubuntu-24.04-arm
+          - platform: linux
+            runner: ubuntu-24.04-arm
+            arch: aarch64
+          # macOS 的两个原生托管 runner（见文件头「macOS」）：Intel 用
+          # macos-15-intel，Apple Silicon 用 macos-15。不交叉编译。
+          - platform: macos
+            runner: macos-15-intel
+            arch: x86_64
+          - platform: macos
+            runner: macos-15
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     steps:
@@ -313,12 +321,17 @@ jobs:
           fi
           echo "built binary reports $reported"
 
+      # 冒烟脚本依赖 setsid / timeout / sha256sum / ss，macOS 上都没有对应物
+      # （见文件头「macOS」），只在 linux 上跑；macOS 侧由上面的 `--version`
+      # 自检证明这枚二进制能在本机跑起来。
       - name: Verify Workspace cold restart on this architecture
+        if: matrix.platform == 'linux'
         run: bash tests/smoke-workspace-restart.sh --core-bin target/release/echo-agent-core
 
       - name: Assemble release tarball
         env:
           ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
           PANEL_REVISION: ${{ needs.web.outputs.panel_revision }}
           # 产物清单里带模块的完整提交（不是 tag），事后能定位"这一版里
           # 清单模块是哪个提交编的"，与镜像的 OCI 标签同源同值。
@@ -361,14 +374,19 @@ jobs:
 
           # glibc 基线：从**产物本身**读最高 `GLIBC_x.y` 符号版本，而不是直接抄
           # 构建机的 glibc。两者通常相等，但真值只有符号表知道——虚报会让本来能跑
-          # 的老系统被安装器拦掉，漏报会让它在启动时炸出 `GLIBC_2.xx not found`。
+          # 的老系统被安装器拦掉，漏报会让它在启动时炸出 `GLIBC_2.17 not found`。
           # 读不到（静态链接 / 无 objdump）时退回构建机版本，宁可保守。
-          glibc_min=$(objdump -T stage/bin/echo-agent-core-bin 2>/dev/null \
-            | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
-            | sed 's/^GLIBC_//' \
-            | sort -V -u | tail -1)
-          if [[ -z "$glibc_min" ]]; then
-            glibc_min=$(getconf GNU_LIBC_VERSION | awk '{print $2}')
+          # macOS 没有 glibc（链接的是系统 libSystem），该字段留空字符串——安装器
+          # 只在字段非空时才做 glibc 比较（见 install.sh 的 `if [[ -n "$manifest_glibc" ]]`）。
+          glibc_min=""
+          if [[ "$PLATFORM" == "linux" ]]; then
+            glibc_min=$(objdump -T stage/bin/echo-agent-core-bin 2>/dev/null \
+              | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+              | sed 's/^GLIBC_//' \
+              | sort -V -u | tail -1)
+            if [[ -z "$glibc_min" ]]; then
+              glibc_min=$(getconf GNU_LIBC_VERSION | awk '{print $2}')
+            fi
           fi
           rustc_version=$(rustc --version | awk '{print $2}')
 
@@ -376,6 +394,7 @@ jobs:
           {
             "schema": 1,
             "version": "$version",
+            "platform": "$PLATFORM",
             "arch": "$ARCH",
             "revision": "$GITHUB_SHA",
             "panel_revision": "$PANEL_REVISION",
@@ -387,18 +406,32 @@ jobs:
           }
           EOF
 
-          name="echo-agent-core-${version}-linux-${ARCH}"
-          tar -C stage -czf "$name.tar.gz" \
-            --owner=0 --group=0 --numeric-owner --sort=name \
-            bin web skills config systemd modules manifest.json
-          sha256sum "$name.tar.gz" >"$name.tar.gz.sha256"
+          # 产物名带平台段：同一个 release 里 linux 与 macos 的 tarball 共存。
+          name="echo-agent-core-${version}-${PLATFORM}-${ARCH}"
+          # GNU tar 与 macOS 的 bsdtar 参数不同（见文件头「macOS」）：
+          #   linux：--sort=name / --owner / --group 是 GNU tar 的选项；
+          #   macos：bsdtar 只认 --uid / --gid，且要 COPYFILE_DISABLE=1 防
+          #          AppleDouble（._*）条目混进包；校验和用 shasum -a 256，
+          #          输出格式与 GNU sha256sum 一致（hash + 两个空格 + 文件名）。
+          if [[ "$PLATFORM" == "linux" ]]; then
+            tar -C stage -czf "$name.tar.gz" \
+              --owner=0 --group=0 --numeric-owner --sort=name \
+              bin web skills config systemd modules manifest.json
+            sha256sum "$name.tar.gz" >"$name.tar.gz.sha256"
+          else
+            COPYFILE_DISABLE=1 tar -C stage -czf "$name.tar.gz" \
+              --uid 0 --gid 0 \
+              bin web skills config systemd modules manifest.json
+            shasum -a 256 "$name.tar.gz" >"$name.tar.gz.sha256"
+          fi
 
           echo "artifact: $name.tar.gz ($(du -h "$name.tar.gz" | cut -f1))"
           cat stage/manifest.json
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.arch }}
+          # 名字里带平台：同一个 arch 在 linux / macos 各有一份，不能撞名。
+          name: release-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             echo-agent-core-*.tar.gz
             echo-agent-core-*.tar.gz.sha256

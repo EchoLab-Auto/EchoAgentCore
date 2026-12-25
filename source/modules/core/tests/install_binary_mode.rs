@@ -959,3 +959,88 @@ fn external_module_artifact_paths_agree() {
         "modules.toml 注释示例应指向 modules/<包名>/<包名>"
     );
 }
+
+/// macOS：同一份安装器用 launchd 的 LaunchAgent 替代 systemd。
+///
+/// 守的是"平台的边界是有意的、且不静默降级"：只有 binary 模式、只有 user
+/// 作用域；产物名带平台段（与 release.yml 的 `-<platform>-<arch>.tar.gz` 同源）。
+#[test]
+fn macos_install_uses_a_launch_agent() {
+    let script = read_script("install.sh");
+
+    // 平台识别（Darwin → macos），产物名按平台取（与 release.yml 同源）。
+    assert!(
+        script.contains("Darwin) SERVICE_PLATFORM=macos ;;"),
+        "install.sh 应把 Darwin 识别为 macos 平台"
+    );
+    assert!(
+        script.contains(r#"echo-agent-core-${release_tag#v}-${SERVICE_PLATFORM}-$artifact_arch.tar.gz"#),
+        "二进制产物名应带平台段（release.yml 产出 ...-macos-<arch>.tar.gz）"
+    );
+
+    // LaunchAgent 的落点、标签与加载方式。
+    assert!(script.contains(r#"LAUNCHD_LABEL="com.echolab.echo-agent-core""#));
+    assert!(script.contains(r#"UNIT_DIR="$HOME/Library/LaunchAgents""#));
+    assert!(script.contains(r#"CORE_UNIT_FILE="$UNIT_DIR/$LAUNCHD_LABEL.plist""#));
+    assert!(
+        script.contains("render_launchd_plist"),
+        "macOS 应渲染 LaunchAgent plist，而不是 systemd unit"
+    );
+    assert!(
+        script.contains("launchctl bootstrap") && script.contains("launchctl bootout"),
+        "macOS 应以 launchctl bootstrap / bootout 加载与卸下 LaunchAgent"
+    );
+    assert!(
+        script.contains("launchctl list"),
+        "is-active 要靠 launchctl list 里的 PID 判定（没有 systemctl）"
+    );
+
+    // 边界：macOS 只支持 binary 模式、只有 user 作用域；违背就明确拒绝。
+    assert!(
+        script.contains("--mode source is not supported on macOS"),
+        "macOS 上的 --mode source 应明确拒绝（发行版包管理器/systemd 单元都没有）"
+    );
+    assert!(
+        script.contains("--scope system is not supported on macOS"),
+        "macOS 上的 --scope system 应明确拒绝（LaunchDaemon 布局未实现）"
+    );
+
+    // glibc 只在 manifest 字段非空时才比：macOS 产物的 glibc_min 是空串。
+    assert!(script.contains(r#"if [[ -n "$manifest_glibc" ]]; then"#));
+}
+
+/// 便携层：macOS 的 BSD sed / 没有 sha256sum 和 /proc，都要经同一组垫片。
+#[test]
+fn macos_portability_shims_are_in_place() {
+    let script = read_script("install.sh");
+    assert!(
+        script.contains("sed -i ''"),
+        "BSD sed 的 -i 必须跟空串参数（经 sed_inplace 统一处理）"
+    );
+    assert!(
+        script.contains("shasum -a 256"),
+        "macOS 没有 sha256sum，应回退到 shasum -a 256"
+    );
+    assert!(
+        script.contains("ps -o command="),
+        "macOS 没有 /proc/<pid>/cmdline，应回退到 ps"
+    );
+    // 除 sed_inplace 的 GNU 分支那一条外，不应再有裸的 `sed -i "` 调用。
+    assert_eq!(
+        script.matches("sed -i \"").count(),
+        1,
+        "其它地方都要经 sed_inplace（BSD sed 的 -i 与 GNU 不同）"
+    );
+
+    // 卸载器也要认这个 LaunchAgent（否则卸载留一个还会自启的 plist）。
+    let uninstall = read_script("uninstall.sh");
+    assert!(
+        uninstall.contains("LAUNCHD_LABEL=\"com.echolab.echo-agent-core\"")
+            && uninstall.contains("launchctl bootout"),
+        "uninstall.sh 应能 bootout 并删除 macOS 的 LaunchAgent plist"
+    );
+    assert!(
+        uninstall.contains("Darwin) SERVICE_PLATFORM=macos ;;"),
+        "uninstall.sh 应与 install.sh 同一套平台识别"
+    );
+}

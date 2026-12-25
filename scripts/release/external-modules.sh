@@ -9,6 +9,9 @@
 #
 # 设计约束：
 #   - 只用 bash + git（GitHub runner 与 rust:bookworm 都有），不引 jq/python；
+#   - **bash 3.2 兼容**：macOS runner 的 /bin/bash 就是 3.2（release.yml 的
+#     macOS 构建用 `bash "$script"` 直接跑它）——不许用 `local -A` / `mapfile`
+#     / `${var,,}` 这类 bash 4 语法；
 #   - **正式路径的拉取一律按完整 SHA、匿名只读**：任何 tag / 分支名都不接受，
 #     `git rev-parse HEAD` 必须等于表里的值，否则立即失败（fail-closed）；
 #   - 打印到 stdout 的都是机器可读格式（key / 字段 / JSON / 汇总），给人看的话
@@ -83,7 +86,10 @@ cmd_validate() {
   local count=0 key repo commit crate targets rows
   rows="$(entries)" || die "cannot parse lock file: $LOCK"
   [[ -n "$rows" ]] || die "lock file $LOCK has no module entries"
-  local -A seen_key=() seen_crate=()
+  # 查重不用关联数组（`local -A` 是 bash 4 语法；macOS 的 /bin/bash 是 3.2，
+  # release.yml 的 macOS runner 直接用它跑本脚本）：key / crate 已受正则约束
+  # （不含空白），空格分隔的字符串就能当集合用。
+  local seen_keys="" seen_crates=""
   while read -r key repo commit crate targets; do
     [[ "$key" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "bad key '$key' (want [a-z0-9_-]+)"
     [[ "$repo" =~ ^https://[^[:space:]]+$ ]] || die "module $key: repo must be a public https URL, got '$repo'"
@@ -91,9 +97,10 @@ cmd_validate() {
     [[ "$commit" =~ ^[0-9a-f]{40}$ ]] \
       || die "module $key: commit must be a full 40-hex SHA (not a tag/branch), got '$commit'"
     [[ -n "$crate" ]] || die "module $key: crate is empty"
-    [[ -z "${seen_key[$key]:-}" ]] || die "duplicate module key: $key"
-    [[ -z "${seen_crate[$crate]:-}" ]] || die "duplicate crate: $crate"
-    seen_key[$key]=1 seen_crate[$crate]=1
+    case " $seen_keys " in *" $key "*) die "duplicate module key: $key" ;; esac
+    case " $seen_crates " in *" $crate "*) die "duplicate crate: $crate" ;; esac
+    seen_keys="${seen_keys:+$seen_keys }$key"
+    seen_crates="${seen_crates:+$seen_crates }$crate"
     [[ "$targets" =~ ^(image|tarball)(,(image|tarball))*$ ]] \
       || die "module $key: targets must be image/tarball list, got '$targets'"
     count=$((count + 1))
