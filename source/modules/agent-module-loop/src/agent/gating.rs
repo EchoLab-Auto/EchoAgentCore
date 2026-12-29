@@ -138,9 +138,7 @@ impl Agent {
         // 能拿到真实存在的包；由此门控不依赖挂载顺序。
         for name in self.tools.names() {
             // 归属模块的工具（`ToolDecl.module`，模块附带接入的 MCP）：门控跟
-            // 归属模块（`enabled_modules`），**不是**包维度门控——它的包标签
-            // （`mcp:<server>`）不参与「包 id 当模块 id」那套比对，否则人格的
-            // 模块白名单非空时会被误判成「这个包对应的模块不允许」。
+            // 归属模块（`enabled_modules`），不再按包维度另算一遍。
             if self.tools.module_of(&name).is_some() {
                 continue;
             }
@@ -351,7 +349,7 @@ impl Agent {
         let changed = self.note_gating_state(module_id, enabled);
         // 工具维度：按 package 标签批量启停。
         let affected_tools = self.tools.set_package_enabled(module_id, enabled);
-        // 归属该模块的工具（模块附带接入的 MCP，包仍是 mcp:<server>）同样整组。
+        // 归属该模块的工具（模块附带接入的 MCP，包 = 归属模块）同样整组。
         let owned_tools = self.tools.set_owner_module_enabled(module_id, enabled);
         if enabled {
             self.tighten_tools_by_lists(module_id);

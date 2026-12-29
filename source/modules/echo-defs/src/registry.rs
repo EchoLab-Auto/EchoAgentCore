@@ -1041,9 +1041,9 @@ impl ToolRegistry {
         })
     }
 
-    /// 归属某模块的工具整组启停（`ToolDecl.module`）：模块附带接入的 MCP 工具
-    /// 的包标签仍是 `mcp:<server>`，所以 [`Self::set_package_enabled`] 够不着
-    /// 它们——这里按**归属模块**再扫一遍。返回受影响的工具数。
+    /// 归属某模块的工具整组启停（`ToolDecl.module`）：按**归属模块**扫一遍
+    /// （与 [`Self::set_package_enabled`] 并行——包 = 模块 id 时两者效果相同，
+    /// 这里保底覆盖「归属模块与包 id 不同」的情形）。返回受影响的工具数。
     pub fn set_owner_module_enabled(&self, module_id: &str, enabled: bool) -> usize {
         if let (Ok(owners), Ok(mut disabled)) =
             (self.owner_modules.try_read(), self.disabled.try_write())
