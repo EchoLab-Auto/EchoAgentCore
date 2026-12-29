@@ -53,7 +53,7 @@ Authorization = "Bearer lin_api_xxx"
 | 键 | 缺省 | 说明 |
 |---|---|---|
 | `servers[].name` | —— | 参与工具名（`mcp__<name>__<tool>`），必须唯一 |
-| `servers[].module` | —— | 归属模块 id（如 `echo-agent.prodoc`）：该 server 的工具**随这个模块的人格勾选**生效（没有独立开关，面板折叠显示在模块名下）；不写 = 独立 server，按包 `mcp:<server>` 开关 |
+| `servers[].module` | `echo-agent.mcp` | 归属模块 id：该 server 的工具**随这个模块的人格勾选**生效（没有独立开关，面板折叠显示在模块名下）。不写 = 归属本模块（`echo-agent.mcp`，即「MCP 客户端」）；写 `echo-agent.prodoc` 就是 prodoc 的 MCP |
 | `servers[].transport` | `"stdio"` | `"stdio"` 拉起本地子进程；`"http"` 连远程 streamable HTTP 端点 |
 | `servers[].command` / `args` | —— | `stdio` 必填：怎么拉起这个 server（`http` 下写它会报错） |
 | `servers[].url` | —— | `http` 必填：端点地址（`stdio` 下写它会报错） |
@@ -85,7 +85,9 @@ Authorization = "Bearer lin_api_xxx"
   一路到 provider 才把整个请求拒掉）。
 - 描述里附一行 `（来自 MCP server「<name>」）`，让模型知道该优先用内置工具
   还是外部工具。
-- 面板「工具」页里每个 server 是一个包（`mcp:<server>`），可以整组关掉。
+- MCP 工具**没有自己的包**：`package` / `module` 都是归属模块 id（默认 `echo-agent.mcp`）——
+  面板的「包（Package）」勾选区不出现 `mcp:<server>`，它们随所属模块在「模块」区的勾选
+  生效，并在模块名下折叠显示（见 [工具系统](../../../document/modules/tools.md)）。
 - 同一页顶部的「MCP 服务器」区可以新增 / 编辑 / 启停 / 删除 server：读的是本
   模块的 `mcp.servers` 命令，写入走宿主 `config` 服务落在**用户覆盖层**
   （`<data>/modules/echo-agent.mcp/config.json`，不改 `modules.toml`），保存后

@@ -148,7 +148,8 @@ async fn module_handshake_registers_tools_from_a_real_server() {
     );
     assert!(names.contains(&"mcp__fake__fail"), "实际：{names:?}");
 
-    // 2) 载荷形状是宿主 `ToolContribution` 认的那一套：包标签按 server 分组，
+    // 2) 载荷形状是宿主 `ToolContribution` 认的那一套：`package` / `module`
+    //    都是归属模块（默认本模块 `echo-agent.mcp`——MCP 工具没有自己的包），
     //    超时按 server 声明（宿主的外圈守卫据此放宽）。
     let echo = contributions
         .iter()
@@ -159,7 +160,8 @@ async fn module_handshake_registers_tools_from_a_real_server() {
     let decls = echo_defs::capability::decode(payload).expect("载荷必须是能力数组");
     assert_eq!(decls.len(), 1);
     let decl = decls[0].as_tool().expect("必须是工具声明");
-    assert_eq!(decl.package.as_deref(), Some("mcp:fake"));
+    assert_eq!(decl.package.as_deref(), Some("echo-agent.mcp"));
+    assert_eq!(decl.module.as_deref(), Some("echo-agent.mcp"));
     assert_eq!(decl.timeout_hint_secs, Some(10));
     assert!(
         decl.description.contains("MCP server「fake」"),

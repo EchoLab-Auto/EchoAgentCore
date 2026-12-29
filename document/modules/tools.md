@@ -167,18 +167,19 @@ invoker 只会让每个调用点多一层判断。写法与兼容窗口见
 
 外部 [Model Context Protocol](https://modelcontextprotocol.io) server 的工具经
 一个进程外模块接进工具表。工具名 `mcp__<server>__<tool>`，压成
-`[A-Za-z0-9_-]` 且 ≤64（provider 的 function-calling 硬约束）；每个 server 一个
-包标签 `mcp:<server>`，面板可整组关掉。
+`[A-Za-z0-9_-]` 且 ≤64（provider 的 function-calling 硬约束）。
 
-**归属模块的 MCP（`servers[].module`）**：server 可以在 `modules.toml` 里声明
-`module = "echo-agent.prodoc"`（工具声明带 `ToolDecl.module`）——它的工具**随该
-模块的人格勾选生效**（`enabled_modules`），**没有独立开关**：
-- 人格门控只看归属模块（且模块全局启用、工具未被全局停用），不看
-  `enabled_tools` / `disabled_tools`；包标签仍是 `mcp:<server>`（只表示来源），
-  `mcp:<server>` 也不再被当作「包 = 模块 id」的包维度门控去比对 `enabled_modules`；
-- 面板（智能体编辑器的「包 / 工具」与 Agent 配置弹层）不显示它的勾选框——在包区
-  **折叠显示在模块名下**（标题用模块名），标注「跟随模块勾选」；
-- 不配 `module` 的 server 照旧：包 `mcp:<server>` 可整组开关。
+**MCP 工具没有自己的「包」**：一律归属某个模块——server 在 `modules.toml` 里
+显式写了 `module` 就归它（如 `prodoc` → `echo-agent.prodoc`），没写的默认归
+`echo-agent.mcp`（「MCP 客户端」）。工具声明带 `ToolDecl.module` 与同名
+`package`（包 = 模块）：
+
+- 人格门控只看归属模块（`enabled_modules`，且模块全局启用、工具未被全局停用），
+  不看 `enabled_tools` / `disabled_tools`；
+- 面板（智能体编辑器的「包 / 工具」与 Agent 配置弹层）不出现 `mcp:<server>` 包、
+  也没有逐工具勾选框——在包区**折叠显示在模块名下**（标题用模块名），标注
+  「跟随模块勾选」；要开关就去「模块」区勾/取消归属模块；
+- 工具页按包分组时这些工具归到模块名（不是 `mcp:<server>`）。
 
 四条容易踩的：
 

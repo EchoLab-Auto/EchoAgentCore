@@ -260,12 +260,13 @@ impl ModuleHandler for McpModule {
 
     /// 工具贡献：一条工具一个 `Custom{kind:"echo-agent.tool"}`。
     ///
-    /// `package` 用 `mcp:<server>`：面板的工具勾选按包分组，这样一个 server 的
-    /// 工具能整组关掉——比逐个勾省事，也让"这个 server 现在是关着的"看得见。
-    ///
-    /// server 配了 `module`（归属模块）时，工具声明里带上 `module`：它**随那个
-    /// 模块的人格勾选**生效（面板不出独立开关，折叠显示在模块名下）；`package`
-    /// 仍是 `mcp:<server>`，包只用来描述「工具从哪来」。
+    /// **MCP 工具没有自己的「包」**：它们一律归属某个模块——server 显式配了
+    /// `module` 就归它（如 prodoc → `echo-agent.prodoc`），没配的默认归本模块
+    /// （`echo-agent.mcp`，即「MCP 客户端」）。`package` 与 `module` 都写归属
+    /// 模块 id：`module` 驱动宿主门控（**随模块的人格勾选**，不看工具的
+    /// `enabled_tools` / `disabled_tools`，面板也没有独立开关、折叠显示在模块
+    /// 名下）；`package` 只是"包 = 模块"的统一标签（面板工具页按包分组时显示
+    /// 模块名）。
     fn contributions(&self) -> Vec<Contribution> {
         let config = self
             .config
@@ -277,32 +278,34 @@ impl ModuleHandler for McpModule {
             .iter()
             .map(|spec| (spec.name.clone(), spec.call_timeout_secs))
             .collect::<std::collections::BTreeMap<_, _>>();
-        // server → 归属模块（`module` 为空 / 全空白 = 不归属）。
-        let owner_modules: std::collections::BTreeMap<String, String> = config
-            .servers
-            .iter()
-            .filter_map(|spec| {
-                let module = spec.module.as_deref().map(str::trim).unwrap_or("");
-                if module.is_empty() {
-                    None
-                } else {
-                    Some((spec.name.clone(), module.to_string()))
-                }
-            })
-            .collect();
+        // server → 归属模块：显式 `module` 优先（`prodoc` → `echo-agent.prodoc`），
+        // 没写 / 空白的默认是 **本模块** `echo-agent.mcp`。
+        let owner_of = |server: &str| -> String {
+            config
+                .servers
+                .iter()
+                .find(|spec| spec.name == server)
+                .and_then(|spec| spec.module.as_deref())
+                .map(str::trim)
+                .filter(|module| !module.is_empty())
+                .unwrap_or(crate::MODULE_ID)
+                .to_string()
+        };
         let table = self.table();
         let mut contributions: Vec<Contribution> = table
             .entries()
             .iter()
             .map(|entry| {
+                let owner = owner_of(&entry.server);
                 let decl = ToolDecl {
                     name: entry.exposed.clone(),
                     description: invoke::describe_tool(entry),
                     parameters: entry.input_schema.clone(),
                     category: "module".into(),
-                    package: Some(format!("mcp:{}", entry.server)),
+                    // 包 = 模块：MCP 工具不属于自己独立的 `mcp:<server>` 包。
+                    package: Some(owner.clone()),
                     // 归属模块：随模块的人格勾选生效（没有独立开关）。
-                    module: owner_modules.get(&entry.server).cloned(),
+                    module: Some(owner),
                     // 声明的超时就是模块自己的超时：宿主的外圈守卫据此放宽到
                     // hint + 15s，模块才能在超时后给出"哪个 server 超时了"。
                     timeout_hint_secs: timeout_secs.get(&entry.server).copied(),
@@ -541,15 +544,17 @@ mod tests {
         assert_eq!(decls.len(), 1);
         let tool = decls[0].as_tool().expect("必须是工具声明");
         assert_eq!(tool.name, "mcp__fs__read");
-        assert_eq!(tool.package.as_deref(), Some("mcp:fs"));
+        // MCP 工具没有自己的包：默认归属本模块（MCP 客户端）。
+        assert_eq!(tool.package.as_deref(), Some(crate::MODULE_ID));
+        assert_eq!(tool.module.as_deref(), Some(crate::MODULE_ID));
         assert_eq!(tool.timeout_hint_secs, Some(5));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// server 配了 `module`（归属模块）时，工具声明带上 `module`：宿主据此把它
-    /// 当「随模块人格勾选生效」的 MCP 工具（面板不出独立开关）；`package` 仍是
-    /// `mcp:<server>`（包表示来源）。
+    /// server 配了 `module`（归属模块）时，工具声明带上 `module` 与同名 `package`
+    /// （包 = 模块）：宿主据此把它当「随模块人格勾选生效」的 MCP 工具（面板不出
+    /// 独立开关）。
     #[tokio::test]
     async fn module_attached_server_declares_owner_module() {
         let dir = std::env::temp_dir().join(format!(
@@ -613,7 +618,11 @@ mod tests {
         let decls = echo_defs::capability::decode(payload).expect("能力载荷");
         let tool = decls[0].as_tool().expect("工具声明");
         assert_eq!(tool.name, "mcp__prodoc__prodoc_check");
-        assert_eq!(tool.package.as_deref(), Some("mcp:prodoc"), "包仍是 server 来源");
+        assert_eq!(
+            tool.package.as_deref(),
+            Some("echo-agent.prodoc"),
+            "包 = 归属模块（不再有 mcp:<server> 独立包）"
+        );
         assert_eq!(
             tool.module.as_deref(),
             Some("echo-agent.prodoc"),

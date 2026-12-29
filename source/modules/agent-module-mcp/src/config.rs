@@ -119,9 +119,9 @@ impl TransportKind {
 pub struct ServerSpec {
     /// server 名：参与工具名（`mcp__<name>__<tool>`），必须唯一且能进工具名。
     pub name: String,
-    /// 归属模块 id（如 `echo-agent.prodoc`）：配置后，本 server 的工具**随这个
-    /// 模块的人格勾选**生效（面板不出独立开关、折叠显示在模块名下）；`None` =
-    /// 独立 MCP server（包标签 `mcp:<server>`，面板按包整组开关）。
+    /// 归属模块 id：本 server 的工具**随这个模块的人格勾选**生效（面板不出独立
+    /// 开关、折叠显示在模块名下）。不写 = 归属本模块 `echo-agent.mcp`（「MCP
+    /// 客户端」）；想挂到别的模块（如 prodoc → `echo-agent.prodoc`）才写它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<String>,
     /// 传输方式（缺省 `stdio`）。
