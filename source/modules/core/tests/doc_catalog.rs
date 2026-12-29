@@ -60,6 +60,12 @@ async fn render_tool_catalog() -> String {
         Some(std::sync::Arc::new(
             agent_module_loop::agent::session_query::SessionQueryRegistry::new(),
         )),
+        // 人格管理端口（`manage_agents`）：目录要收它；未绑定的空槽即可
+        // （生成只读工具定义，不调用 execute）。
+        Some(
+            std::sync::Arc::new(agent_module_loop::agent_admin::AgentAdminHandle::new())
+                as std::sync::Arc<dyn echo_defs::agent_admin::AgentAdmin>,
+        ),
         // 清单工具**不在内置工具表里**（2026-11-21 彻底外置）：目录由内置
         // 注册表生成，因此 `checklist` 不再出现——它现在是
         // `agent-module-checklist` 通过协议注册的外部工具，装不装取决于

@@ -458,6 +458,24 @@ async fn save_team(cmd: &BackendCommand, host: &ProcessCommandHost) {
         context_window_tokens: *context_window_tokens,
         api_profile: api_profile.clone(),
     };
+    match save_profile_and_apply(&host.admin, host.registry.as_ref(), &host.emitter, id, profile).await {
+        Ok(()) => host.error(format!("agent {id} saved")),
+        Err(message) => host.error(message),
+    }
+}
+
+/// 保存一份人格配置，并对运行中的实例立即应用（`SaveTeam` 与 `manage_agents` 工具共用）。
+///
+/// 返回 `Ok(())` = 已落盘、已应用、已广播 `TeamsList`；`Err(原因)` = 没存成。
+/// 回执文案（`Error{"agent X saved"}` / 面板提示）留给调用方——命令泵要回执，
+/// 工具把自己的结果文本交回模型。
+pub async fn save_profile_and_apply(
+    admin: &Arc<dyn TeamAdmin>,
+    registry: &dyn AgentRegistry,
+    emitter: &Arc<Agent>,
+    id: &str,
+    profile: crate::config::AgentProfile,
+) -> Result<(), String> {
     // 保存可能**重建**这个实例（新建 / 从禁用转启用）。先等上一代的下线
     // 收尾跑完（停后台任务 + 等 turn 排空 + 最终保存）：否则新一代的加载与
     // 上一代的最终落盘会交错，旧代后落地就把新代的数据盖回旧快照（2026-11 C）。
@@ -465,21 +483,19 @@ async fn save_team(cmd: &BackendCommand, host: &ProcessCommandHost) {
     // 等不干净（收尾失败）→ **放弃**这次重建：`save_profile` 里也有同一把
     // 入口闸，但这里先给出可读的失败原因（命令泵只回一条 Error 事件）。
     if profile.enabled {
-        if let Err(error) = host.admin.await_retirement(id).await {
+        if let Err(error) = admin.await_retirement(id).await {
             tracing::error!(team = %id, %error, "rebuild refused: previous retirement incomplete");
-            host.error(format!(
+            return Err(format!(
                 "agent {id} 的上一代收尾未完成，暂不能保存/启用：{error}"
             ));
-            return;
         }
     }
-    if let Err(e) = Arc::clone(&host.admin).save_profile(id, profile.clone()) {
-        host.error(format!("save agent failed: {e}"));
-        return;
-    }
+    Arc::clone(admin)
+        .save_profile(id, profile.clone())
+        .map_err(|e| format!("save agent failed: {e}"))?;
     // 勾选变化立即生效：对运行中的目标 agent 重新发现技能文件（覆盖用户手动
     // 新增/修改的 SKILL.md），再应用新的启用/禁用白名单，最后推送技能列表。
-    if let Some(target) = host.registry.resolve(id) {
+    if let Some(target) = registry.resolve(id) {
         let dir = target.model.config.read().await.skills_dir.clone();
         if let Err(e) = target.reload_skills(&dir).await {
             tracing::warn!(error = %e, agent = %id, "skill reload after team save failed");
@@ -489,7 +505,7 @@ async fn save_team(cmd: &BackendCommand, host: &ProcessCommandHost) {
         // Persona 级 API 引用变更：立即重建该 persona 的 provider（以管理面
         // agent 的全局配置为池基准）。
         target.set_persona_api(profile.api_profile.clone()).await;
-        let global_cfg = host.emitter.model.config.read().await.clone();
+        let global_cfg = emitter.model.config.read().await.clone();
         target.apply_persona_api(&global_cfg).await;
         // token 预算热更（2026-10 审计 🔴 修复）：此前只在构造 TrunkStore 时
         // 取一次，保存后运行中 agent 仍用旧预算直到重启。与工厂（main.rs 装配）
@@ -513,8 +529,8 @@ async fn save_team(cmd: &BackendCommand, host: &ProcessCommandHost) {
     // 里面——保存一个**已停用**（不在运行）的人格时根本没有 `target`，整条
     // 分支不执行，一条 `TeamsList` 都不发（只回 `Error{"agent X saved"}`）。
     // 面板上表现为：改完停用的人格保存，列表/详情都不动，只能 F5。
-    host.emitter.emit_teams_list().await;
-    host.error(format!("agent {id} saved"));
+    emitter.emit_teams_list().await;
+    Ok(())
 }
 
 /// 删除一个人格。

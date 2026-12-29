@@ -113,6 +113,17 @@ Core 支持**多 agent 人格**：`[agent.teams.*]` 每项 = 一个独立 Agent�
 - 全局 `[agent].disabled_tools`（Panel ToggleTool 持久化）启动时逐人格应用
 - **工作区提示注入同受门控**：`workspace` 模块未启用或不在该 persona 白名单时，它不产出文本贡献，提示词里也就没有项目上下文（与 `workspace` 工具的可见性由**同一份白名单**推导）——不会出现「工具已禁用、项目上下文还在」
 
+## 智能体管理工具（`manage_agents`）
+
+模型侧的「管理智能体」入口：内置工具 `manage_agents`（`list` / `create` / `update` /
+`delete`），与面板「设置 → 智能体」同一份配置（`[agent.teams.*]`），落盘走 `AgentManager`。
+
+护栏由宿主强制（`agent-module-loop::agent_admin`）：新智能体的能力不得超过调用者（模块 /
+工具 / 技能名单只能更紧、模型供应商必须一致、`system_skills` 只限调用者可见的技能）；只能
+改 / 删能力不高于自己的智能体，不能动自己；数量上限 32、不能删最后一个；每次变更写日志并
+广播 `Notice`。调用者身份只取执行上下文（`ToolContext.team_id`），不从工具参数读。
+详见 [工具系统](../modules/tools.md)「智能体管理：`manage_agents`」。
+
 ## 典型配置
 
 ```toml

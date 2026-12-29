@@ -32,6 +32,7 @@
 
 use std::sync::Arc;
 
+pub mod agent_admin;
 pub mod calculator;
 pub mod coding;
 pub use echo_defs::execute;
@@ -51,6 +52,8 @@ pub mod session;
 pub mod share;
 pub mod tool_commands;
 pub mod websearch;
+
+pub use agent_admin::ManageAgentsTool;
 
 pub use calculator::CalculatorTool;
 pub use coding::{register_coding_tools, RemoteAwareTool};

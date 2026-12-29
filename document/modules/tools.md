@@ -87,6 +87,38 @@ invoker 只会让每个调用点多一层判断。写法与兼容窗口见
 `elapsed_ms` / `completed` / `succeeded`，需要时再显式打开。老日志缺耗时字段时返回
 `null`，不补零——"未记录"与"0ms"是两件事。
 
+### 智能体管理：`manage_agents`
+
+模型要「看 / 建 / 改 / 删」本机的**智能体（人格）**时用它——与面板「设置 → 智能体」同一份
+配置（`[agent.teams.*]`，经 `AgentManager` 落盘，不另起一份真相）。四个动作：
+
+| action | 作用 |
+| --- | --- |
+| `list` | 列出全部智能体（id / 名称 / 描述 / 能力名单 / 是否运行；只给系统提示词字数，不塞正文），并回带调用者自己的 id |
+| `create` | 新建：`id` 必填（同面板规则：字母、数字、`-`、`_`）；**没给的字段继承调用者**（能力名单、`system_prompt` / `system_skills`、预算、模型供应商），`name` 缺省 = id。可选 `kickoff`：建完立刻给新智能体的默认本地会话投一条消息（后台执行，回复在它自己的会话里） |
+| `update` | 改已有智能体：只改给出的字段（没给的保持原值） |
+| `delete` | 删除 |
+
+**为什么需要护栏**：面板里改人格的是用户；这里调用的是模型——没有上限的话，一个低权限人格
+可以建一个「什么都开」的新人格，或改写高权限人格的提示词。宿主侧（`agent-module-loop`
+的 `agent_admin.rs`）强制：
+
+- **能力天花板**（`check_capability_ceiling`）：新智能体（或改完以后）的能力不得超过调用者——
+  模块 / 工具 / 技能三套名单只能更紧（「空名单 = 不限制」的语义参与比较）、模型供应商必须与
+  调用者一致（工具不提供选择）、`system_skills` 只能引用调用者可见的技能；
+- **只能管不高于自己的**：`update` / `delete` 的目标本身必须已在调用者的能力上限内
+  （否则低权限人格能改写或删掉高权限人格）；
+- **不能动自己**；**不能删最后一个**（`AgentManager` 本来就拒）；
+- **数量上限 32**（`MAX_TEAMS`，含已有）——防模型循环创建；
+- 每次变更 `tracing::info!` + 一条 `Notice` 事件（面板可见），不静默。
+
+**身份只取执行上下文**：调用者是 `ToolContext.team_id`（执行链注入），**绝不从工具参数读**；
+无人格归属的调用（核心服务代理 / 联邦远程）直接拒绝；工具未声明 `remote_capable`，对端不
+可直接调用。端口在定义层（`echo_defs::agent_admin::AgentAdmin`），宿主实现在
+`agent-module-loop::agent_admin`（`AgentAdminHandle`，与 `ShellHandle` 同款「空槽 + bind」——
+`make_agent` 装配工具表时 `AgentManager` 还没建），组合根在 `AgentSupervisor` 就绪后绑定；
+**未接线时工具不注册**（与 `list_sessions` 同口径）。
+
 ## 文件工具的路径约定
 
 `read_file` / `list_files` / `search_code` / `write_file` / `edit_file` 共用同一

@@ -33,6 +33,7 @@ pub use runner::{ChatExecutor, LoopError, LoopOptions, ToolExecutor, ToolOutcome
 
 pub mod adapter;
 pub mod agent;
+pub mod agent_admin;
 pub mod agent_manager;
 pub mod api_pool;
 pub mod bridge;

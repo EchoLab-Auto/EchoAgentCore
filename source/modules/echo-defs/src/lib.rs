@@ -34,6 +34,7 @@
 //!   exception: they own files (content-addressed images / per-session file
 //!   attachments) and nothing else.
 
+pub mod agent_admin;
 pub mod api_profile;
 pub mod attachment_store;
 pub mod capability;

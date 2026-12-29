@@ -39,8 +39,8 @@ pub use agent_module_tools::{
 /// 组装一个 persona 的内置工具集：**实现全在模块里**，这里只传端口。
 ///
 /// 调用方（组合根）拿到之后照旧注入脱敏器、应用禁用状态与门控。
-// 8 个入参全是**端口**，顺序即接线顺序（实例表 / 工作区 / 配置 / 联邦出口 /
-// Shell 会话 / 会话查询 / 工具 provider / shell provider）。打成一个结构体只会
+// 9 个入参全是**端口**，顺序即接线顺序（实例表 / 工作区 / 配置 / 联邦出口 /
+// Shell 会话 / 会话查询 / 人格管理 / 工具 provider / shell provider）。打成一个结构体只会
 // 让组合根多写一遍字段名，没有语义收益；真正的收敛点是 provider 侧的
 // `ToolsHostCtx`（工具清单的知识已经在那里）。
 #[allow(clippy::too_many_arguments)]
@@ -51,6 +51,7 @@ pub fn build_registry(
     invoker: Option<agent_module_tools::RemoteInvoker>,
     shell: agent_module_shell::ShellHandle,
     session_query: Option<std::sync::Arc<dyn echo_defs::session_query::SessionQuery>>,
+    agent_admin: Option<std::sync::Arc<dyn echo_defs::agent_admin::AgentAdmin>>,
     provider: Option<std::sync::Arc<dyn echo_defs::capability::ToolSet<ToolsHostCtx>>>,
     shell_provider: Option<std::sync::Arc<dyn echo_defs::capability::ToolSet<ShellHostCtx>>>,
     protected_paths: Vec<std::path::PathBuf>,
@@ -63,6 +64,7 @@ pub fn build_registry(
         // 共享配置存储：`list_api_profiles` 读供应商池的唯一入口。
         config_store: Some(config_store),
         session_query,
+        agent_admin,
         // 外发文件闸门（`share_file`）：配置目录 + 常见凭据目录，命中即拒。
         protected_paths,
     };
@@ -121,6 +123,8 @@ mod tests {
             None,
             agent_module_shell::ShellHandle::new(),
             None,
+            // 带上人格管理端口一起查重名：端口只要「在」就行，用未绑定的空槽。
+            Some(std::sync::Arc::new(crate::agent_admin::AgentAdminHandle::new())),
             None,
             // 带上 shell 模块造的工具一起查重名：两个模块产出的名字同处一张
             // 注册表，撞名会被静默覆盖（这正是本测试要抓的）。
@@ -144,6 +148,7 @@ mod tests {
             store,
             None,
             agent_module_shell::ShellHandle::new(),
+            None,
             None,
             None,
             // 不传 shell provider：这条只关心 `list_api_profiles` 有没有接线。

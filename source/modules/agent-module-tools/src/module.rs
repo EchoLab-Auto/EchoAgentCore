@@ -65,6 +65,9 @@ pub struct ToolsHostCtx {
     /// 会话只读查询端口（`list_sessions` / `read_session` 的数据源）。
     /// `None` = 未接线：**不注册**这两个工具，而不是给一个读盘或空结果的实现。
     pub session_query: Option<Arc<dyn echo_defs::session_query::SessionQuery>>,
+    /// 人格管理端口（`manage_agents` 工具的数据源与护栏实现）。
+    /// `None` = 未接线：**不注册**该工具（与 `session_query` 同口径）。
+    pub agent_admin: Option<Arc<dyn echo_defs::agent_admin::AgentAdmin>>,
     /// 受保护目录（配置目录 + 常见凭据目录）：`share_file` 命中即拒发。
     ///
     /// 空 = 未接线（测试 / 嵌入式）：闸门退化成"只按工作区沙箱"，仍不允许
@@ -100,6 +103,12 @@ impl echo_defs::capability::ToolSet<ToolsHostCtx> for BuiltinTools {
             )));
             registry.register(Arc::new(crate::session::ReadSessionTool::new(
                 query.clone(),
+            )));
+        }
+        // 智能体管理（`manage_agents`）：端口未接线不注册（与上一条同口径）。
+        if let Some(admin) = &cx.agent_admin {
+            registry.register(Arc::new(crate::agent_admin::ManageAgentsTool::new(
+                admin.clone(),
             )));
         }
         crate::register_instance_tools(&mut registry, cx.instances.clone());
@@ -302,6 +311,7 @@ mod tests {
             invoker: None,
             config_store: None,
             session_query: None,
+            agent_admin: None,
             protected_paths: Vec::new(),
         }
     }
@@ -359,6 +369,59 @@ mod tests {
                 "工具 {name} 缺包标签"
             );
         }
+    }
+
+    /// 人格管理端口给了才注册 `manage_agents`（与 `list_sessions` 同口径）：
+    /// 未接线时不注册；注册了必须带本包标签（包级启停靠它）。
+    #[test]
+    fn agent_admin_tool_follows_the_port() {
+        use echo_defs::capability::ToolSet as _;
+
+        struct NoopAdmin;
+
+        #[async_trait::async_trait]
+        impl echo_defs::agent_admin::AgentAdmin for NoopAdmin {
+            fn list(&self) -> Result<Vec<echo_defs::agent_admin::AgentSummary>, String> {
+                Ok(Vec::new())
+            }
+            async fn create(
+                &self,
+                _caller: &str,
+                _id: &str,
+                _draft: &echo_defs::agent_admin::AgentDraft,
+                _kickoff: Option<&str>,
+            ) -> Result<echo_defs::agent_admin::AgentSummary, String> {
+                Err("noop".into())
+            }
+            async fn update(
+                &self,
+                _caller: &str,
+                _id: &str,
+                _draft: &echo_defs::agent_admin::AgentDraft,
+            ) -> Result<echo_defs::agent_admin::AgentSummary, String> {
+                Err("noop".into())
+            }
+            async fn delete(&self, _caller: &str, _id: &str) -> Result<(), String> {
+                Err("noop".into())
+            }
+        }
+
+        let mut cx = ports();
+        assert!(
+            !BuiltinTools.registry(&cx).contains_tool("manage_agents"),
+            "未接线不该注册 manage_agents"
+        );
+        cx.agent_admin = Some(std::sync::Arc::new(NoopAdmin));
+        let registry = BuiltinTools.registry(&cx);
+        assert!(
+            registry.contains_tool("manage_agents"),
+            "接线后应该有 manage_agents：{:?}",
+            registry.names()
+        );
+        assert_eq!(
+            registry.package_of("manage_agents").as_deref(),
+            Some(MODULE_ID)
+        );
     }
 
     /// 自停护栏仍是工具箱的一部分（搬模块时最容易漏的一条）：

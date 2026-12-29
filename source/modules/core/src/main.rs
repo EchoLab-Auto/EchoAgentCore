@@ -527,6 +527,10 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // Shell 子系统句柄（技债清理：替代两个进程级锚点）。工具注册与 agent
     // 构造都早于 ShellManager 本体，所以先建空槽、就绪后再 bind。
     let shell_handle = agent_module_loop::shell::ShellHandle::new();
+    // 人格管理端口（`manage_agents` 工具）：与 Shell 同款「先建空槽、就绪后
+    // bind」——`make_agent` 要往工具表里塞端口时 `AgentManager` 还没建。
+    let agent_admin_handle =
+        std::sync::Arc::new(agent_module_loop::agent_admin::AgentAdminHandle::new());
     // manager 弱引用槽（技债清理：替代 `global_manager` 进程级锚点）。
     // rt 随后被解构进路由泵，而 manager 更晚就绪——外层留同一份 Arc，
     // 延迟写入即可；rt 内部读的是同一个槽。
@@ -1437,6 +1441,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // 克隆在这里（`federation` 元组稍后会被解构进路由泵）。
     let factory_federation_runtime = federation.0.clone();
     let factory_shell_handle = shell_handle.clone();
+    let factory_agent_admin = agent_admin_handle.clone();
     // 全局禁用策略：所有 persona 共用一份（开关变化只需改这份）。
     let factory_global_policy = global_policy.clone();
     // 工具集模块（`echo-agent.tools.builtin`）的服务表：agent factory 在
@@ -1522,6 +1527,12 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                     factory_federation.invoker.clone(),
                     factory_shell_handle.clone(),
                     Some(factory_session_queries.clone()),
+                    // 人格管理端口（`manage_agents`）：与 Shell 同款空槽句柄，
+                    // `AgentSupervisor` 建好后由下面 bind。
+                    Some(
+                        factory_agent_admin.clone()
+                            as std::sync::Arc<dyn echo_defs::agent_admin::AgentAdmin>,
+                    ),
                     // 两处解析走同一套键（2026-12 能力统一）：定义层的
                     // `ToolSet<Ctx>` 契约 + `echo-agent.toolset.<短名>` 键。
                     // 未挂载 = 这个 persona 没有对应工具，正是想要的效果。
@@ -1836,6 +1847,9 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     supervisor
         .manager()
         .set_node_identity(node_identity.clone());
+    // 人格管理端口（`manage_agents` 工具）此刻可以绑定了：manager 已就绪，
+    // 事件出口复用进程级核心服务代理。
+    agent_admin_handle.bind(supervisor.manager(), core_agent.clone());
     // 去"主智能体"：不存在默认人格。全局/管理用途一律走进程级核心服务代理
     // （`core_agent`，team_id 为空、不在 TeamsList 中）；聊天与会话按 team_id
     // 显式路由到具体人格。
