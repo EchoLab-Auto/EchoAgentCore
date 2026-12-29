@@ -79,6 +79,7 @@ y: 2352
 - `ReloadSkills` 命令手动重载 skills_dir——**覆盖所有运行中人格 + 管理代理**（`reload_skills_into` 广播；技能目录进程级共享）。结果经 `Error` 事件 toast 回推：全成功「技能已重新加载（N/M 个智能体更新）」、无变化「技能无变化」、失败逐个列 id；`modules_dir` 数据模块目录 5s 轮询自动热挂载（技能/工具皆可热插拔）
 - 重载**继承运行时启停状态**（`inherit_enabled_from`）：文件更新/新增/删除不丢失用户在面板的启停选择
 - 启停持久化于 `[agent].disabled_skills`，重启后保持；Panel 设置视图可浏览/启停/编辑/删除技能（含正文）
+- **`SkillsList` 是全局视角**（`enabled` = 全局启停态，面板技能页的开关读它）：由根作用域技能模块回答 `RequestSkillsList`；保存人格（`SaveTeam`）后的重推也从**进程级核心服务代理**发，不从人格发——人格注册表刚被 `apply_capabilities` 按白名单过滤过，从人格发会把「这个人格没勾的技能」广播成「全局已禁用」（面板上其它技能整片变暗）。人格白名单只体现在各自的技能注册表与 `TeamInfo.enabled_skills` 上
 
 ## 系统提示词技能（system: true）—— 可插拔身份层
 

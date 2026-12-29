@@ -501,7 +501,12 @@ pub async fn save_profile_and_apply(
             tracing::warn!(error = %e, agent = %id, "skill reload after team save failed");
         }
         target.apply_capabilities(&profile).await;
-        target.emit_skills_list().await;
+        // 技能清单要**从 `emitter`（进程级核心服务代理）发，不能从 `target` 发**：
+        // `SkillsList.enabled` 是**全局启停态**（面板技能页的开关读它），而
+        // `target` 的注册表刚被 `apply_capabilities` 按人格白名单过滤过——从
+        // 人格发等于把「这个人格没勾的技能」广播成「全局已禁用」：面板上其它
+        // 技能整片变暗（实测保存 Coder-001 后 13 个技能只剩 3 个 enabled）。
+        emitter.emit_skills_list().await;
         // Persona 级 API 引用变更：立即重建该 persona 的 provider（以管理面
         // agent 的全局配置为池基准）。
         target.set_persona_api(profile.api_profile.clone()).await;
@@ -882,5 +887,91 @@ mod tests {
             seen.lock().as_slice(),
             [BackendEvent::Error { .. }]
         ));
+    }
+
+    /// 保存人格后广播的技能清单必须是**全局视角**（从进程级核心服务代理发），
+    /// 不能从目标人格发。
+    ///
+    /// 回归：`SkillsList.enabled` 是全局启停态（面板技能页读它），而目标人格的
+    /// 技能注册表刚被 `apply_capabilities` 按**人格白名单**过滤过——从人格发会
+    /// 把「这个人格没勾的技能」广播成「全局已禁用」。实测保存 Coder-001（白名单
+    /// 3 个技能）后，13 个技能只剩 3 个 enabled，面板上其它技能整片变暗。
+    #[tokio::test]
+    async fn save_emits_global_skills_list_not_the_personas_gated_view() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        /// 只记录「谁被要求广播技能清单」的最小型控制器（其余方法用缺省的 no-op）。
+        struct CountingController(Arc<AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl echo_defs::prompt::NamedCapabilityController for CountingController {
+            async fn apply(&self, _enabled: Vec<String>, _disabled: Vec<String>, _global: Vec<String>) {}
+            async fn emit_list(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct NoopRefresher;
+
+        impl echo_defs::prompt::PromptRefresher for NoopRefresher {
+            fn refresh(&self, _context: &serde_json::Value) {}
+        }
+
+        let (target, _target_events) = capturing_agent();
+        let target_for_factory = Arc::clone(&target);
+        let mut raw = crate::config::AgentConfig::default();
+        raw.teams.insert(
+            "coder".to_string(),
+            crate::config::TeamMember {
+                name: "Coder".into(),
+                enabled: true,
+                enabled_skills: vec!["only-this".into()],
+                ..Default::default()
+            },
+        );
+        let manager = Arc::new(crate::agent_manager::AgentManager::build(
+            &raw,
+            move |_id, _profile| Arc::clone(&target_for_factory),
+        ));
+
+        let persona_emits = Arc::new(AtomicUsize::new(0));
+        target.attach_prompt_pipeline(
+            Arc::new(NoopRefresher),
+            Arc::new(CountingController(Arc::clone(&persona_emits))),
+        );
+        let (emitter, _emitter_events) = capturing_agent();
+        let core_emits = Arc::new(AtomicUsize::new(0));
+        emitter.attach_prompt_pipeline(
+            Arc::new(NoopRefresher),
+            Arc::new(CountingController(Arc::clone(&core_emits))),
+        );
+
+        let admin: Arc<dyn super::TeamAdmin> = Arc::clone(&manager) as Arc<dyn super::TeamAdmin>;
+        super::save_profile_and_apply(
+            &admin,
+            manager.as_ref(),
+            &emitter,
+            "coder",
+            crate::config::TeamMember {
+                name: "Coder".into(),
+                enabled: true,
+                enabled_skills: vec!["only-this".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("save ok");
+
+        assert_eq!(
+            core_emits.load(Ordering::SeqCst),
+            1,
+            "应当从进程级核心服务代理广播一次全局技能清单"
+        );
+        assert_eq!(
+            persona_emits.load(Ordering::SeqCst),
+            0,
+            "不能从人格（白名单已生效的注册表）广播技能清单"
+        );
     }
 }
