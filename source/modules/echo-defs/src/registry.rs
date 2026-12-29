@@ -71,11 +71,20 @@ where
 pub struct ModuleTool {
     pub tool: Arc<dyn Tool>,
     pub package: Option<String>,
+    /// 归属模块 id（`ToolDecl.module`）：模块附带接入的 MCP 工具随这个模块的
+    /// 人格勾选生效（见 `ToolRegistry::module_of`）。`None` = 普通模块工具。
+    pub module: Option<String>,
 }
 
 impl ModuleTool {
     pub fn new(tool: Arc<dyn Tool>, package: Option<String>) -> Self {
-        Self { tool, package }
+        Self { tool, package, module: None }
+    }
+
+    /// 声明归属模块（随模块的人格勾选生效，不出独立开关）。
+    pub fn with_module(mut self, module: Option<String>) -> Self {
+        self.module = module;
+        self
     }
 }
 
@@ -107,6 +116,10 @@ pub struct ToolRegistry {
     /// composition root when assembling; the frontend uses it to group
     /// checkboxes so a whole package (tools + skills) can be toggled at once.
     packages: tokio::sync::RwLock<std::collections::HashMap<String, String>>,
+    /// 工具 -> 归属模块 id（`ToolDecl.module`）：模块附带接入的 MCP 工具随这个
+    /// 模块的人格勾选生效——门控只看 `enabled_modules`（不看工具的
+    /// `enabled_tools` / `disabled_tools`），面板也不给独立开关。
+    owner_modules: tokio::sync::RwLock<std::collections::HashMap<String, String>>,
     /// 注册期出现过的**重名**（name → 首次被覆盖时的说明）。
     ///
     /// 为什么记：`insert` 是静默覆盖——一个模块和一个内置工具叫同一个名字
@@ -153,6 +166,7 @@ impl ToolRegistry {
             cached_definitions: tokio::sync::RwLock::new(None),
             disabled: tokio::sync::RwLock::new(std::collections::HashSet::new()),
             packages: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            owner_modules: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             conflicts: tokio::sync::RwLock::new(std::collections::BTreeMap::new()),
             module_tool_names: tokio::sync::RwLock::new(std::collections::HashSet::new()),
             redactor: std::sync::RwLock::new(None),
@@ -406,7 +420,7 @@ impl ToolRegistry {
         tools: impl IntoIterator<Item = ModuleTool>,
     ) -> ModuleToolRegistration {
         let mut report = ModuleToolRegistration::default();
-        for ModuleTool { tool, package } in tools {
+        for ModuleTool { tool, package, module } in tools {
             let name = tool.name().to_string();
             if self.contains_tool(&name) {
                 report.skipped.push((name, package));
@@ -415,6 +429,9 @@ impl ToolRegistry {
             self.register(tool);
             if let Some(pkg) = &package {
                 self.set_package(&name, pkg.clone());
+            }
+            if let Some(module_id) = &module {
+                self.set_owner_module(&name, module_id.clone());
             }
             if let Ok(mut names) = self.module_tool_names.try_write() {
                 names.insert(name.clone());
@@ -464,13 +481,21 @@ impl ToolRegistry {
                         self.packages.blocking_write().remove(name);
                     }),
                 }
+                match self.owner_modules.try_write() {
+                    Ok(mut map) => {
+                        map.remove(name);
+                    }
+                    Err(_) => blocking_section(|| {
+                        self.owner_modules.blocking_write().remove(name);
+                    }),
+                }
             }
             self.invalidate_definitions();
         }
 
         // 2) 重新注册（宿主保留名优先，与 `register_module_tools` 同一判据）。
         let mut report = ModuleToolRegistration::default();
-        for ModuleTool { tool, package } in tools {
+        for ModuleTool { tool, package, module } in tools {
             let name = tool.name().to_string();
             if self.contains_tool(&name) {
                 report.skipped.push((name, package));
@@ -496,6 +521,18 @@ impl ToolRegistry {
                     }),
                 }
             }
+            if let Some(module_id) = &module {
+                match self.owner_modules.try_write() {
+                    Ok(mut map) => {
+                        map.insert(name.clone(), module_id.clone());
+                    }
+                    Err(_) => blocking_section(|| {
+                        self.owner_modules
+                            .blocking_write()
+                            .insert(name.clone(), module_id.clone());
+                    }),
+                }
+            }
             match self.module_tool_names.try_write() {
                 Ok(mut names) => {
                     names.insert(name.clone());
@@ -518,6 +555,38 @@ impl ToolRegistry {
                 p.insert(name.to_string(), package.into());
             })
             .ok();
+    }
+
+    /// 打上「归属模块」标签（`ToolDecl.module`）：模块附带接入的 MCP 工具随这个
+    /// 模块的人格勾选生效（没有独立开关）。
+    pub fn set_owner_module(&self, name: &str, module: impl Into<String>) {
+        self.owner_modules
+            .try_write()
+            .map(|mut m| {
+                m.insert(name.to_string(), module.into());
+            })
+            .ok();
+    }
+
+    /// 工具的归属模块 id（None = 普通工具）。
+    pub fn module_of(&self, name: &str) -> Option<String> {
+        self.owner_modules
+            .try_read()
+            .ok()
+            .and_then(|m| m.get(name).cloned())
+    }
+
+    /// 归属某模块的全部工具名（同步尽力：锁竞争时返回空列表）。
+    pub fn owner_module_names(&self, module_id: &str) -> Vec<String> {
+        self.owner_modules
+            .try_read()
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, owner)| owner.as_str() == module_id)
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Package id of a tool (None = not assigned).
@@ -956,6 +1025,54 @@ impl ToolRegistry {
                 .iter()
                 .filter(|(_, p)| p.as_str() == package)
                 .map(|(n, _)| n.clone())
+                .collect();
+            for name in &names {
+                if enabled {
+                    disabled.remove(name);
+                } else {
+                    disabled.insert(name.clone());
+                }
+            }
+            drop(disabled);
+            if !names.is_empty() {
+                self.invalidate_definitions();
+            }
+            names.len()
+        })
+    }
+
+    /// 归属某模块的工具整组启停（`ToolDecl.module`）：模块附带接入的 MCP 工具
+    /// 的包标签仍是 `mcp:<server>`，所以 [`Self::set_package_enabled`] 够不着
+    /// 它们——这里按**归属模块**再扫一遍。返回受影响的工具数。
+    pub fn set_owner_module_enabled(&self, module_id: &str, enabled: bool) -> usize {
+        if let (Ok(owners), Ok(mut disabled)) =
+            (self.owner_modules.try_read(), self.disabled.try_write())
+        {
+            let names: Vec<String> = owners
+                .iter()
+                .filter(|(_, owner)| owner.as_str() == module_id)
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in &names {
+                if enabled {
+                    disabled.remove(name);
+                } else {
+                    disabled.insert(name.clone());
+                }
+            }
+            drop(disabled);
+            if !names.is_empty() {
+                self.invalidate_definitions();
+            }
+            return names.len();
+        }
+        blocking_section(|| {
+            let owners = self.owner_modules.blocking_read();
+            let mut disabled = self.disabled.blocking_write();
+            let names: Vec<String> = owners
+                .iter()
+                .filter(|(_, owner)| owner.as_str() == module_id)
+                .map(|(name, _)| name.clone())
                 .collect();
             for name in &names {
                 if enabled {
@@ -2138,5 +2255,63 @@ mod tests {
         registry.register(Arc::new(StubTool { name: "a" }));
         registry.register(Arc::new(StubTool { name: "b" }));
         assert!(registry.name_conflicts().is_empty());
+    }
+
+    /// 模块附带接入的 MCP 工具（`ModuleTool.module`）：`module_of` 可查，
+    /// 且 `set_owner_module_enabled` 按**归属模块**整组启停（包标签仍是
+    /// `mcp:<server>`，`set_package_enabled` 够不着它们）。
+    #[tokio::test]
+    async fn owner_module_is_recorded_and_toggled_by_module() {
+        let mut registry = ToolRegistry::new();
+        let report = registry.register_module_tools(vec![
+            ModuleTool::new(Arc::new(StubTool { name: "mcp__prodoc__check" }), Some("mcp:prodoc".into()))
+                .with_module(Some("echo-agent.prodoc".into())),
+            ModuleTool::new(Arc::new(StubTool { name: "prodoc_sibling" }), Some("echo-agent.prodoc".into())),
+        ]);
+        assert_eq!(report.registered.len(), 2);
+        assert_eq!(
+            registry.module_of("mcp__prodoc__check").as_deref(),
+            Some("echo-agent.prodoc")
+        );
+        assert_eq!(registry.module_of("prodoc_sibling"), None, "普通模块工具不归属");
+        assert_eq!(
+            registry.owner_module_names("echo-agent.prodoc"),
+            vec!["mcp__prodoc__check".to_string()]
+        );
+
+        // 包维度不管它：包是 mcp:prodoc，模块 id 是 echo-agent.prodoc。
+        assert_eq!(registry.set_package_enabled("echo-agent.prodoc", false), 1);
+        assert!(registry.is_enabled_now("mcp__prodoc__check"), "包门控够不着归属模块工具");
+
+        // 归属模块门控整组启停。
+        assert_eq!(registry.set_owner_module_enabled("echo-agent.prodoc", false), 1);
+        assert!(!registry.is_enabled_now("mcp__prodoc__check"));
+        assert!(!registry.is_enabled_now("prodoc_sibling"));
+        assert_eq!(registry.set_owner_module_enabled("echo-agent.prodoc", true), 1);
+        assert!(registry.is_enabled_now("mcp__prodoc__check"));
+        let defs = registry.definitions().await;
+        assert!(defs.iter().any(|d| d.name == "mcp__prodoc__check"));
+    }
+
+    /// `replace_module_tools` 重注册时同样带归属模块、并清掉上一批的归属记录。
+    #[tokio::test]
+    async fn replace_module_tools_refreshes_owner_modules() {
+        let registry = Arc::new(ToolRegistry::new());
+        let first = registry.replace_module_tools(vec![
+            ModuleTool::new(Arc::new(StubTool { name: "mcp__prodoc__check" }), Some("mcp:prodoc".into()))
+                .with_module(Some("echo-agent.prodoc".into())),
+        ]);
+        assert_eq!(first.registered.len(), 1);
+        assert_eq!(
+            registry.module_of("mcp__prodoc__check").as_deref(),
+            Some("echo-agent.prodoc")
+        );
+        // 重注册：这次这个 server 不再归属模块。
+        let second = registry.replace_module_tools(vec![ModuleTool::new(
+            Arc::new(StubTool { name: "mcp__prodoc__check" }),
+            Some("mcp:prodoc".into()),
+        )]);
+        assert_eq!(second.registered.len(), 1);
+        assert_eq!(registry.module_of("mcp__prodoc__check"), None);
     }
 }

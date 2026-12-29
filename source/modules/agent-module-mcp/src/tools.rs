@@ -181,6 +181,7 @@ mod tests {
     fn spec(name: &str) -> ServerSpec {
         ServerSpec {
             name: name.into(),
+            module: None,
             transport: crate::config::TransportKind::Stdio,
             command: Some("srv".into()),
             url: None,

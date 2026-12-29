@@ -108,16 +108,23 @@ impl ToolsCommandHandler {
     /// 清单直接来自注册表（模型可见工具的**唯一真源**；`spawn_subagent` 由
     /// 组合根注册、按包标签随 subagent 模块门控）。
     async fn emit_list(&self) {
-        let definitions = self.host.registry().full_definitions().await;
+        let registry = self.host.registry();
+        let definitions = registry.full_definitions().await;
         let mut tools: Vec<ToolInfo> = definitions
             .into_iter()
-            .map(|(definition, category, enabled, package)| ToolInfo {
-                name: definition.name,
-                description: definition.description,
-                parameters: definition.parameters.unwrap_or(serde_json::Value::Null),
-                category,
-                enabled,
-                package,
+            .map(|(definition, category, enabled, package)| {
+                // 归属模块（模块附带接入的 MCP）：面板据此折叠显示在模块名下、
+                // 不出独立开关。
+                let module = registry.module_of(&definition.name);
+                ToolInfo {
+                    name: definition.name,
+                    description: definition.description,
+                    parameters: definition.parameters.unwrap_or(serde_json::Value::Null),
+                    category,
+                    enabled,
+                    package,
+                    module,
+                }
             })
             .collect();
         tools.sort_by_key(|tool| tool.name.clone());

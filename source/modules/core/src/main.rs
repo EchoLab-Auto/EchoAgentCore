@@ -1639,6 +1639,8 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                         tool.clone() as std::sync::Arc<dyn agent_module_loop::Tool>,
                         tool.package().map(str::to_string),
                     )
+                    // 归属模块（模块附带接入的 MCP）：随模块人格勾选生效。
+                    .with_module(tool.module().map(str::to_string))
                 }));
                 for (name, package) in &registration.skipped {
                     tracing::warn!(
@@ -2900,6 +2902,7 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
                                     tool.clone() as std::sync::Arc<dyn agent_module_loop::Tool>,
                                     tool.package().map(str::to_string),
                                 )
+                                .with_module(tool.module().map(str::to_string))
                             })
                             .collect();
                         for running in supervisor.manager().all() {

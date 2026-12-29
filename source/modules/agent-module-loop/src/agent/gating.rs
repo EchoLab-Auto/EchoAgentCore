@@ -34,9 +34,20 @@ impl Agent {
         let (global_disabled_tools, global_disabled_skills) = self.global_disabled_lists().await;
 
         // 1) 工具逐名双向：白名单 ∧ 非黑名单 ∧ 非全局禁用。
+        //
+        //    例外：**归属模块**的工具（`ToolDecl.module`，模块附带接入的 MCP）
+        //    没有独立开关——只看归属模块在不在人格白名单里（`enabled_modules`）
+        //    且模块全局启用；不走工具的 `enabled_tools` / `disabled_tools`。
         for name in self.tools.names() {
-            let allowed = persona_tool_allowed(profile, &name)
-                && !global_disabled_tools.iter().any(|t| t == &name);
+            let globally_disabled = global_disabled_tools.iter().any(|t| t == &name);
+            let allowed = match self.tools.module_of(&name) {
+                Some(module_id) => {
+                    crate::modules::profile_allows_module(&profile.enabled_modules, &module_id)
+                        && self.module_globally_enabled(&module_id)
+                        && !globally_disabled
+                }
+                None => persona_tool_allowed(profile, &name) && !globally_disabled,
+            };
             self.tools.set_enabled(&name, allowed).await;
         }
 
@@ -126,6 +137,13 @@ impl Agent {
         // 包标签在**工具注册时**就打好了（组合根装配期，早于挂载），所以这里
         // 能拿到真实存在的包；由此门控不依赖挂载顺序。
         for name in self.tools.names() {
+            // 归属模块的工具（`ToolDecl.module`，模块附带接入的 MCP）：门控跟
+            // 归属模块（`enabled_modules`），**不是**包维度门控——它的包标签
+            // （`mcp:<server>`）不参与「包 id 当模块 id」那套比对，否则人格的
+            // 模块白名单非空时会被误判成「这个包对应的模块不允许」。
+            if self.tools.module_of(&name).is_some() {
+                continue;
+            }
             if let Some(package) = self.tools.package_of(&name) {
                 if !ids.contains(&package) {
                     ids.push(package);
@@ -171,14 +189,24 @@ impl Agent {
     /// 全局工具启停变化后，重新评估本 persona 的最终状态：
     /// 最终 = 全局启用 ∧ 本 persona 名单。返回工具是否存在。
     pub async fn reapply_tool_gating(&self, name: &str, globally_enabled: bool) -> bool {
-        let allowed = globally_enabled
-            && self
-                .identity
-                .capabilities
-                .lock()
-                .ok()
-                .and_then(|guard| guard.as_ref().map(|p| persona_tool_allowed(p, name)))
-                .unwrap_or(true);
+        // 归属模块的工具（模块附带接入的 MCP）：只看归属模块（见
+        // `apply_capabilities` 第 1 步）——不看逐工具名单。
+        let allowed = if globally_enabled {
+            match self.tools.module_of(name) {
+                Some(module_id) => {
+                    self.persona_allows_module(&module_id) && self.module_globally_enabled(&module_id)
+                }
+                None => self
+                    .identity
+                    .capabilities
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|p| persona_tool_allowed(p, name)))
+                    .unwrap_or(true),
+            }
+        } else {
+            false
+        };
         self.tools.set_enabled(name, allowed).await
     }
 
@@ -323,10 +351,12 @@ impl Agent {
         let changed = self.note_gating_state(module_id, enabled);
         // 工具维度：按 package 标签批量启停。
         let affected_tools = self.tools.set_package_enabled(module_id, enabled);
+        // 归属该模块的工具（模块附带接入的 MCP，包仍是 mcp:<server>）同样整组。
+        let owned_tools = self.tools.set_owner_module_enabled(module_id, enabled);
         if enabled {
             self.tighten_tools_by_lists(module_id);
         }
-        if changed && affected_tools > 0 {
+        if changed && (affected_tools > 0 || owned_tools > 0) {
             tracing::info!(
                 module = module_id,
                 enabled,
@@ -388,6 +418,10 @@ impl Agent {
     /// 本方法留着是为了**名单**语义（persona 的 tool 白/黑名单），与模块门控
     /// 是两件事。
     pub fn allows_dynamic_tool(&self, name: &str) -> bool {
+        // 归属模块的工具（模块附带接入的 MCP）：只看归属模块的勾选。
+        if let Some(module_id) = self.tools.module_of(name) {
+            return self.persona_allows_module(&module_id) && self.module_globally_enabled(&module_id);
+        }
         let guard = self
             .identity
             .capabilities

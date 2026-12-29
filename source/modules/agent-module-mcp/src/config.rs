@@ -119,6 +119,11 @@ impl TransportKind {
 pub struct ServerSpec {
     /// server 名：参与工具名（`mcp__<name>__<tool>`），必须唯一且能进工具名。
     pub name: String,
+    /// 归属模块 id（如 `echo-agent.prodoc`）：配置后，本 server 的工具**随这个
+    /// 模块的人格勾选**生效（面板不出独立开关、折叠显示在模块名下）；`None` =
+    /// 独立 MCP server（包标签 `mcp:<server>`，面板按包整组开关）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
     /// 传输方式（缺省 `stdio`）。
     #[serde(default)]
     pub transport: TransportKind,
@@ -223,6 +228,13 @@ impl ModuleConfig {
             }
             if !seen.insert(name.to_string()) {
                 return Err(format!("server 名重复：「{name}」——工具名按它分区，必须唯一"));
+            }
+            if let Some(module) = &server.module {
+                if module.trim().is_empty() {
+                    return Err(format!(
+                        "server「{name}」的 module 不能为空——不归属任何模块就删掉这个键"
+                    ));
+                }
             }
             match server.transport {
                 TransportKind::Stdio => {
@@ -358,6 +370,23 @@ mod tests {
         assert_eq!(config.startup_budget_ms, DEFAULT_STARTUP_BUDGET_MS);
         assert!(config.servers[0].enabled, "缺省启用");
         assert_eq!(config.servers[0].call_timeout_secs, DEFAULT_CALL_TIMEOUT_SECS);
+    }
+
+    /// `module`（归属模块）：配了就是「随该模块的人格勾选生效」；空串报错。
+    #[test]
+    fn owner_module_is_optional_but_must_not_be_blank() {
+        let config = ModuleConfig::parse(&json!({
+            "servers": [{"name": "prodoc", "command": "x", "module": "echo-agent.prodoc"}]
+        }))
+        .expect("归属模块合法");
+        assert_eq!(config.servers[0].module.as_deref(), Some("echo-agent.prodoc"));
+
+        let error = ModuleConfig::parse(&json!({
+            "servers": [{"name": "prodoc", "command": "x", "module": "  "}]
+        }))
+        .unwrap_err();
+        assert!(error.contains("module"), "{error}");
+        assert!(error.contains("server「prodoc」"), "{error}");
     }
 
     /// 空配置不是错误：模块挂上但一个工具都不贡献，是合法部署。

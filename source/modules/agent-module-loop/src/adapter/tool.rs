@@ -50,6 +50,11 @@ impl RemoteTool {
     pub fn package(&self) -> Option<&str> {
         self.contribution.package.as_deref()
     }
+    /// 贡献声明的归属模块 id（`ToolDecl.module`：模块附带接入的 MCP 工具随
+    /// 这个模块的人格勾选生效，没有独立开关）。
+    pub fn module(&self) -> Option<&str> {
+        self.contribution.module.as_deref()
+    }
 }
 
 /// 从参数中剥离上下文键，返回（剥离后的 payload, 上下文）。

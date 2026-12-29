@@ -53,6 +53,7 @@ Authorization = "Bearer lin_api_xxx"
 | 键 | 缺省 | 说明 |
 |---|---|---|
 | `servers[].name` | —— | 参与工具名（`mcp__<name>__<tool>`），必须唯一 |
+| `servers[].module` | —— | 归属模块 id（如 `echo-agent.prodoc`）：该 server 的工具**随这个模块的人格勾选**生效（没有独立开关，面板折叠显示在模块名下）；不写 = 独立 server，按包 `mcp:<server>` 开关 |
 | `servers[].transport` | `"stdio"` | `"stdio"` 拉起本地子进程；`"http"` 连远程 streamable HTTP 端点 |
 | `servers[].command` / `args` | —— | `stdio` 必填：怎么拉起这个 server（`http` 下写它会报错） |
 | `servers[].url` | —— | `http` 必填：端点地址（`stdio` 下写它会报错） |

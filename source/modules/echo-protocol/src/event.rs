@@ -1400,6 +1400,12 @@ pub struct ToolInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub package: Option<String>,
+    /// 归属模块 id：非 None = 该工具**随这个模块的人格勾选**生效（模块附带
+    /// 接入的 MCP server）——面板不出独立开关，折叠显示在模块名下；门控只看
+    /// `enabled_modules`（不看 `enabled_tools` / `disabled_tools`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub module: Option<String>,
 }
 
 /// One team member (frontend display).

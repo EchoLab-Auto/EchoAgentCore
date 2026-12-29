@@ -36,6 +36,7 @@ fn has_node() -> bool {
 fn spec(extra: &[&str]) -> ServerSpec {
     ServerSpec {
         name: "fake".into(),
+        module: None,
         transport: agent_module_mcp::config::TransportKind::Stdio,
         command: Some("node".into()),
         url: None,

@@ -381,6 +381,7 @@ mod tests {
     fn spec(command: &str, args: &[&str]) -> ServerSpec {
         ServerSpec {
             name: "t".into(),
+            module: None,
             transport: TransportKind::Stdio,
             command: Some(command.into()),
             url: None,
@@ -396,6 +397,7 @@ mod tests {
     fn http_spec(url: &str) -> ServerSpec {
         ServerSpec {
             name: "t".into(),
+            module: None,
             transport: TransportKind::Http,
             command: None,
             url: Some(url.into()),

@@ -109,6 +109,12 @@ pub struct ToolDecl {
     /// 所属包 id（面板按包批量勾选；`None` = 模块 id）。
     pub package: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 归属模块 id：该工具**随这个模块的人格勾选**生效（模块附带接入的 MCP
+    /// server，如 prodoc 的 MCP 工具）——面板不出独立开关，折叠显示在模块名
+    /// 下；人格门控只看归属模块（`enabled_modules`）不看 `enabled_tools` /
+    /// `disabled_tools`。`None` = 普通工具。
+    pub module: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     /// 自声明超时（秒）；宿主外圈守卫按 `max(配置, hint + 宽限)` 放宽。
     pub timeout_hint_secs: Option<u64>,
     #[serde(default)]
@@ -124,6 +130,7 @@ impl ToolDecl {
             parameters: serde_json::json!({"type": "object", "properties": {}}),
             category: default_category(),
             package: None,
+            module: None,
             timeout_hint_secs: None,
             visible_reply: false,
         }
@@ -144,6 +151,12 @@ impl ToolDecl {
     /// 自声明超时。
     pub fn with_timeout_hint(mut self, seconds: u64) -> Self {
         self.timeout_hint_secs = Some(seconds);
+        self
+    }
+
+    /// 声明归属模块（随模块的人格勾选生效，不出独立开关）。
+    pub fn with_module(mut self, module: impl Into<String>) -> Self {
+        self.module = Some(module.into());
         self
     }
 }

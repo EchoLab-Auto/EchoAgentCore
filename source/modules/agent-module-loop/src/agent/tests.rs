@@ -5299,6 +5299,81 @@ async fn workspace_module_gates_tool_and_prompt_block() {
     let _ = std::fs::remove_dir_all(&state_dir);
 }
 
+/// 模块附带接入的 MCP 工具（`ToolDecl.module`）：**随归属模块的人格勾选**生效，
+/// 没有独立开关——`enabled_tools` 白名单管不到它；模块不在 `enabled_modules`
+/// 里就不可见。
+#[tokio::test]
+async fn module_attached_mcp_tool_follows_module_checkbox_only() {
+    let mut tools = ToolRegistry::new();
+    let report = tools.register_module_tools(vec![
+        crate::ModuleTool::new(
+            Arc::new(MockTool {
+                name: "mcp__prodoc__prodoc_check",
+                result: "ok".into(),
+            }),
+            Some("mcp:prodoc".into()),
+        )
+        .with_module(Some("echo-agent.prodoc".into())),
+        crate::ModuleTool::new(
+            Arc::new(MockTool {
+                name: "echo_tool",
+                result: "ok".into(),
+            }),
+            Some("echo-agent.prodoc".into()),
+        ),
+    ]);
+    assert_eq!(report.registered.len(), 2);
+    let agent = Arc::new(Agent::new(
+        Arc::new(MockProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            reply: "ok".into(),
+        }),
+        AgentConfig::default(),
+        SkillRegistry::new(),
+        tools,
+        Arc::new(InstanceRegistry::new()),
+    ));
+    agent.set_team_id(Some("t".into()));
+
+    // 1) 人格有工具白名单（不含 mcp 工具）——但归属模块的工具只看模块门控
+    //    （enabled_modules 为空 = 不限制）→ 仍可用。
+    agent
+        .apply_capabilities(&crate::config::TeamMember {
+            enabled_tools: vec!["echo_tool".into()],
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        agent.tools.is_enabled_now("mcp__prodoc__prodoc_check"),
+        "归属模块的工具随模块勾选，工具白名单管不到它"
+    );
+    assert!(agent.tools.is_enabled_now("echo_tool"));
+
+    // 2) 取消勾选 ProDoc 文档群（模块白名单不含它）→ 工具被门控关掉。
+    agent
+        .apply_capabilities(&crate::config::TeamMember {
+            enabled_modules: vec!["echo-agent.tools.builtin".into()],
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        !agent.tools.is_enabled_now("mcp__prodoc__prodoc_check"),
+        "模块不在 enabled_modules 里 → 归属它的 MCP 工具不可见"
+    );
+
+    // 3) 重新勾上 → 回来（且与 enabled_tools 无关）。
+    agent
+        .apply_capabilities(&crate::config::TeamMember {
+            enabled_modules: vec![
+                "echo-agent.tools.builtin".into(),
+                "echo-agent.prodoc".into(),
+            ],
+            ..Default::default()
+        })
+        .await;
+    assert!(agent.tools.is_enabled_now("mcp__prodoc__prodoc_check"));
+}
+
 /// 缺 team_id 的工作区命令被拒绝（与其它会话类命令同一约定）。
 #[tokio::test]
 async fn workspace_commands_require_team_id() {
