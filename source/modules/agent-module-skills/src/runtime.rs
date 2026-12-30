@@ -325,6 +325,50 @@ mod contribution_tests {
     }
 
     #[tokio::test]
+    async fn w2_skill_denies_override_allow_and_empty_allow_resets() {
+        let names = ["allowed", "local", "global", "outside"];
+        let items = names.iter().map(|name| skill(name)).collect();
+        let rt = runtime(Host::new(vec![("owner".into(), items)]));
+        rt.reload().await.unwrap();
+        rt.apply_capabilities(
+            vec!["allowed".into(), "local".into(), "global".into()],
+            vec!["local".into()],
+            vec!["global".into()],
+        )
+        .await;
+        {
+            let registry = rt.registry.lock().await;
+            for name in names {
+                assert_eq!(registry.get(name).unwrap().metadata.enabled, name == "allowed");
+            }
+        }
+        rt.apply_capabilities(vec![], vec![], vec![]).await;
+        let registry = rt.registry.lock().await;
+        assert!(registry.all().iter().all(|s| s.metadata.enabled));
+    }
+
+    #[tokio::test]
+    async fn w2_read_error_keeps_previous_registry_and_disabled_state() {
+        let dir = std::env::temp_dir().join(format!("skills-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("SKILL.md");
+        std::fs::write(&path, "---\nname: old\ndescription: test\n---\noriginal").unwrap();
+        let rt = runtime(Arc::new(Host {
+            dir: dir.display().to_string(),
+            contributions: Mutex::new(vec![]),
+        }));
+        assert!(rt.reload().await.unwrap());
+        assert!(rt.set_enabled("old", false).await);
+        let before = rt.registry.lock().await.clone();
+        // 非 UTF-8 可稳定触发 read_to_string 错误，不依赖运行用户的权限。
+        std::fs::write(&path, [0xff]).unwrap();
+        let error = rt.reload().await.unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(error.contains(&path.display().to_string()));
+        assert_eq!(*rt.registry.lock().await, before);
+    }
+
+    #[tokio::test]
     async fn reload_registers_module_contributions() {
         let host = Host::new(vec![(
             "echo-agent.adapter.qq".into(),

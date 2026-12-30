@@ -34,6 +34,11 @@ fn parse_skill(path: &Path, text: &str) -> Result<Skill, SkillError> {
         .and_then(|n| n.to_str())
         .unwrap_or("unnamed")
         .to_string();
+    // 只诊断疑似未闭合的文件头；仍按原规则保留全文，不输出正文。
+    let trimmed = text.trim_start_matches('\u{feff}');
+    if trimmed.lines().next() == Some("---") && split_frontmatter(text).1 == trimmed {
+        tracing::warn!(path = %path.display(), "unclosed skill frontmatter; treating file as body");
+    }
     Ok(parse_parts(text, &fallback))
 }
 

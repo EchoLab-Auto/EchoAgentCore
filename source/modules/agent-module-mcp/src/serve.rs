@@ -431,6 +431,49 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn w2_owner_is_per_server_not_per_tool() {
+        // 只装内存表，不 configure、不读缓存、不启动 server。
+        let config = ModuleConfig::parse(&json!({"servers": [
+            {"name":"plain", "command":"stub"},
+            {"name":"docs", "command":"stub", "module":" echo-agent.prodoc "}
+        ]}))
+        .unwrap();
+        let mut table = ToolTable::new(config.tool_prefix.clone());
+        for spec in config.active_servers() {
+            let tools = ["read", "list"]
+                .into_iter()
+                .map(|name| {
+                    serde_json::from_value(json!({"name":name, "inputSchema":{"type":"object"}}))
+                        .unwrap()
+                })
+                .collect();
+            table.install(spec, tools);
+        }
+        let module = McpModule::new();
+        *module.config.lock().unwrap() = config;
+        *module.sink.lock().unwrap() = Some(ToolsSink::new(table, CacheBinding::new(None)));
+        let mut seen = std::collections::BTreeSet::new();
+        for contribution in module.contributions() {
+            let Contribution::Custom { name, payload, .. } = contribution else {
+                continue;
+            };
+            let decls = echo_defs::capability::decode(&payload).unwrap();
+            assert_eq!(decls.len(), 1);
+            let tool = decls[0].as_tool().unwrap();
+            let owner = match name.as_str() {
+                "mcp__plain__read" | "mcp__plain__list" => crate::MODULE_ID,
+                "mcp__docs__read" | "mcp__docs__list" => "echo-agent.prodoc",
+                _ => panic!("unexpected tool: {name}"),
+            };
+            assert_eq!(tool.name, name);
+            assert_eq!(tool.module.as_deref(), Some(owner));
+            assert_eq!(tool.package.as_deref(), Some(owner));
+            assert!(seen.insert(name));
+        }
+        assert_eq!(seen.len(), 4);
+    }
+
     /// 无配置 = 无工具 = 合法部署（模块挂着，工具表里什么都不出现）。
     ///
     /// 「什么都不贡献」只对**工具**成立：面板管理命令（`mcp.servers*`）恒在——

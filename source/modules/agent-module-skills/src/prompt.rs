@@ -247,6 +247,39 @@ mod tests {
         registry
     }
 
+    #[test]
+    fn w2_disabled_keyword_neither_inlines_nor_indexes() {
+        let mut item = skill("hidden", false, "PRIVATE BODY");
+        item.metadata.keywords.push("match-me".into());
+        let mut registry = registry_with(vec![item]);
+        for limit in [0, 1] {
+            assert!(registry.set_enabled("hidden", true));
+            let active = prompt_blocks_with(&registry, "match-me", &[], limit);
+            assert!(active.iter().any(|b| b.key == "triggered:hidden"));
+            assert!(registry.set_enabled("hidden", false));
+            let blocks = prompt_blocks_with(&registry, "match-me", &[], limit);
+            assert!(!blocks.iter().any(|b| b.kind == "triggered"));
+            assert!(!blocks.iter().any(|b| b.content.contains("hidden")
+                || b.content.contains("PRIVATE BODY")));
+        }
+    }
+
+    #[test]
+    fn w2_disabled_system_only_inlines_when_persona_explicitly_names_it() {
+        let mut item = skill("rule", true, "PERSONA RULE");
+        item.metadata.system = true;
+        let mut registry = registry_with(vec![item]);
+        assert!(registry.set_enabled("rule", false));
+        let implicit = prompt_blocks_with(&registry, "", &[], 1);
+        assert!(implicit.iter().all(|b| b.kind == "skills"));
+        let explicit = prompt_blocks_with(&registry, "", &["rule".into()], 1);
+        let mut injected = explicit.iter().filter(|b| b.kind != "skills");
+        let block = injected.next().unwrap();
+        assert_eq!(block.key, "persona:rule");
+        assert_eq!(block.content, "PERSONA RULE");
+        assert!(injected.next().is_none());
+    }
+
     /// 短技能照旧全文内联（人格/对话风格属于这一类）。
     #[test]
     fn short_skill_is_inlined_in_full() {
