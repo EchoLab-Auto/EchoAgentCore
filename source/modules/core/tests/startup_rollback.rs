@@ -41,6 +41,31 @@ while True:
 
 #[test]
 fn disabled_kernel_drains_started_module_before_returning_error() {
+    assert_rollback(
+        &format!(
+            r#"[[module]]
+id = "{}"
+kind = "builtin"
+enabled = false
+"#,
+            echo_defs::MODULE_ID
+        ),
+        None,
+        "kernel module cannot be disabled",
+    );
+}
+
+#[test]
+fn invalid_control_path_drains_started_module_after_pump_start() {
+    // 相对路径在 bind 前即失败，不创建控制 socket。
+    assert_rollback(
+        "",
+        Some("relative.sock"),
+        "ECHO_DEPLOY_CONTROL_SOCKET must be an absolute path",
+    );
+}
+
+fn assert_rollback(extra: &str, socket: Option<&str>, expected: &str) {
     let mut nonce = [0; 8];
     getrandom::getrandom(&mut nonce).unwrap();
     let path = std::env::temp_dir().join(format!("echo-rollback-{}", u64::from_ne_bytes(nonce)));
@@ -72,19 +97,19 @@ kind = "stdio"
 command = "/usr/bin/python3"
 args = ["-I", {:?}]
 
-[[module]]
-id = "{}"
-kind = "builtin"
-enabled = false
+{extra}
 "#,
             dir.join("peer.py"),
-            echo_defs::MODULE_ID
         ),
     )
     .unwrap();
     let log = dir.join("stderr");
-    let mut core = Command::new(env!("CARGO_BIN_EXE_echo-agent-core"))
-        .env_clear()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_echo-agent-core"));
+    command.env_clear();
+    if let Some(path) = socket {
+        command.env("ECHO_DEPLOY_CONTROL_SOCKET", path);
+    }
+    let mut core = command
         .env("HOME", dir)
         .env("PATH", "/usr/bin:/bin")
         .current_dir(dir)
@@ -108,12 +133,10 @@ enabled = false
         std::thread::sleep(Duration::from_millis(10));
     };
     let stderr = fs::read_to_string(log).unwrap();
-    assert!(
-        !status.success() && stderr.contains("kernel module cannot be disabled"),
-        "{stderr}"
-    );
+    assert!(!status.success() && stderr.contains(expected), "{stderr}");
     assert_eq!(
-        fs::read_to_string(dir.join("peer.trace")).unwrap_or_default(),
+        fs::read_to_string(dir.join("peer.trace"))
+            .unwrap_or_else(|e| panic!("peer trace: {e}; {stderr}")),
         "drained",
         "{stderr}"
     );

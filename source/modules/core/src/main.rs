@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 mod agent_supervisor;
+mod bootstrap;
 mod builtin_modules;
 mod config;
 mod connect_cmd;
@@ -386,28 +387,12 @@ fn epoch_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// 服务变更的一行描述（日志用；`module tree reconciled` 的 `service` 字段）。
-///
-/// 不直接 `{:?}` 整个 `Change`：日志里要一眼看出"哪个键、哪一层"，
-/// 结构体调试格式会把这两条埋在花括号里。
-fn describe_change(change: &echo_context::Change) -> String {
-    match change {
-        echo_context::Change::Provided { key, depth } => format!("+{key}@d{depth}"),
-        echo_context::Change::Disposed { key, depth } => format!("-{key}@d{depth}"),
-    }
-}
-
 async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // kill_on_drop 只是运输层兜底，不能替代协议 Drain。正常关机仍在内层
     // 人格收尾后、宿主服务释放前执行 shutdown，不在这里重复关停。
     let mut rollback = None;
     let result = run_core_inner(args, cfg, &mut rollback).await;
-    if result.is_err() {
-        if let Some(runtime) = rollback {
-            runtime.shutdown().await;
-        }
-    }
-    result
+    bootstrap::finish(result, rollback).await
 }
 
 async fn run_core_inner(
@@ -2200,89 +2185,10 @@ async fn run_core_inner(
             catalog.push(crate::builtin_modules::external_module(version, &entry));
         }
 
-        // 模块清单的来源层（面板展示「这行配置来自 modules.toml 的哪一层」）：
-        // 配置未提及的模块保持空串 = 编译内置的缺省行为。
-        //
-        // 这两处登记**必须在任何 mount 之前**（`mount` 取的是当时登记的值），
-        // 也必须排在基线生成之后——否则第一次启动读到的是还没有基线文件的
-        // 那一版树，`config_origins` 会少一层来源，要到重启才对上。
-        module_host.set_config_origins(modules_runtime::config_origins(startup.tree()));
-        // 面板安装信息（2026-12）：模块包存储区的 `install.json` → `ModuleInfo.install`。
-        // 面板「安装方式」那一行读它；没有记录的模块（内置 / 手写 modules.toml）= None。
-        module_host.set_install_info(crate::module_package::install_infos());
-        // 配置下发（2026-11）：`modules.toml` 里 `kind = "builtin"` 行的
-        // `[module.config]` 按 id 送进注册表，`mount` 时注入
-        // `MountContext.config`——内置模块因此能"改配置不改代码"，且各拿
-        // 各的那一份（不必自己去解析分层合成结果）。
-        module_host.set_configs(modules_runtime::builtin_configs(startup.tree()));
-
-        let planned = builtin_modules::startup_order(
-            &catalog,
-            modules_runtime::builtin_mount_plan(startup.tree()),
-            &replaced_by_external,
-        )?;
-        drop(startup);
-        let order = planned.order;
-        for diagnostic in planned.diagnostics {
-            warn!(%diagnostic, "builtin mount plan");
-        }
-        // 就绪等待（echo-fabric-arch v0.6）：每个模块挂载前先等它的
-        // `inject` 就绪，最多 2s。现网正常启动时依赖早已注册，第一次检查
-        // 就命中（开销 = 一次 contains）；只有在组合根装配顺序将来被打乱、
-        // 或依赖由异步任务稍后注册时，这 2s 才是真的等待而不是立刻报错。
-        // 等不到的不算失败——进 pending，依赖到了由变更订阅（见下）追平。
-        let (registered, mounted, waiting, mount_errors) = module_host
-            .mount_plan_when_ready(catalog, &order, std::time::Duration::from_secs(2))
-            .await;
-        // 等满超时仍然缺依赖 = 装配 bug（服务键改名、注册被挪到挂载之后、
-        // 或压根忘了注册）。**启动照样失败**——与 v0.5 的"缺失即启动失败"
-        // 同款守卫；区别只是先给 2s 让"稍后才注册"这种情况自愈。
-        // 运行期的短暂缺失不在这里判：那个由 `reconcile` 事后追平。
-        let mut mount_errors = mount_errors;
-        for (id, keys) in &waiting {
-            mount_errors.push(format!(
-                "module {id} still waiting for injected services {keys:?} after {:?}",
-                std::time::Duration::from_secs(2)
-            ));
-        }
-        if !mount_errors.is_empty() {
-            // 与改造前逐模块 `?` 同语义：装配失败就启动失败——带着缺失的
-            // 管理面/工具集继续跑只会让人以为"服务起来了但一片空白"。
-            return Err(anyhow::anyhow!(mount_errors.join("; ")).context("mount builtin modules"));
-        }
-        // 声明式注入的**响应端**（echo-fabric-arch v0.6）：服务表的增删
-        // 会沿父链广播 `Change`，这里把变化交给 `reconcile`——依赖到位的
-        // pending 模块自动挂上、依赖消失的自动卸下。没有这条订阅，`inject`
-        // 就只是"启动期检查一次"，而不是声明式。
-        //
-        // 重入由 `ModuleHost::reconcile` 内部的重入位挡住（挂载会再注册服务）；
-        // 订阅本身常驻进程生命周期，故意不保存 disposer（= 不撤销）。
-        {
-            let host = module_host.clone();
-            let sub = ctx.on_change(move |change| {
-                let report = host.reconcile();
-                if !report.is_noop() {
-                    info!(
-                        service = %describe_change(&change),
-                        mounted = ?report.mounted,
-                        unmounted = ?report.unmounted,
-                        "module tree reconciled after service change"
-                    );
-                }
-            });
-            std::mem::forget(sub);
-        }
-
-        // **`loop` 服务的唯一消费者**：驱动由模块 provide（见上方注释），宿主
-        // 在挂载完成后才解析它。解析失败 = 模块没装/挂载失败——**启动失败**
-        // （没有驱动的 agent 只会收消息不干活，静默比崩溃难查）。
-        loop_runner = ctx
-            .resolve::<Arc<agent_module_loop::TurnRunner>>("loop")
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "`loop` 服务未提供：agent-module-loop 未挂载或挂载失败（驱动由该模块 provide）"
-                )
-            })?;
+        let (registered, mounted) =
+            bootstrap::mount_builtins(&module_host, startup, catalog, &replaced_by_external)
+                .await?;
+        loop_runner = bootstrap::bind_loop(&module_host, &ctx)?;
 
         if let Some(runtime) = &module_runtime {
             module_host.set_subprocess_control(std::sync::Arc::new(
@@ -2965,9 +2871,7 @@ async fn run_core_inner(
     let deployment_control = match deployment_control {
         Ok(control) => control,
         Err(error) => {
-            // 管理面已可提交模块操作。先停止收命令，再由外层排空模块。
-            pump.abort();
-            let _ = pump.await;
+            bootstrap::stop_pump(pump).await;
             return Err(error);
         }
     };
