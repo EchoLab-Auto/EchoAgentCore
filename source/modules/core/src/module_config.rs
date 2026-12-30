@@ -34,9 +34,8 @@
 //!
 //! ## 生效时机
 //!
-//! `config.set` 写盘后**不重启 Core**：模块下一次握手（`RestartModule` 或它自己
-//! 重读）就能拿到新值。返回里带 `restart_required`，让调用方知道该做什么——
-//! 重启的是那个模块，不是整个进程。
+//! `config.set` 写盘后**不重启 Core**：`ReloadModules` 会重读覆盖层并按需替换
+//! 模块。`config` 服务与运行时共享运维基线，在每轮对账后一起更新。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,9 +51,7 @@ use serde_json::{json, Map, Value};
 pub fn modules_data_root() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-        })
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("echo-agent-core").join("modules")
 }
@@ -204,10 +201,22 @@ pub fn effective_config(module_id: &str, base: &Value) -> Value {
     }
 }
 
+/// 只存原始配置，不把用户覆盖写回基线，否则 `reset` 无法撤销覆盖。
+pub(crate) type ConfigBases = BTreeMap<String, Value>;
+
+#[derive(Default)]
+struct ConfigState {
+    bases: ConfigBases,
+    /// 热替换失败时，磁盘覆盖层也可能已变，旧基线叠新覆盖并不是旧实例拿到的值。
+    /// 仅对这些模块保留实际生效的配置，直到再次对账或用户明确写入 / 重置。
+    retained: BTreeMap<String, Value>,
+}
+
 /// 配置服务（`HostCall service = "config"`）。
 ///
 /// 方法契约：
-/// - `get` → `{config: {...}, overrides: {...}}`（合并结果 / 用户层原文）
+/// - `get` → `{config: {...}, overrides: {...}}`（合并结果 / 用户层原文；热替换失败时
+///   `config` 仍为旧实例的有效值，`overrides` 如实返回尚未生效的用户层）
 /// - `set {values: {...}}` → `{saved: true, restart_required: true}`
 /// - `reset` → `{cleared: true, restart_required: true}`（清空用户层 = 回到运维值）
 /// - `diagnose` → `{data_dir, overrides: [键名], secret_keys: n}`（**不含任何值**）
@@ -217,38 +226,56 @@ pub fn effective_config(module_id: &str, base: &Value) -> Value {
 /// `CallContext::caller`——调用者的模块 id 由宿主填（模块伪造不了），用它去查
 /// 各自的覆盖层。
 pub struct ModuleConfigService {
-    /// 运维基线：模块 id → `modules.toml` 里那一行的 `[module.config]`。
-    ///
-    /// 由组合根在启动前填一次；模块挂了又起也不会变（`modules.toml` 的改动
-    /// 本来就要重启 Core）。
-    bases: Arc<RwLock<BTreeMap<String, Value>>>,
+    state: RwLock<ConfigState>,
 }
 
 impl ModuleConfigService {
-    pub fn new(bases: Arc<RwLock<BTreeMap<String, Value>>>) -> Self {
-        Self { bases }
-    }
-
-    /// 便捷构造：直接给一份基线表（测试用）。
-    #[cfg(test)]
-    pub fn with_bases(entries: impl IntoIterator<Item = (String, Value)>) -> Self {
-        let mut bases = BTreeMap::new();
-        for (id, config) in entries {
-            bases.insert(id, config);
+    pub fn new(bases: ConfigBases) -> Self {
+        Self {
+            state: RwLock::new(ConfigState {
+                bases,
+                ..ConfigState::default()
+            }),
         }
-        Self::new(Arc::new(RwLock::new(bases)))
     }
 
-    fn base_of(&self, module_id: &str) -> Value {
-        self.bases
+    /// 对账结束后一次换表，缺席的 id 自然移除。只有热替换失败保留旧基线；
+    /// 启动 / 重启失败时 ModuleSet 已记下新规格，下一次会重试。
+    pub fn publish_bases(&self, mut bases: ConfigBases, retained: BTreeMap<String, Value>) {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for id in retained.keys() {
+            if let Some(old) = state.bases.remove(id) {
+                bases.insert(id.clone(), old);
+            }
+        }
+        *state = ConfigState { bases, retained };
+    }
+
+    fn config_for(&self, module_id: &str, overrides: &Map<String, Value>) -> Value {
+        let state = self
+            .state
             .read()
-            .map(|bases| {
-                bases
-                    .get(module_id)
-                    .cloned()
-                    .unwrap_or_else(|| json!({}))
-            })
-            .unwrap_or_else(|_| json!({}))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(config) = state.retained.get(module_id) {
+            return config.clone();
+        }
+        let base = state
+            .bases
+            .get(module_id)
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        merge_config(base, overrides)
+    }
+
+    fn clear_retained(&self, module_id: &str) {
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retained
+            .remove(module_id);
     }
 }
 
@@ -265,7 +292,7 @@ impl echo_module_host::AsyncHostService for ModuleConfigService {
         let overrides = read_json_object(&path)?;
         match method {
             "get" => Ok(json!({
-                "config": merge_config(self.base_of(&module_id), &overrides),
+                "config": self.config_for(&module_id, &overrides),
                 "overrides": Value::Object(overrides),
             })),
             "set" => {
@@ -284,6 +311,7 @@ impl echo_module_host::AsyncHostService for ModuleConfigService {
                     merged.insert(key.clone(), value.clone());
                 }
                 write_json_object(&path, &merged)?;
+                self.clear_retained(&module_id);
                 Ok(json!({
                     "saved": true,
                     // 生效要等模块下次握手（重启的是**这个模块**，不是 Core）。
@@ -310,6 +338,7 @@ impl echo_module_host::AsyncHostService for ModuleConfigService {
                         ))
                     }
                 }
+                self.clear_retained(&module_id);
                 Ok(json!({ "cleared": true, "restart_required": true }))
             }
             other => Err((
@@ -364,12 +393,15 @@ impl echo_module_host::AsyncHostService for ModuleSecretsService {
             }
             "set" => {
                 let key = required_key(&payload)?;
-                let value = payload.get("value").and_then(Value::as_str).ok_or_else(|| {
-                    (
-                        "invalid_payload".to_string(),
-                        "set 需要 {key, value: string}".to_string(),
-                    )
-                })?;
+                let value = payload
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        (
+                            "invalid_payload".to_string(),
+                            "set 需要 {key, value: string}".to_string(),
+                        )
+                    })?;
                 secrets.insert(key.clone(), Value::String(value.to_string()));
                 write_json_object(&path, &secrets)?;
                 // 立刻登记脱敏：「敢收凭证」的前提是它从这一刻起就不会被打印。
@@ -434,13 +466,13 @@ pub fn data_dir_env(module_id: &str) -> Option<(String, String)> {
 
 /// 把配置与凭证两个服务装进宿主服务表（**每个名字一个实例**，见上面的隔离说明）。
 pub fn services_for(
-    bases: Arc<RwLock<BTreeMap<String, Value>>>,
+    config: Arc<ModuleConfigService>,
     redactor: Option<Arc<dyn Redactor>>,
 ) -> Vec<(&'static str, Arc<dyn echo_module_host::AsyncHostService>)> {
     vec![
         (
             "config",
-            Arc::new(ModuleConfigService::new(bases)) as Arc<dyn echo_module_host::AsyncHostService>,
+            config as Arc<dyn echo_module_host::AsyncHostService>,
         ),
         (
             "secrets",
@@ -484,18 +516,16 @@ mod tests {
     async fn set_and_reset_round_trip() {
         // 模块 id 带 pid：并发跑测试不互撞，也不需要伪造数据根。
         let module_id = format!("t{}", std::process::id());
-        let service =
-            ModuleConfigService::with_bases([(module_id.clone(), json!({"address": "ws://ops"}))]);
+        let service = ModuleConfigService::new(BTreeMap::from([(
+            module_id.clone(),
+            json!({"address": "ws://ops"}),
+        )]));
         let cx = || CallContext {
             caller: module_id.clone(),
         };
 
         service
-            .call(
-                cx(),
-                "set",
-                json!({"values": {"address": "ws://user"}}),
-            )
+            .call(cx(), "set", json!({"values": {"address": "ws://user"}}))
             .await
             .expect("set");
         let got = service.call(cx(), "get", json!({})).await.expect("get");
@@ -510,12 +540,18 @@ mod tests {
         assert_eq!(got["config"]["address"], "ws://user", "之前的覆盖不该丢");
         assert_eq!(got["config"]["timeout"], 9);
 
-        let diagnosed = service.call(cx(), "diagnose", json!({})).await.expect("diagnose");
+        let diagnosed = service
+            .call(cx(), "diagnose", json!({}))
+            .await
+            .expect("diagnose");
         assert_eq!(diagnosed["overrides"], json!(["address", "timeout"]));
 
         service.call(cx(), "reset", json!({})).await.expect("reset");
         let got = service.call(cx(), "get", json!({})).await.expect("get");
-        assert_eq!(got["config"]["address"], "ws://ops", "清空覆盖 = 回到运维值");
+        assert_eq!(
+            got["config"]["address"], "ws://ops",
+            "清空覆盖 = 回到运维值"
+        );
 
         let _ = std::fs::remove_dir_all(module_data_dir(&module_id));
     }

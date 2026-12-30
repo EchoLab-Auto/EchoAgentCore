@@ -629,12 +629,12 @@ fn external_module_hot_update_is_fail_closed_and_core_restart_free() {
         "select_update_scope",
         "refusing module-only update: non-module path changed",
         "module-upgrade --binary \"$module_dir/$_module\" --timeout 30",
-        "upgrade_preserving_contributions",
+        "refresh_preserving_contributions",
         "HOT_SWAPPED",
         "core restart skipped",
     ] {
-        // upgrade_preserving_contributions 在 Rust 装配端；其它在脚本端。
-        if required == "upgrade_preserving_contributions" {
+        // refresh_preserving_contributions 在 Rust 装配端；其它在脚本端。
+        if required == "refresh_preserving_contributions" {
             let runtime = repo_root().join("source/modules/core/src/modules_runtime.rs");
             let runtime = std::fs::read_to_string(runtime).expect("read modules runtime");
             assert!(runtime.contains(required), "外部模块必须使用兼容热替换");

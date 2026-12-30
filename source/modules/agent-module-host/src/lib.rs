@@ -291,99 +291,15 @@ pub fn disabled_kernel_modules(catalog_ids: &[String], plan: &[MountStep]) -> Op
 /// 碰对了没人注意，碰错了表现为启动期多等一轮 `mount_when_ready`（每个模块
 /// 2s/计划长度），最坏情况下依赖链长时超时失败。
 ///
-/// 排序规则：
-/// - 边 = 「A 的 `requires` 里有 `k`」且「B 的 `provides` 含 `k`」→ B 先于 A；
-/// - **稳定**：无约束的模块保持传入顺序（行序仍是有意义的人工偏好）；
-/// - 打不平的环**不报错**，只进 diagnostics —— 服务依赖图允许互相持有
-///   （provider 要 `loop`、`loop` 要 `llm` 就是一对），那种情况下顺序不影响
-///   正确性：`mount_when_ready` 的第二轮会兜住。真正的装配 bug 由服务缺失
-///   报出来，比在这里猜环更准。
-///
-/// 只认**模块之间**的键：`echo-agent.host.*` 由宿主注册，不在 catalog 里，
-/// 自然不产生边。
+/// 组合根的 `requires_of` 合并硬、软依赖：有提供者就尽量先挂它，缺失时
+/// 只有硬依赖会阻塞挂载。稳定排序、重复提供者与环的诊断交给框架；
+/// [`MountStep`] 的启停标记随条目原样保留，是否挂载仍由宿主决定。
 pub fn order_by_service_dependencies(
     order: Vec<MountStep>,
     provides_of: impl Fn(&str) -> Vec<String>,
     requires_of: impl Fn(&str) -> Vec<String>,
 ) -> (Vec<MountStep>, Vec<String>) {
-    let mut diagnostics = Vec::new();
-    // 键 → 提供它的模块（同键多提供者只认第一个，其余记诊断：静默取一个会让人
-    // 以为"改了顺序就换了实现"）。
-    let mut provider_of: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    for (index, step) in order.iter().enumerate() {
-        for key in provides_of(&step.id) {
-            if let Some(previous) = provider_of.insert(key.clone(), index) {
-                diagnostics.push(format!(
-                    "service `{key}` is provided by both `{}` and `{}` (first wins)",
-                    order[previous].id, step.id
-                ));
-            }
-        }
-    }
-
-    let count = order.len();
-    let mut deps: Vec<std::collections::BTreeSet<usize>> =
-        vec![std::collections::BTreeSet::new(); count];
-    for (index, step) in order.iter().enumerate() {
-        for key in requires_of(&step.id) {
-            if let Some(&provider) = provider_of.get(&key) {
-                if provider != index {
-                    deps[index].insert(provider);
-                }
-            }
-        }
-    }
-
-    let mut indegree = vec![0usize; count];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
-    for (index, node_deps) in deps.iter().enumerate() {
-        for &dependency in node_deps {
-            indegree[index] += 1;
-            dependents[dependency].push(index);
-        }
-    }
-
-    // 就绪集合按**原位置**升序取出：这就是"稳定"的来源（同层保持人工行序）。
-    let mut ready: std::collections::BinaryHeap<std::cmp::Reverse<usize>> = (0..count)
-        .filter(|&index| indegree[index] == 0)
-        .map(std::cmp::Reverse)
-        .collect();
-    let mut sequence: Vec<usize> = Vec::with_capacity(count);
-    while let Some(std::cmp::Reverse(index)) = ready.pop() {
-        sequence.push(index);
-        for &dependent in &dependents[index] {
-            indegree[dependent] -= 1;
-            if indegree[dependent] == 0 {
-                ready.push(std::cmp::Reverse(dependent));
-            }
-        }
-    }
-
-    if sequence.len() != count {
-        // 环：剩下的按原序追加，交运行期的 mount_when_ready 兜。
-        let placed: std::collections::HashSet<usize> = sequence.iter().copied().collect();
-        let stuck: Vec<String> = (0..count)
-            .filter(|index| !placed.contains(index))
-            .map(|index| order[index].id.clone())
-            .collect();
-        diagnostics.push(format!(
-            "service dependency cycle among {:?} — keeping declaration order (runtime readiness check will settle it)",
-            stuck
-        ));
-        for index in 0..count {
-            if !placed.contains(&index) {
-                sequence.push(index);
-            }
-        }
-    }
-
-    let mut slots: Vec<Option<MountStep>> = order.into_iter().map(Some).collect();
-    let ordered = sequence
-        .into_iter()
-        .filter_map(|index| slots[index].take())
-        .collect();
-    (ordered, diagnostics)
+    echo_module::order_by_service_dependencies(order, |step| &step.id, provides_of, requires_of)
 }
 
 /// 把「内置目录顺序」与「配置给出的挂载计划」解析成**实际挂载序列**。
@@ -566,25 +482,6 @@ pub struct ModuleHost {
     install_meta: parking_lot::RwLock<
         std::collections::HashMap<String, agent_module_management::protocol::ModuleInstallInfo>,
     >,
-}
-
-/// 把外部模块**握手自述**里的服务键补进描述符。
-///
-/// 只动三件**声明**（`required_services` / `optional_services` /
-/// `provided_services`）——它们本来就是"模块自己说它要什么、给什么"，外面的
-/// 来源只有握手这一处。`pending_services`（注册表按挂载事实算）、`state` /
-/// `restarts` / `generation` / `error`（监督器的事实）都不在覆盖范围：自述说
-/// 的"我想依赖谁"不能冒充"此刻缺不缺"。
-///
-/// 抽成独立的自由函数是为了可测：真句柄要拉起子进程才存在，而这里要守的
-/// 不变量（哪些字段被覆盖、哪些不被覆盖）与进程无关。
-fn apply_claim_services(
-    d: &mut ModuleDescriptor,
-    claim: &echo_module_host::api::ModuleManifestClaim,
-) {
-    d.required_services = claim.requires.clone();
-    d.optional_services = claim.optional_requires.clone();
-    d.provided_services = claim.provides.clone();
 }
 
 /// 目录工厂：每次调用产出一批**全新**模块实例。
@@ -958,18 +855,7 @@ impl ModuleHost {
                 .find(|(id, _)| id == &step.id)
                 .map(|(_, module)| Arc::clone(module))
                 .expect("catalog membership checked above");
-            let required = module.inject().required;
-            let missing = ctx
-                .ctx
-                .as_ref()
-                .map(|cx| {
-                    required
-                        .iter()
-                        .filter(|key| !cx.contains(key))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_else(|| required.clone());
+            let missing = module.inject().missing(ctx.ctx.as_ref());
             if !missing.is_empty() {
                 // 先继续尝试其它模块：上游可能在本计划后面。等待只留给已经
                 // 尝试完一轮、但仍无法满足的依赖，避免串行挂载把上游饿死。
@@ -1391,36 +1277,25 @@ impl ModuleHost {
     /// 否则面板只能显示一行 `kind = "tool"` 的占位，作用域门控也永远按
     /// 那个占位算。没自述身份的模块（旧模块）保持合成身份，行为不变。
     pub fn set_external_modules(&self, handles: Vec<echo_module_host::ModuleHandle>) {
-        // 订阅集合先重算：清空也要清（否则卸掉模块后热路径还认为有人在听）。
-        {
-            let mut subscriptions = std::collections::HashSet::new();
-            for handle in &handles {
-                for contribution in handle.contributions() {
-                    if let echo_module_host::api::Contribution::Events(events) = contribution {
-                        subscriptions.extend(events.subscribe);
-                    }
-                }
-            }
-            *self.external_subscriptions.write() = subscriptions;
-        }
-        if handles.is_empty() {
-            *self.external.write() = Vec::new();
-            return;
-        }
+        // 来源与安装归属留给宿主；进程边界、订阅与服务可见性来自 Fabric。
+        let mut subscriptions = std::collections::HashSet::new();
+        let mut identities = Vec::new();
         for handle in &handles {
-            let Some(claim) = handle.manifest_claim() else {
-                continue;
-            };
-            let id = handle.module_id().to_string();
-            // `runtime` / `builtin` 由**宿主**填：模块不知道也不该知道自己是
-            // 被 stdio 还是 dylib 装进来的、算不算随宿主发布。
-            let manifest = echo_module::ModuleManifest::from_claim(
-                claim,
-                echo_module::ModuleRuntime::Subprocess,
-                false,
-            );
-            self.registry.set_identity_claim(id, manifest);
+            let observation = handle.observe();
+            subscriptions.extend(observation.subscriptions);
+            if let Some(claim) = observation.manifest {
+                let runtime = if observation.transport.in_process() == Some(true) {
+                    echo_module::ModuleRuntime::InProcess
+                } else {
+                    echo_module::ModuleRuntime::Subprocess
+                };
+                identities.push(echo_module::ModuleManifest::from_claim(
+                    claim, runtime, false,
+                ));
+            }
         }
+        self.registry.replace_identity_claims(identities);
+        *self.external_subscriptions.write() = subscriptions;
         tracing::info!(
             modules = ?handles.iter().map(|h| h.module_id().to_string()).collect::<Vec<_>>(),
             declared = ?handles
@@ -1575,39 +1450,28 @@ impl ModuleHost {
                     d.generation = status.generation;
                     // 运行态失败但没别的错误来源时，用它补上（面板的「失败」
                     // 徽标读 error，只有 state 没有 error 会看不出所以然）。
-                    if d.error.is_none() {
+                    if !d.builtin || d.error.is_none() {
                         d.error = status.error;
                     }
                 }
             }
         }
-        // 外部模块（`stdin`/`dylib` 子进程）的**服务键**只有握手里有。
-        //
-        // 注册表里它们的身份是**合成占位**：构造目录时还没握手，只能填 id /
-        // 命令 / 运输形态，`required_services` 与 `provided_services` 都是空。
-        // 框架的 `set_identity_claim` 只覆盖身份字段（名字 / kind / package…），
-        // 服务键那半边留在清单里——不在这里补，面板的依赖树会把每个外部模块
-        // 画成孤立节点，也不会把它们 `provides` 的键当成边的起点（消费方那条
-        // 边因此凭空消失）。
         let external = self.external.read();
         for d in &mut ds {
             let Some(handle) = external.iter().find(|h| h.module_id() == d.id) else {
                 continue;
             };
-            // 事件订阅也只有在握手里（`Contribution::Events`），注册表那边
-            // 的外部模块占位永远是空表——不补这里，面板会把"这个模块在听
-            // 哪些事件"显示成一条都没有。
-            d.subscribed_events = handle
-                .contributions()
-                .into_iter()
-                .filter_map(|contribution| match contribution {
-                    echo_module_host::api::Contribution::Events(events) => Some(events.subscribe),
-                    _ => None,
-                })
-                .flatten()
-                .collect();
-            if let Some(claim) = handle.manifest_claim() {
-                apply_claim_services(d, &claim);
+            let observed = handle.observe();
+            if let Some(local) = observed.transport.in_process() {
+                d.runtime = if local { "in_process" } else { "subprocess" }.into();
+            }
+            d.subscribed_events = observed.subscriptions;
+            if let Some(claim) = observed.manifest {
+                d.apply_services(&claim);
+            }
+            d.pending_services = observed.missing_services;
+            if !d.pending_services.is_empty() && d.state == "ready" {
+                d.state = "pending".into();
             }
         }
         ds
@@ -1710,6 +1574,11 @@ impl ModuleHost {
                 "管理面模块承载 management 通道，重启会断开 Panel；如需重载请重启 Core 服务"
                     .to_string(),
             );
+        }
+        if self.external.read().iter().any(|h| {
+            h.module_id() == id && h.transport_kind() == echo_module_host::TransportKind::Dylib
+        }) {
+            return Err(format!("{id} 为进程内动态库，请更换产物路径并重载配置"));
         }
         if self.is_external_entry(id) {
             self.upgrade_subprocess(id, std::time::Duration::from_secs(30))
@@ -2440,7 +2309,7 @@ mod tests {
             provides: vec!["ext.service".to_string()],
             ..Default::default()
         };
-        super::apply_claim_services(&mut d, &claim);
+        d.apply_services(&claim);
 
         assert_eq!(d.required_services, vec!["loop".to_string()]);
         assert_eq!(d.optional_services, vec!["nice".to_string()]);
@@ -2508,6 +2377,37 @@ mod tests {
             )
             .with_inject(echo_module::Inject::new([service])),
         )
+    }
+
+    /// 没有服务表时硬依赖全部缺失，软依赖仍不应把模块推迟到第二轮。
+    #[tokio::test]
+    async fn only_required_keys_defer_mounting_without_a_context() {
+        use echo_module::{BuiltinModule, Inject, ModuleManifest};
+        let host = ModuleHost::new();
+        let module = |id: &str, inject: Inject| -> Arc<dyn echo_module::Module> {
+            Arc::new(
+                BuiltinModule::new(ModuleManifest::builtin(id, id, "1", "tool", ""), |_| {
+                    Ok(vec![])
+                })
+                .with_inject(inject),
+            )
+        };
+        let catalog = vec![
+            module("soft", Inject::default().with_optional(["extra"])),
+            module("hard", Inject::new(["needed"]).with_optional(["extra"])),
+            module("free", Inject::default()),
+        ];
+        let plan = ["soft", "hard", "free"].map(|id| MountStep::new(id, true));
+        let (_, mounted, waiting, errors) = host
+            .mount_plan_when_ready(catalog, &plan, std::time::Duration::ZERO)
+            .await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(mounted, ["soft", "free"]);
+        assert_eq!(
+            waiting,
+            vec![("hard".to_string(), vec!["needed".to_string()])]
+        );
+        assert_eq!(host.pending_inject(), waiting);
     }
 
     /// 启动期：依赖没到 → 模块进 pending（**不算失败**），依赖到了由一个
@@ -2916,6 +2816,29 @@ mod dependency_order_tests {
         );
     }
 
+    #[test]
+    fn first_provider_wins_and_mount_flags_follow_their_steps() {
+        let consumer = MountStep::new("consumer", true);
+        let first = MountStep::new("first", false);
+        let second = MountStep::new("second", true);
+        let (ordered, diagnostics) = order_by_service_dependencies(
+            vec![consumer.clone(), first.clone(), second.clone()],
+            |id| match id {
+                "first" | "second" => vec!["shared".into()],
+                _ => vec![],
+            },
+            |id| match id {
+                "consumer" => vec!["shared".into()],
+                _ => vec![],
+            },
+        );
+        assert_eq!(ordered, [first, consumer, second]);
+        assert_eq!(
+            diagnostics,
+            ["service `shared` is provided by both `first` and `second` (first wins)"]
+        );
+    }
+
     /// 无依赖关系的模块保持传入顺序（人工行序仍然有效）。
     #[test]
     fn unrelated_modules_keep_their_order() {
@@ -2960,7 +2883,7 @@ mod dependency_order_tests {
                 _ => vec![],
             },
         );
-        assert_eq!(ordered.len(), 2, "环不该丢模块");
+        assert_eq!(ids(&ordered), ["provider", "loop"], "环中模块应保持原序");
         assert!(
             diagnostics.iter().any(|d| d.contains("cycle")),
             "环必须被记下来：{diagnostics:?}"

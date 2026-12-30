@@ -38,6 +38,7 @@ mod instance_tools;
 mod logging;
 mod module_config;
 mod module_package;
+mod module_receipt;
 mod module_tag;
 mod module_upgrade_cmd;
 mod modules_runtime;
@@ -2175,12 +2176,7 @@ async fn run_core_inner(
             .iter()
             .filter(|entry| entry.enabled_external())
         {
-            let entry = crate::builtin_modules::ExternalEntry {
-                id: entry.id.clone(),
-                name: entry.name.clone(),
-                kind: entry.kind.clone(),
-            };
-            catalog.push(crate::builtin_modules::external_module(version, &entry));
+            catalog.push(crate::builtin_modules::external_module(entry));
         }
 
         let (registered, mounted) =
@@ -2593,7 +2589,7 @@ async fn run_core_inner(
     // 热替换 / 重启）；这里负责把「宿主各处读到的旧快照」换成本次对账后的
     // 事实——门控壳、外部 handles、definitions / errors / 配置来源、面板 UI
     // 贡献、技能表、每个人格的模块工具表与门控。
-    let module_reloader: Option<agent_module_loop::process_commands::ModuleReloadFn> =
+    let module_reloader: Option<crate::module_receipt::ReconcileFn> =
         module_runtime.as_ref().map(|runtime| {
             let runtime = std::sync::Arc::clone(runtime);
             let module_host = module_host.clone();
@@ -2604,154 +2600,87 @@ async fn run_core_inner(
             let bridge = bridge.clone();
             let supervisor = supervisor.clone();
             let config_path = args.config_path();
-            let reloader: agent_module_loop::process_commands::ModuleReloadFn =
-                std::sync::Arc::new(move || {
-                    let runtime = std::sync::Arc::clone(&runtime);
-                    let module_host = module_host.clone();
-                    let module_shell_ids = module_shell_ids.clone();
-                    let panel_ui = panel_ui.clone();
-                    let panel_ui_registrar = panel_ui_registrar.clone();
-                    let external_panel_ui_keep = external_panel_ui_keep.clone();
-                    let bridge = bridge.clone();
-                    let supervisor = supervisor.clone();
-                    let config_path = config_path.clone();
-                    Box::pin(async move {
-                        let outcome = runtime.reload().await?;
-                        let entries = outcome.entries;
-                        let handles = &outcome.started.handles;
-                        let version = env!("CARGO_PKG_VERSION");
-
-                        // ① 门控壳随条目增删：删掉的摘壳（卸下 + 注销），新出现
-                        //    的补壳（注册 + 挂载；挂载会 emit module.mounted，
-                        //    门控事件桥随之重算人格可用性）。
-                        let wanted = modules_runtime::external_replaced_ids(&entries);
-                        {
-                            let mut known = module_shell_ids
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let removed: Vec<String> = known.difference(&wanted).cloned().collect();
-                            for id in removed {
-                                if let Err(error) = module_host.registry.unmount(&id) {
-                                    warn!(module = %id, %error, "ReloadModules：门控壳卸载失败，保留登记待重试");
-                                    continue;
-                                }
-                                if !module_host.registry.unregister(&id)
-                                    && module_host.registry.module(&id).is_some()
-                                {
-                                    warn!(module = %id, "ReloadModules：门控壳注销失败");
-                                    continue;
-                                }
-                                known.remove(&id);
-                            }
-                            for entry in entries.iter().filter(|entry| entry.enabled_external()) {
-                                if known.contains(&entry.id) {
-                                    continue;
-                                }
-                                let shell = crate::builtin_modules::external_module(
-                                    version,
-                                    &crate::builtin_modules::ExternalEntry {
-                                        id: entry.id.clone(),
-                                        name: entry.name.clone(),
-                                        kind: entry.kind.clone(),
-                                    },
-                                );
-                                if let Err(error) = module_host.register_and_mount(shell) {
-                                    tracing::warn!(
-                                        module = %entry.id,
-                                        %error,
-                                        "ReloadModules：门控壳挂载失败"
-                                    );
-                                } else {
-                                    known.insert(entry.id.clone());
-                                }
-                            }
-                        }
-
-                        // ② 外部模块的消费面换成本次对账后的句柄。
-                        module_host.set_external_modules(handles.clone());
-                        modules_runtime::publish_entry_metadata(
-                            &module_host,
-                            &config_path,
-                            &entries,
-                        );
-                        module_host.set_config_origins(outcome.origins);
-                        // 安装信息随存储区刷新：刚装上的出现、刚卸掉的消失。
-                        module_host.set_install_info(crate::module_package::install_infos());
-
-                        // ③ 面板 UI 贡献重算（先撤旧一批 → 再登记新的）。
-                        external_panel_ui_keep
+            let publish_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let reloader: crate::module_receipt::ReconcileFn = std::sync::Arc::new(move || {
+                let runtime = std::sync::Arc::clone(&runtime);
+                let module_host = module_host.clone();
+                let module_shell_ids = module_shell_ids.clone();
+                let panel_ui = panel_ui.clone();
+                let panel_ui_registrar = panel_ui_registrar.clone();
+                let external_panel_ui_keep = external_panel_ui_keep.clone();
+                let bridge = bridge.clone();
+                let supervisor = supervisor.clone();
+                let config_path = config_path.clone();
+                let publish_lock = publish_lock.clone();
+                Box::pin(async move {
+                    // 对账和业务发布串行，避免上一轮工具表覆盖新一轮。
+                    let _publishing = publish_lock.lock().await;
+                    let outcome = runtime.reload().await?;
+                    let entries = &outcome.view.entries;
+                    let handles = &outcome.view.started.handles;
+                    let projection_errors = crate::builtin_modules::sync_external_gates(
+                        &module_host,
+                        &mut module_shell_ids
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clear();
-                        let keeps = crate::panel_ui::register_external_contributions(
-                            &panel_ui,
-                            &panel_ui_registrar,
-                            handles,
-                        );
-                        *external_panel_ui_keep
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = keeps;
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        entries,
+                    );
 
-                        // ④ 技能表 reload：模块贡献来源读的是实时句柄
-                        //    （`ModuleSkillContributions`），重载后旧 owner 的
-                        //    技能消失、新 owner 的出现。
-                        if !bridge.send_command(
-                            agent_module_management::protocol::BackendCommand::ReloadSkills,
-                        ) {
-                            warn!("ReloadModules：技能重载命令通道已关闭");
-                        }
+                    // ② 外部模块的消费面换成本次对账后的句柄。
+                    module_host.set_external_modules(handles.clone());
+                    modules_runtime::publish_entry_metadata(&module_host, &config_path, entries);
+                    module_host.set_config_origins(outcome.origins);
+                    // 安装信息随存储区刷新：刚装上的出现、刚卸掉的消失。
+                    module_host.set_install_info(crate::module_package::install_infos());
 
-                        // ⑤ 每个人格的「模块工具」表换新 + 门控重算。
-                        let module_tools = modules_runtime::module_tools(&outcome.started);
-                        for running in supervisor.manager().all() {
-                            let registration = running
-                                .agent
-                                .tools
-                                .replace_module_tools(module_tools.clone());
-                            for (name, package) in &registration.skipped {
-                                tracing::warn!(
-                                    persona = %running.id,
-                                    tool = %name,
-                                    package = package.as_deref().unwrap_or("<unlabeled>"),
-                                    "ReloadModules：模块工具与已注册工具重名，已跳过"
-                                );
-                            }
-                            running.agent.apply_capabilities(&running.profile).await;
-                        }
+                    // ③ 面板 UI 贡献重算（先撤旧一批 → 再登记新的）。
+                    external_panel_ui_keep
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    let keeps = crate::panel_ui::register_external_contributions(
+                        &panel_ui,
+                        &panel_ui_registrar,
+                        handles,
+                    );
+                    *external_panel_ui_keep
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = keeps;
 
-                        // ⑥ 汇总成一句回执（失败明细一并带上）。
-                        let report = outcome.report;
-                        let summary = format!(
-                            "模块配置已重载：启动 {} · 停止 {} · 热替换 {} · 重启 {} · 未变 {}",
-                            report.started.len(),
-                            report.stopped.len(),
-                            report.upgraded.len(),
-                            report.restarted.len(),
-                            report.unchanged.len(),
-                        );
-                        if report.failed.is_empty() {
-                            Ok(summary)
-                        } else {
-                            let detail = report
-                                .failed
-                                .iter()
-                                .map(|failure| {
-                                    format!(
-                                        "{}（{}）: {}",
-                                        failure.module_id,
-                                        failure.action.as_str(),
-                                        failure.error
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join("；");
-                            Err(format!(
-                                "{summary} · 失败 {}：{detail}",
-                                report.failed.len()
-                            ))
+                    // ④ 技能表 reload：模块贡献来源读的是实时句柄
+                    //    （`ModuleSkillContributions`），重载后旧 owner 的
+                    //    技能消失、新 owner 的出现。
+                    if !bridge.send_command(
+                        agent_module_management::protocol::BackendCommand::ReloadSkills,
+                    ) {
+                        warn!("ReloadModules：技能重载命令通道已关闭");
+                    }
+
+                    // ⑤ 每个人格的「模块工具」表换新 + 门控重算。
+                    let module_tools = modules_runtime::module_tools(&outcome.view.started);
+                    for running in supervisor.manager().all() {
+                        let registration = running
+                            .agent
+                            .tools
+                            .replace_module_tools(module_tools.clone());
+                        for (name, package) in &registration.skipped {
+                            tracing::warn!(
+                                persona = %running.id,
+                                tool = %name,
+                                package = package.as_deref().unwrap_or("<unlabeled>"),
+                                "ReloadModules：模块工具与已注册工具重名，已跳过"
+                            );
                         }
-                    })
-                });
+                        running.agent.apply_capabilities(&running.profile).await;
+                    }
+
+                    Ok(crate::module_receipt::Receipt::capture(
+                        outcome.report,
+                        &outcome.view,
+                        projection_errors,
+                    ))
+                })
+            });
             reloader
         });
     // ── 模块包安装 / 卸载（`InstallModule` / `UninstallModule`）：包管理面 ──
@@ -2795,7 +2724,14 @@ async fn run_core_inner(
     let pump_module_admin = agent_module_loop::process_commands::ModuleAdminHost {
         emitter: pump_core.clone(),
         modules: Some(module_host.clone()),
-        reload: module_reloader,
+        reload: module_reloader.map(
+            |reload| -> agent_module_loop::process_commands::ModuleReloadFn {
+                Arc::new(move || {
+                    let reload = reload.clone();
+                    Box::pin(async move { reload().await?.global() })
+                })
+            },
+        ),
         install: module_installer,
         uninstall: module_uninstaller,
     };

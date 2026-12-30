@@ -175,7 +175,7 @@ sdk_version = "1"
 MODULE_DIR=/path/to/my-module
 echo-agent-core module-pack --crate "$MODULE_DIR" --out dist
 # 或在 Core 仓库根目录运行同一实现：
-cargo run -p echo-module-package --bin echo-module-pack -- --crate "$MODULE_DIR" --out dist
+cargo run --manifest-path source/modules/echo-module-package/Cargo.toml --bin echo-module-pack -- --crate "$MODULE_DIR" --out dist
 ```
 
 产物：`dist/<id>-<version>-<os>-<arch>.tar.gz` 与同名包目录。
@@ -190,19 +190,12 @@ cargo run -p echo-module-package --bin echo-module-pack -- --crate "$MODULE_DIR"
 
 安装落点与语义：
 
-- 包存储区：`<data>/echo-agent-core/module-store/<id>/<version>/`（与模块**数据目录**
-  `<data>/echo-agent-core/modules/<id>/` 分开——卸载只删程序，配置 / 凭证保留）；
-- `modules.toml` 里按 id 登记 / 更新 `[[module]]` 行（只改 `command` 与空 `name`，
-  用户注释与 `[module.config]` 原样保留）；
-- 带 `panel_ui` 的包把 bundle 拷到 Panel 的 `panel-extensions/<id>/index.js`；
-- 装完自动走 `ReloadModules` 的对账重载（起新模块，不重启 Core）。构建可能数分钟，
-  进度用 `ModuleInstallProgress` 事件上报；同一时刻只允许一个安装 / 卸载任务；
-- **卸载**（面板模块详情「卸载」= `UninstallModule`）：删登记行、包存储区与面板扩展，
-  再重载。内置模块（`kind = "builtin"`）拒绝卸载；只在 `modules.toml` 登记而未经
-  面板安装的条目只删行（不动磁盘其它文件）。
-- 面板模块详情会显示**安装方式**（本地文件夹 / Git 仓库 / 二进制包 / 上传的二进制包 +
-  来源详情 + 安装时间），数据来自存储区的 `install.json`（协议字段 `ModuleInfo.install`）；
-  不是经面板安装的模块（内置 / 手写 `modules.toml`）没有这条记录。
+- Fabric `echo-module-package` 校验通用清单、平台入口和摘要，安全解包，发布到不可变的 `.pkg-sha256-<目录摘要>/`。同版本重装只有完整内容一致才复用。旧版 `<version>/` 仍可读。摘要保证一致性，不证明来源可信。
+- Core 内同名适配库保留打包 CLI、`panel_ui`、`modules.toml` 编辑和归属策略。程序放在 `<data>/echo-agent-core/module-store/<id>/`，配置和凭证保留在独立的 `modules/<id>/`。安装时保留配置与启用状态。
+- `install.json` 表示落盘而非运行成功。安装后按目标模块核对入口、修订、握手和所需服务，确认后才复制面板扩展并清理旧代次。其它模块失败会出现在摘要中，不让已成功的目标陷入待恢复。停用时不拉起、不清理旧代次。若目标失败，核查待恢复标记和日志，不自动覆盖用户改动。
+- 仅面板管理且记录匹配的模块可以独立更新/卸载。卸载先删登记行，再重载，确认目标移除后才清理程序和界面。内置、随框架管理和未知来源不会被接管。
+- Fabric 按配置依赖顺序执行、反序停止；同路径普通文件以入口摘要判断变化，握手失败保留原实例。入口路径变化属于停旧起新；动态库与宿主共用进程，请切换不可变路径，不要原位改写。仅连接已有 Unix socket 时没有本地程序摘要。
+- 进程内 `Module` 类型须来自同一 Fabric 提交；外置程序按帧协议兼容。可用 v0.21.1 的 `echo-module-test-peer` 作为 `FABRIC_LEGACY_PEER`，运行 `cargo test -p echo-agent-core --bin echo-agent-core legacy_peer_same_version -- --ignored`（临时目录须可执行）。
 
 ### 同一个文件也管内置模块
 
