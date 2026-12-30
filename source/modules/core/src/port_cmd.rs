@@ -257,18 +257,24 @@ fn insert_block(lines: &mut Vec<String>, at: usize, mut block: Vec<String>) {
 }
 
 /// 设置 `<section>` 内的 `key = "<value>"`（字符串形态）。
-fn set_string_key(text: &str, section: &str, key: &str, value: &str) -> Result<String, String> {
+pub(crate) fn set_string_key(
+    text: &str,
+    section: &str,
+    key: &str,
+    value: &str,
+) -> Result<String, String> {
     if value.contains('"') || value.contains('\n') || value.contains('\r') {
         return Err("值含非法字符（引号或换行）".to_string());
     }
-    set_key_line(text, section, key, &format!("{key} = \"{value}\""))
+    set_key_line(text, section, key, &format!("\"{value}\""))
 }
 
-/// 设置 `<section>` 内的 `key = ...`（赋值行完整给出）：
+/// 设置 `<section>` 内的 `key = ...`（给出值的字面量）：
 /// - 段内已有该键：原位替换；
 /// - 段存在但键缺失：插到段尾（下一个表头之前）；
 /// - 段不存在：优先插在其子表之前 → 最近祖先段尾 → 文件尾（TOML 均合法）。
-fn set_key_line(text: &str, section: &str, key: &str, new_line: &str) -> Result<String, String> {
+fn set_key_line(text: &str, section: &str, key: &str, literal: &str) -> Result<String, String> {
+    let new_line = format!("{key} = {literal}");
     let crlf = text.contains("\r\n");
     let mut lines: Vec<String> = text
         .replace("\r\n", "\n")
@@ -279,11 +285,16 @@ fn set_key_line(text: &str, section: &str, key: &str, new_line: &str) -> Result<
     if let Some((start, end)) = locate_section(&lines, section) {
         match find_key(&lines, start + 1, end, key) {
             Some(idx) => {
-                let indent_len = lines[idx].len() - lines[idx].trim_start().len();
-                let indent = lines[idx][..indent_len].to_string();
-                lines[idx] = format!("{indent}{new_line}");
+                // 只替换值的字节区间，保留等号间距、缩进和行尾注释。
+                type Fields = std::collections::HashMap<String, toml::Spanned<toml::Value>>;
+                let fields: Fields = toml::from_str(&lines[idx])
+                    .map_err(|_| format!("无法安全替换 {section}.{key}"))?;
+                let field = fields
+                    .get(key)
+                    .ok_or_else(|| format!("未找到 {section}.{key}"))?;
+                lines[idx].replace_range(field.span(), literal);
             }
-            None => insert_block(&mut lines, end, vec![new_line.to_string()]),
+            None => insert_block(&mut lines, end, vec![new_line]),
         }
     } else {
         // 段不存在：按「子表之前 → 祖先段尾 → 文件尾」优先级落位。
@@ -294,11 +305,7 @@ fn set_key_line(text: &str, section: &str, key: &str, new_line: &str) -> Result<
                 .unwrap_or(false)
         });
         if let Some(idx) = descendant {
-            insert_block(
-                &mut lines,
-                idx,
-                vec![format!("[{section}]"), new_line.to_string()],
-            );
+            insert_block(&mut lines, idx, vec![format!("[{section}]"), new_line]);
         } else {
             // 最近祖先段（逐级剥离尾段）。
             let mut ancestor_span = None;
@@ -311,18 +318,10 @@ fn set_key_line(text: &str, section: &str, key: &str, new_line: &str) -> Result<
                 }
             }
             if let Some((_, end)) = ancestor_span {
-                insert_block(
-                    &mut lines,
-                    end,
-                    vec![format!("[{section}]"), new_line.to_string()],
-                );
+                insert_block(&mut lines, end, vec![format!("[{section}]"), new_line]);
             } else {
                 let len = lines.len();
-                insert_block(
-                    &mut lines,
-                    len,
-                    vec![format!("[{section}]"), new_line.to_string()],
-                );
+                insert_block(&mut lines, len, vec![format!("[{section}]"), new_line]);
             }
         }
     }
@@ -494,6 +493,30 @@ fn resolve_listen_display(root: &toml::Table) -> ListenDisplay {
 /// 执行修改并写回。
 fn set(config_path: &Path, target: &str, value: &str) -> Result<()> {
     let target = Target::parse(target).map_err(anyhow::Error::msg)?;
+    let result = echo_config::ConfigStore::new(config_path)
+        .edit(|path, _| plan_set(path, &target, value))?;
+    let Some((new_value_display, merged_after)) = result else {
+        println!("未变化：{} （原值）", target_label(&target));
+        return Ok(());
+    };
+    println!("已更新 {} → {}", target_label(&target), new_value_display);
+    println!("写回 {}（注释与其他段保留）", config_path.display());
+    // 合并状态按**编辑后**的配置判定（用户意图的终态）：改 management 时
+    // 若与 federation.listen 同址（或 listen 缺省跟随），联邦入站端口随
+    // 之变化——提示里要提醒对端同步（2026-10 缺省合并语义）。
+    for hint in hints(&target, &new_value_display, merged_after) {
+        println!("提示: {hint}");
+    }
+    println!("提示: 重启 echo-agent-core 生效（systemctl --user restart echo-agent-core）");
+    Ok(())
+}
+
+// 锁内读取当前 host，并按编辑后的终态计算提示；发布成功后才输出。
+fn plan_set(
+    config_path: &Path,
+    target: &Target,
+    value: &str,
+) -> Result<(Option<String>, Option<(String, bool)>)> {
     let text = crate::config::read_config_text(config_path)?;
     let root = text
         .parse::<toml::Table>()
@@ -512,7 +535,7 @@ fn set(config_path: &Path, target: &str, value: &str) -> Result<()> {
         StrValue(String),
         NoChange,
     }
-    let plan = match &target {
+    let plan = match target {
         Target::Management => {
             let current = get_str(&root, &["core", "management_address"]);
             let new = normalize_addr(value, current.unwrap_or_default(), false)
@@ -551,24 +574,23 @@ fn set(config_path: &Path, target: &str, value: &str) -> Result<()> {
     }
     let (updated, new_value_display, expect) = match plan {
         Plan::NoChange => {
-            println!("未变化：{} （原值）", target_label(&target));
-            return Ok(());
+            return Ok((None, None));
         }
         Plan::StrValue(new) => {
             let updated =
                 set_string_key(&text, &section, &key, &new).map_err(anyhow::Error::msg)?;
             let expect = Expect::Str(new.clone());
-            (updated, display_str(&new, &target), expect)
+            (updated, display_str(&new, target), expect)
         }
     };
 
     // 自检：编辑后的文本必须仍是合法 TOML，且**目标值可按正确类型复读**
     //（防止字符串/整数形态写错——那会在 Core 启动加载配置时才暴露）。
-    {
+    let merged_after = {
         let parsed: toml::Table = updated
             .parse()
             .map_err(|e| anyhow::anyhow!("内部错误：编辑后 TOML 解析失败（已放弃写入）: {e}"))?;
-        let found = match (&target, &expect) {
+        let found = match (target, &expect) {
             (Target::Management, _) => {
                 get_str(&parsed, &["core", "management_address"]).map(str::to_string)
             }
@@ -588,28 +610,9 @@ fn set(config_path: &Path, target: &str, value: &str) -> Result<()> {
                 "内部错误：编辑后目标值复读不一致（已放弃写入；found={found:?}）"
             ));
         }
-    }
-
-    // tmp + rename 原子写（与 token 子命令同约定）。
-    let tmp = config_path.with_extension("toml.port-tmp");
-    std::fs::write(&tmp, &updated).with_context(|| format!("写入 {} 失败", tmp.display()))?;
-    std::fs::rename(&tmp, config_path)
-        .with_context(|| format!("替换 {} 失败", config_path.display()))?;
-
-    println!("已更新 {} → {}", target_label(&target), new_value_display);
-    println!("写回 {}（注释与其他段保留）", config_path.display());
-    // 合并状态按**编辑后**的配置判定（用户意图的终态）：改 management 时
-    // 若与 federation.listen 同址（或 listen 缺省跟随），联邦入站端口随
-    // 之变化——提示里要提醒对端同步（2026-10 缺省合并语义）。
-    let merged_after = updated
-        .parse::<toml::Table>()
-        .map(|t| resolve_listen_display(&t).merged)
-        .unwrap_or(false);
-    for hint in hints(&target, &new_value_display, merged_after) {
-        println!("提示: {hint}");
-    }
-    println!("提示: 重启 echo-agent-core 生效（systemctl --user restart echo-agent-core）");
-    Ok(())
+        resolve_listen_display(&parsed).merged
+    };
+    Ok((Some(updated), Some((new_value_display, merged_after))))
 }
 
 fn target_label(target: &Target) -> String {
@@ -672,13 +675,27 @@ fn hints(target: &Target, value: &str, merged: bool) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn temp_path(tag: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "echo-port-cmd-test-{}-{tag}.toml",
-            std::process::id()
-        ));
-        std::fs::remove_file(&p).ok();
-        p
+    struct Sandbox(std::path::PathBuf);
+
+    impl Sandbox {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "echo-port-cmd-test-{}-{tag}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     // ── 目标解析 ──
@@ -873,8 +890,89 @@ mod tests {
     // ── 端到端（写文件 + 复读）──
 
     #[test]
+    fn cli_writers_wait_for_patch_and_read_its_result() {
+        use std::sync::{mpsc, Barrier};
+        let dir = Sandbox::new("mixed");
+        let path = dir.0.join("core.toml");
+        std::fs::write(&path, "[core]\nmanagement_address = '127.0.0.1:3132'\n").unwrap();
+        let store = echo_config::ConfigStore::new(&path);
+        let start = Barrier::new(3);
+        let (tx, rx) = mpsc::channel();
+        let token = std::thread::scope(|scope| {
+            let rotate = scope.spawn(|| {
+                start.wait();
+                let result = crate::token_cmd::ensure(&path, true);
+                tx.send(()).unwrap();
+                result.unwrap()
+            });
+            let port = scope.spawn(|| {
+                start.wait();
+                let result = set(&path, "management", "4000");
+                tx.send(()).unwrap();
+                result.unwrap();
+            });
+            store
+                .patch(|root| {
+                    start.wait();
+                    assert_eq!(
+                        rx.recv_timeout(std::time::Duration::from_millis(100)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    );
+                    root.insert("marker".into(), true.into());
+                    root["core"]["management_address"] = "10.1.2.3:3132".into();
+                    Ok(())
+                })
+                .unwrap();
+            port.join().unwrap();
+            rotate.join().unwrap()
+        });
+        let root = store.read().unwrap();
+        assert_eq!(root["marker"].as_bool(), Some(true));
+        assert_eq!(
+            root["core"]["management_address"].as_str(),
+            Some("10.1.2.3:4000")
+        );
+        assert_eq!(
+            root["core"]["management_access_token"].as_str(),
+            Some(token.as_str())
+        );
+    }
+
+    #[test]
+    fn cli_edits_preserve_layout_and_noop_skips_replace() {
+        let dir = Sandbox::new("layout");
+        let path = dir.0.join("core.toml");
+        let text = "[core] # header\r\n  management_address=\"127.0.0.1:3132\" # addr\r\nmanagement_access_token_extra = 'keep'\r\n  management_access_token = \"old#value\"  # note\r\n";
+        std::fs::write(&path, text).unwrap();
+        let token = crate::token_cmd::ensure(&path, true).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        set(&path, "management", "4000").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            text.replace("old#value", &token).replace("3132", "4000")
+        );
+        #[cfg(unix)]
+        let before = std::fs::metadata(&path).unwrap();
+        set(&path, "management", "4000").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(before.mode() & 0o777, 0o600);
+            assert_eq!(before.ino(), std::fs::metadata(&path).unwrap().ino());
+        }
+    }
+
+    #[test]
     fn set_management_end_to_end() {
-        let path = temp_path("e2e-mgmt");
+        let dir = Sandbox::new("e2e-mgmt");
+        let path = dir.0.join("core.toml");
         std::fs::write(
             &path,
             "# 配置\n[core]\nmanagement_address = \"127.0.0.1:3132\"\nmanagement_access_token = \"\"\n\n[federation]\nadvertise = \"10.0.0.5:3133\"\n",
@@ -897,12 +995,12 @@ mod tests {
         // 类型级验证：编辑后的配置能被 CoreConfig 真正加载（不只 TOML 合法）。
         let cfg = crate::config::CoreConfig::load(&path).unwrap();
         assert_eq!(cfg.core.management_address, "127.0.0.1:4000");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn set_federation_none() {
-        let path = temp_path("e2e-fed");
+        let dir = Sandbox::new("e2e-fed");
+        let path = dir.0.join("core.toml");
         std::fs::write(&path, "[federation]\n").unwrap();
         set(&path, "federation", "none").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -911,18 +1009,17 @@ mod tests {
         // 类型级验证：编辑后的配置能被 CoreConfig 真正加载。
         let cfg = crate::config::CoreConfig::load(&path).unwrap();
         assert_eq!(cfg.federation.listen, "");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn e2e_list_contains_all_defaults() {
-        let path = temp_path("e2e-list");
+        let dir = Sandbox::new("e2e-list");
+        let path = dir.0.join("core.toml");
         std::fs::write(&path, "[logging]\nlevel = \"info\"\n").unwrap();
         let root = read_root(&path).unwrap();
         assert!(get_str(&root, &["core", "management_address"]).is_none());
         // 列表函数手跑不 panic。
         list(&path).unwrap();
-        std::fs::remove_file(&path).ok();
     }
 
     /// 变更提示（`port set`）：合并态下改 management 要提醒对端联邦

@@ -15,67 +15,29 @@ use crate::config::{display_path, read_config_text};
 /// 只认 `[core]` 段里的键：同一份文件里还有 `[module.config]` 等段，
 /// 裸按行首匹配会把别处的同名键也当成它。
 pub fn read_token(text: &str) -> String {
-    let mut in_core = false;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[') {
-            in_core = trimmed == "[core]";
-            continue;
-        }
-        if !in_core {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("management_access_token") {
-            return rest
-                .trim_start_matches(['=', ' '])
-                .trim()
-                .trim_matches('"')
-                .to_string();
-        }
-    }
-    String::new()
+    text.parse::<toml::Table>()
+        .ok()
+        .and_then(|root| {
+            root.get("core")?
+                .get("management_access_token")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
 }
 
-/// 生成 32 字节随机 hex 并写回（原地替换 `[core]` 里那一行；不存在则补到段尾）。
-fn rotate(config_path: &Path, text: &str) -> Result<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).context("生成随机令牌失败")?;
-    let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let new_line = format!("management_access_token = \"{token}\"");
-    let mut out = String::with_capacity(text.len() + 96);
-    let mut replaced = false;
-    let mut in_core = false;
-    let mut appended = false;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[') {
-            if in_core && !replaced && !appended {
-                out.push_str(&new_line);
-                out.push('\n');
-                appended = true;
-            }
-            in_core = trimmed == "[core]";
-        }
-        if in_core && trimmed.starts_with("management_access_token") {
-            out.push_str(&new_line);
-            replaced = true;
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    if !replaced && !appended {
-        if !in_core {
-            out.push_str("\n[core]\n");
-        }
-        out.push_str(&new_line);
-        out.push('\n');
-    }
-    // tmp+rename 原子写（与配置写回其他路径同约定）。
-    let tmp = config_path.with_extension("toml.token-tmp");
-    std::fs::write(&tmp, &out).with_context(|| format!("写入 {} 失败", tmp.display()))?;
-    std::fs::rename(&tmp, config_path)
-        .with_context(|| format!("替换 {} 失败", display_path(config_path)))?;
+/// 与 port 共用保格式编辑器；不在锁内调用其他写入口。
+fn rotate(config_path: &Path) -> Result<String> {
+    let token = echo_config::ConfigStore::new(config_path).edit(|path, _| -> Result<_> {
+        let text = read_config_text(path)?;
+        let mut bytes = [0u8; 32];
+        getrandom::getrandom(&mut bytes).context("生成随机令牌失败")?;
+        let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let out = crate::port_cmd::set_string_key(&text, "core", "management_access_token", &token)
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(read_token(&out) == token, "令牌复读不一致（已放弃写入）");
+        Ok((Some(out), token))
+    })?;
     eprintln!(
         "# 已写回 {}——下次重启 echo-agent-core 生效",
         display_path(config_path)
@@ -87,10 +49,10 @@ fn rotate(config_path: &Path, text: &str) -> Result<String> {
 ///
 /// `token` 与 `connect` 共用这一处——两边都要"要么现有值、要么新生成的"。
 pub fn ensure(config_path: &Path, rotate_now: bool) -> Result<String> {
-    let text = read_config_text(config_path)?;
     if rotate_now {
-        return rotate(config_path, &text);
+        return rotate(config_path);
     }
+    let text = read_config_text(config_path)?;
     Ok(read_token(&text))
 }
 
@@ -153,7 +115,7 @@ management_access_token = \"right\"
         )
         .expect("write");
 
-        let token = rotate(&path, &std::fs::read_to_string(&path).expect("read")).expect("rotate");
+        let token = rotate(&path).expect("rotate");
         let written = std::fs::read_to_string(&path).expect("read back");
         assert_eq!(read_token(&written), token, "写回后应能读回同一个值");
         assert!(written.contains("model = \"m\""), "其他段必须保留");

@@ -85,6 +85,27 @@ impl ConfigStore {
         &self,
         f: impl FnOnce(&mut toml::Table) -> Result<(), String>,
     ) -> Result<(), ConfigStoreError> {
+        self.edit(|_, exists| {
+            let mut root = if exists {
+                self.read()?
+            } else {
+                toml::Table::new()
+            };
+            f(&mut root).map_err(ConfigStoreError::Write)?;
+            let updated = toml::to_string_pretty(&root)
+                .map_err(|e| ConfigStoreError::Serialize(e.to_string()))?;
+            Ok((Some(updated), ()))
+        })
+    }
+
+    /// Run a format-preserving editor under the same locks as `patch`.
+    /// Read the supplied path inside the callback (second argument: file exists).
+    /// Return replacement text or `None` to skip publication, plus the caller's
+    /// result. Never write directly or re-enter a writer for this path.
+    pub fn edit<T, E: From<ConfigStoreError>>(
+        &self,
+        f: impl FnOnce(&Path, bool) -> Result<(Option<String>, T), E>,
+    ) -> Result<T, E> {
         let _guard = self
             .inner
             .write_lock
@@ -94,23 +115,24 @@ impl ConfigStore {
         // Lock a permanent sibling, never the inode replaced by rename. Each
         // independent store/process opens its own handle; drop releases it.
         let _lock = lock_writer(path).map_err(|e| ConfigStoreError::Write(format!("lock: {e}")))?;
-        let (mut root, mode) = match fs::symlink_metadata(path) {
+        let mode = match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => {
                 #[cfg(unix)]
                 let mode = meta.permissions().mode() & 0o600;
                 #[cfg(not(unix))]
                 let mode = 0o600;
-                (self.read()?, mode)
+                Some(mode)
             }
-            Ok(_) => return Err(ConfigStoreError::Read("expected a regular file".into())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (toml::Table::new(), 0o600),
-            Err(e) => return Err(ConfigStoreError::Read(e.to_string())),
+            Ok(_) => return Err(ConfigStoreError::Read("expected a regular file".into()).into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(ConfigStoreError::Read(e.to_string()).into()),
         };
-        f(&mut root).map_err(ConfigStoreError::Write)?;
-        let updated = toml::to_string_pretty(&root)
-            .map_err(|e| ConfigStoreError::Serialize(e.to_string()))?;
-        replace(path, updated.as_bytes(), mode)
-            .map_err(|e| ConfigStoreError::Write(format!("replace {}: {e}", path.display())))
+        let (updated, result) = f(path, mode.is_some())?;
+        if let Some(text) = updated {
+            replace(path, text.as_bytes(), mode.unwrap_or(0o600))
+                .map_err(|e| ConfigStoreError::Write(format!("replace {}: {e}", path.display())))?;
+        }
+        Ok(result)
     }
 }
 
