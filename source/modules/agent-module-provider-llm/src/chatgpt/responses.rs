@@ -360,15 +360,25 @@ impl ChatGptProvider {
         let mut stream = response.bytes_stream();
         // SSE 行可能跨 chunk 切开：必须按行缓冲，不能假设一次读到的就是完整行。
         let mut buffer = String::new();
-        while let Some(next) = tokio::time::timeout(READ_IDLE_TIMEOUT, stream.next())
-            .await
-            .map_err(|_| {
+        loop {
+            // 只在握手重试循环之外取消。即使上游静默，也不等下一条 delta。
+            let read = tokio::time::timeout(READ_IDLE_TIMEOUT, stream.next());
+            let next = match tx.as_ref() {
+                Some(sender) => tokio::select! {
+                    biased;
+                    _ = sender.closed() => return Err(consumer_closed()),
+                    result = read => result,
+                },
+                None => read.await,
+            };
+            let Some(next) = next.map_err(|_| {
                 LlmError::Http(format!(
                     "read idle timeout: no bytes from upstream for {}s",
                     READ_IDLE_TIMEOUT.as_secs()
                 ))
-            })?
-        {
+            })? else {
+                break;
+            };
             let bytes = next.map_err(|error| LlmError::Http(error.to_string()))?;
             buffer.push_str(&String::from_utf8_lossy(&bytes));
             while let Some(newline) = buffer.find('\n') {
@@ -404,12 +414,17 @@ fn forward(
     accumulator: &mut ChatStreamAccumulator,
     tx: Option<&mpsc::UnboundedSender<ChatChunk>>,
     chunk: ChatChunk,
-) {
+) -> Result<(), LlmError> {
     accumulator.push(&chunk);
     if let Some(tx) = tx {
-        // 接收端关闭（`chat()` 的收集器已完成）不算错误。
-        let _ = tx.send(chunk);
+        // 读到数据后、投递前也可能关闭（包括同一包中的后续事件）。
+        tx.send(chunk).map_err(|_| consumer_closed())?;
     }
+    Ok(())
+}
+
+fn consumer_closed() -> LlmError {
+    LlmError::Api("stream consumer closed (cancelled?)".into())
 }
 
 /// 事件里的工具序号：并行调用靠它区分，缺省 0（单调用是常态）。
@@ -504,7 +519,7 @@ fn apply_event(
                         reasoning_delta: None,
                         tool_call_delta: None,
                     },
-                );
+                )?;
             }
         }
         // 推理**摘要**（reasoning summary）：Responses API 不把原始思维链
@@ -520,7 +535,7 @@ fn apply_event(
                         reasoning_delta: Some(delta.to_string()),
                         tool_call_delta: None,
                     },
-                );
+                )?;
             }
         }
         "response.output_item.added" => {
@@ -554,7 +569,7 @@ fn apply_event(
                         arguments: None,
                     }),
                 },
-            );
+            )?;
             if let Some(arguments) = non_empty(item, "arguments") {
                 fill_arguments(accumulator, index, arguments);
             }
@@ -575,7 +590,7 @@ fn apply_event(
                             arguments: Some(delta.to_string()),
                         }),
                     },
-                );
+                )?;
             }
         }
         // ── 完整值形态：上游可能一条 delta 都不发（见函数头「实测 A」）──────
@@ -1545,3 +1560,6 @@ mod tests {
 
 #[cfg(test)]
 mod retry_tests;
+
+#[cfg(test)]
+mod cancellation_tests;
