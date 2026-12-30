@@ -1161,6 +1161,17 @@ fn truncate(text: &str, max: usize) -> String {
     text.chars().take(max).collect::<String>() + "…"
 }
 
+/// 串行化 ChatGPT 令牌刷新（进程级一把）。
+///
+/// refresh_token 是**轮换**的：两次并发刷新里后到的那个拿的是一份已经作废
+/// 的 refresh_token，换不回来——用户被迫重新登录。`refresh_after_unauthorized`
+/// 此前有一把锁、`ensure_fresh_with` 却没有：本地时钟过期的路径（两个请求
+/// 同时发现 `expires_at_ms` 已过）可以并发打到 token 端点，正是上面那个事故。
+///
+/// 两处共用这一把锁，且**拿锁后重新读盘**（`load()`）：等锁期间可能已经有人
+/// 刷新成功，此时直接返回它、不再重复刷新。
+static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 取一份**可用**的令牌：必要时自动刷新并写回磁盘。
 ///
 /// 三条路径：
@@ -1179,7 +1190,15 @@ pub async fn ensure_fresh_with(explicit: Option<&str>) -> Result<ChatGptAuth, St
     if !auth.is_expired() {
         return Ok(auth);
     }
-    let fresh = refresh_with(&auth, explicit).await?;
+    let _guard = REFRESH_LOCK.lock().await;
+    // 拿锁后再读一次：等锁期间别的请求可能已经刷新并落盘。
+    let Some(current) = load()? else {
+        return Err("未登录 ChatGPT 订阅：先运行 `echo-agent-core login-chatgpt`".into());
+    };
+    if !current.is_expired() {
+        return Ok(current);
+    }
+    let fresh = refresh_with(&current, explicit).await?;
     save(&fresh)?;
     Ok(fresh)
 }
@@ -1202,7 +1221,6 @@ pub async fn refresh_after_unauthorized(
     explicit: Option<&str>,
     allow_env: bool,
 ) -> Result<ChatGptAuth, String> {
-    static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = REFRESH_LOCK.lock().await;
     let Some(current) = load()? else {
         return Err("未登录 ChatGPT 订阅：先运行 `echo-agent-core login-chatgpt`".into());

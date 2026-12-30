@@ -97,7 +97,17 @@ impl ConfigStore {
     fn write(&self, root: &toml::Table) -> Result<(), ConfigStoreError> {
         let updated =
             toml::to_string_pretty(root).map_err(|e| ConfigStoreError::Serialize(e.to_string()))?;
-        let tmp = format!("{}.tmp", self.inner.path.display());
+        // 临时文件名带 pid + 序号：Core 与 token/module CLI 是两个进程，都会写
+        // 同一份 modules.toml。固定 `{path}.tmp` 时两边会写同一个临时文件——
+        // 一方 rename 走的是另一方写了一半的内容。
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = format!(
+            "{}.tmp.{}.{}",
+            self.inner.path.display(),
+            std::process::id(),
+            seq
+        );
         std::fs::write(&tmp, &updated).map_err(|e| ConfigStoreError::Write(e.to_string()))?;
         if let Err(e) = std::fs::rename(&tmp, &self.inner.path) {
             // Don't leave a stale .tmp behind.

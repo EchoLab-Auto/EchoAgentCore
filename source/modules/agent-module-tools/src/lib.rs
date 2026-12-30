@@ -87,12 +87,13 @@ pub use websearch::WebSearchTool;
 /// `Agent` 构造之前。此前那份 kernel cell **从未被任何代码 set 过**：
 /// `node://` 远程文件/命令分流因此恒报「联邦未接线」。改成参数后，
 /// 装配期传进来的就是运行期用的。
-/// 命令护栏（**类型定义在机制层** `agent_module_shell::CommandGuard`，2026-11）。
+/// 命令护栏的类型（唯一实现在本 crate 的 [`module::core_self_stop_guard`]）。
 ///
 /// 本 crate 的 `bash`（一次性）与 `agent-module-shell` 的 `bash-exec`（会话内）
-/// 都要在执行前问同一句"这条命令能不能跑"，而两个模块互不认识（S12 零依赖）。
-/// 于是类型与默认实现（[`agent_module_shell::self_stop_guard`]）住在 shell 机制层，
-/// 两边各构造一份——一份实现，零跨模块边。
+/// 都要在执行前问同一句"这条命令能不能跑"。此前两边各抄了一份正则
+/// （`shell/session.rs` 与 `tools/module.rs`）——两份真相，漏改一处护栏就绕过。
+/// 现在 `agent-module-shell` 直接复用这里这一份（`self_stop_guard()` 是薄委托），
+/// 类型也改用本类型（`pub use` 而非另立一个同形别名）。
 pub type CommandGuard = std::sync::Arc<dyn Fn(&str) -> Result<(), ToolError> + Send + Sync>;
 
 /// 注册「核心」工具家族：计算 / 检索。

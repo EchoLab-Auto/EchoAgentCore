@@ -463,29 +463,32 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         warn!("联邦缺省合并已回退为独立监听：{reason}");
     }
 
-    // ── 明文链路的启动期可见性（2026-11 安全审计 C1）───────────────────
+    // ── 联邦链路的启动期可见性（2026-11 安全审计 C1；2026-12 对齐 TLS 现状）──
     //
-    // 本版本的联邦链路是**明文 WS**（`tokio-tungstenite` 未启用 TLS 后端），
-    // peer 令牌与全部工具调用内容在网络上可被被动嗅探。这不是能靠一行代码
-    // 修掉的问题（要引 TLS 依赖并设计证书信任），但**必须让运维看见**：
-    // 此前它只在一条模块内部注释里写着，部署完不会有任何提示。
+    // 配了 `[federation.tls]` → mTLS 链路（`connection/tls.rs`）：入站只接受
+    // TLS、出站必须 wss://，没有明文面。
+    // 没配 → 联邦链路是**明文 WS**：peer 令牌与全部工具调用内容在网络上可被
+    // 被动嗅探。这条必须让运维看见——此前它只在一条模块内部注释里写着。
     //
-    // 两条告警分治：
-    //   ① 配了 wss:// 的 peer —— 本版本永远连不上（保存时已拒绝，这里兜住
-    //      手改配置文件的老数据）；
-    //   ② 联邦监听在非回环地址 —— 明文面暴露在网络。
-    if let Some(listen) = fed_listen_effective.as_deref() {
-        let listen = listen.trim();
-        let loopback = listen.starts_with("127.")
-            || listen.starts_with("[::1]")
-            || listen.starts_with("localhost");
-        if !listen.is_empty() && !loopback {
-            warn!(
-                target: "federation",
-                %listen,
-                "联邦链路是明文 WS（未编译 TLS 后端）：同网络内可嗅探 peer 令牌与工具调用内容。\
-                 请置于 WireGuard / SSH 隧道或 TLS 反向代理之后；仅本机使用则显式 `listen = \"127.0.0.1:3133\"`"
-            );
+    // 两条告警分治（只在没有 TLS 时）：
+    //   ① 联邦监听在非回环地址 —— 明文面暴露在网络；
+    //   ② 配了 wss:// 的 peer —— 本节点没有身份证书可出示，链路连不上
+    //      （保存时已拒绝，这里兜住手改配置文件的老数据）。
+    let fed_tls = cfg.federation.tls.is_some();
+    if !fed_tls {
+        if let Some(listen) = fed_listen_effective.as_deref() {
+            let listen = listen.trim();
+            let loopback = listen.starts_with("127.")
+                || listen.starts_with("[::1]")
+                || listen.starts_with("localhost");
+            if !listen.is_empty() && !loopback {
+                warn!(
+                    target: "federation",
+                    %listen,
+                    "联邦链路是明文 WS（未配置 [federation.tls]）：同网络内可嗅探 peer 令牌与工具调用内容。\
+                     配 [federation.tls] 启用 mTLS，或置于 WireGuard / SSH 隧道之后；仅本机使用则显式 `listen = \"127.0.0.1:3133\"`"
+                );
+            }
         }
     }
     // M5（2026-11 安全审计）：`allow_queries = ["*"]` 的字面是"允许全部只读
@@ -503,14 +506,16 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             );
         }
     }
-    for (name, peer) in &cfg.federation.peers {
-        if peer.url.trim().starts_with("wss://") {
-            warn!(
-                target: "federation",
-                peer = %name, url = %peer.url,
-                "该 peer 配置为 wss:// 但本版本未编译 TLS 后端——链路永远连不上。\
-                 改用 ws://（隧道/反向代理内）或删除该 peer"
-            );
+    if !fed_tls {
+        for (name, peer) in &cfg.federation.peers {
+            if peer.url.trim().starts_with("wss://") {
+                warn!(
+                    target: "federation",
+                    peer = %name, url = %peer.url,
+                    "该 peer 配置为 wss:// 但本节点未配置 [federation.tls]（没有身份证书可出示）——链路连不上。\
+                     配置 [federation.tls] 启用 mTLS，或改用 ws://（隧道/反向代理内）"
+                );
+            }
         }
     }
 

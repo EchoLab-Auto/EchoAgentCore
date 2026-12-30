@@ -116,44 +116,30 @@ where
 
 /// 执行 shell 命令前的**命令护栏**（可选；`Err` = 拒绝执行，文本原样回给模型）。
 ///
-/// ## 为什么在机制层
+/// ## 唯一实现在 tools 模块
 ///
 /// 两个消费方（`agent-module-tools` 的 `bash`、`agent-module-shell` 的
-/// `bash-exec`）**互不认识**（模块之间零依赖，S12），但都要在真正执行前问
-/// 同一句"这条命令能不能跑"。类型与默认实现在这里，两边各构造一份——
-/// 只有一份实现，没有跨模块边。
+/// `bash-exec`）都要在真正执行前问同一句"这条命令能不能跑"。此前两边各抄
+/// 一份正则（`shell/session.rs` 与 `tools/module.rs`）——**两份只要有一份
+/// 漏改，护栏就绕过了**（安全护栏不允许有两份真相）。
+///
+/// 现在 `agent-module-shell` 本来就依赖 `agent-module-tools`（`bash-exec`
+/// 用它的 `ToolRegistry`/`Tool`），所以这里直接复用对方的那一份：
+/// 类型是同一个 `agent_module_tools::CommandGuard`，默认实现是同一个
+/// `agent_module_tools::module::core_self_stop_guard`。
 ///
 /// ## 为什么是"注入"而不是工具内置
 ///
 /// 护栏守的是**宿主自己的服务名**（例如禁止工具停掉运行中的 Core），那是
 /// 宿主身份的一部分。实现方（组合根 / 模块装配）决定用哪个守卫；未注入 =
 /// 不做该检查（工具本身仍在沙箱内）。
-pub type CommandGuard =
-    std::sync::Arc<dyn Fn(&str) -> Result<(), agent_module_tools::ToolError> + Send + Sync>;
+pub use agent_module_tools::CommandGuard;
 
 /// 拒绝会从 Core 自己的进程树里停掉 / 杀掉 Core 服务的命令。
 ///
-/// `systemctl stop` 之后没有 `start`：systemd 会终止整个服务 cgroup，包含
-/// 正在跑这条命令的 shell，于是 `stop && cp ... && start` 的后半段永远不执行。
-/// `systemctl restart` 是安全的——重启作业由 systemd 持有，即使调用方被终止。
-///
-/// 宽泛的 `pkill -f` / `killall` 同样拒绝提到 `core.toml` 或
-/// `echo-agent-core` 的模式：即使本意是打某个冒烟测试进程，`pkill -f core.toml`
-/// 也会匹配到生产 Core 的命令行（`--config .../core.toml`）。
-///
-/// 正则编译产物是**纯计算常量**，不是宿主状态：构造护栏时编译一次、move 进
-/// 闭包——零全局态（2026-10 技术债清理的结论，2026-11 随 shell 模块化搬到这里）。
+/// 见 `agent_module_tools::module::core_self_stop_guard`（唯一实现）。
 pub fn self_stop_guard() -> CommandGuard {
-    const PATTERN: &str = r#"(?im)(?:^|[;&|]\s*|(?:ba)?sh\s+-[A-Za-z]*c\b\s*['\"]?\s*)\s*(?:sudo\s+)?(?:command\s+)?(?:(?:/usr/bin/)?systemctl\b[^\n;&|]*\b(?:stop|kill)\b[^\n;&|]*\becho-agent-core(?:\.service)?\b|(?:pkill|killall)\b[^\n;&|]*(?:(?:\[e\]|e)cho-agent-core|(?:\[c\]|c)ore\.toml))"#;
-    let regex = regex::Regex::new(PATTERN).expect("self-stop regex is valid");
-    std::sync::Arc::new(move |command: &str| {
-        if regex.is_match(command) {
-            return Err(agent_module_tools::ToolError::Execution(
-                "blocked command: stopping or killing echo-agent-core from inside its own process would terminate this tool before later cleanup/start steps run. Use `systemctl --user restart echo-agent-core.service` or the managed updater `scripts/update.sh` instead.".into(),
-            ));
-        }
-        Ok(())
-    })
+    agent_module_tools::module::core_self_stop_guard()
 }
 
 /// 向会话进程组发送 SIGKILL（pgid 由 spawn 时 `process_group(0)` 确定）。
@@ -196,6 +182,12 @@ struct ShellSession {
     rx: tokio::sync::Mutex<mpsc::Receiver<OutputLine>>,
     /// 串行执行锁：一次只跑一条命令。
     exec_lock: tokio::sync::Mutex<()>,
+    /// 上一条**超时**命令的哨兵（`__E_SHELL_DONE_<sid>_<uuid>__`）。
+    ///
+    /// 超时只是"不再读"，命令还在跑：它随后的输出行与那一行哨兵仍会从
+    /// `rx` 里出来。下一次 exec 必须先把它消化掉，否则上一条命令的迟到
+    /// 输出会被算进下一次命令的结果（超时残留串味）。
+    stale_marker: std::sync::Mutex<Option<String>>,
 }
 
 impl ShellSession {
@@ -337,6 +329,7 @@ impl ShellManager {
             stdin: tokio::sync::Mutex::new(stdin),
             rx: tokio::sync::Mutex::new(rx),
             exec_lock: tokio::sync::Mutex::new(()),
+            stale_marker: std::sync::Mutex::new(None),
         });
         self.sessions
             .lock()
@@ -507,6 +500,13 @@ impl ShellManager {
         // 读取任务调度稍慢而滞后；stderr 被移出会话管道则窗口静默到期收尾），
         // 期间仍有新行到达则顺延，总宽限封顶 SENTINEL_GRACE_CAP_MS。
         let sentinel_prefix = format!("__E_SHELL_DONE_{session_id}_");
+        // 上一条**超时**命令的残留：它的输出行与哨兵还在通道里。丢弃一切
+        // 直到看见它那一行哨兵——否则上一条命令的迟到输出会被算进本次结果。
+        let mut awaiting_stale = session
+            .stale_marker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut timed_out = false;
         let mut seen_out = false;
@@ -547,6 +547,14 @@ impl ShellManager {
                     // 通道关闭：两路读取任务都已结束（进程侧管道全关）。
                     Ok(None) => break,
                     Ok(Some(line)) => {
+                        // 上一条超时命令的残留：连同未换行的尾巴一并丢弃，
+                        // 直到看见它那一行哨兵（之后才是本命令的输出）。
+                        if let Some(stale) = awaiting_stale.as_deref() {
+                            if line.text.contains(stale) {
+                                awaiting_stale = None;
+                            }
+                            continue;
+                        }
                         // 本命令 / 过期哨兵行：其前的残余文本（命令末尾未换行时
                         // 会与哨兵拼在同一行）照常收集，哨兵文本本身不进输出。
                         let mut own_sentinel = false;
@@ -615,6 +623,14 @@ impl ShellManager {
 
         if let Some(we) = write_err {
             return Err(we);
+        }
+        if timed_out {
+            // 命令可能还在跑：记住它的哨兵，下一次 exec 先把它消化掉
+            // （否则迟到输出会被算进下一条命令）。
+            *session
+                .stale_marker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(marker.clone());
         }
         // 去掉尾部哨兵行（如被读入）
         if let Some(pos) = output.rfind(&marker) {
@@ -998,6 +1014,39 @@ mod tests {
         assert!(
             !out.contains("__E_SHELL_DONE_"),
             "迟到哨兵不得外泄: {out:?}"
+        );
+        mgr.stop(&sid, &quiet_emit()).await.expect("stop");
+    }
+
+    /// 超时命令的**迟到普通输出**不得混进下一条命令的结果。
+    ///
+    /// 此前只按前缀丢掉迟到哨兵那一行——它前面的迟到输出照单全收，
+    /// 于是 `bash-exec` 的下一次调用会看到上一条命令的文字。
+    #[tokio::test]
+    async fn timeout_stale_output_does_not_leak_into_next_command() {
+        let mgr = ShellManager::new();
+        let sid = start_session(&mgr).await;
+        let (out1, _, timed_out) = mgr
+            .exec(
+                &sid,
+                "sleep 1.5; echo STALE-LEFTOVER",
+                Some(1),
+                &quiet_emit(),
+            )
+            .await
+            .expect("exec1");
+        assert!(timed_out, "sleep 1.5 在 1s 超时下应超时");
+        assert!(!out1.contains("STALE-LEFTOVER"));
+        // 超时命令在 exec2 期间才打印：必须被当作残留丢掉。
+        let (out2, _, timed_out2) = mgr
+            .exec(&sid, "echo fresh", Some(20), &quiet_emit())
+            .await
+            .expect("exec2");
+        assert!(!timed_out2);
+        assert!(out2.contains("fresh"));
+        assert!(
+            !out2.contains("STALE-LEFTOVER"),
+            "超时命令的迟到输出不得混入下一条命令: {out2:?}"
         );
         mgr.stop(&sid, &quiet_emit()).await.expect("stop");
     }
