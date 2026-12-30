@@ -8,6 +8,8 @@ mod compact;
 mod gating;
 pub(crate) mod groups;
 mod inbound;
+mod release_secret;
+mod release_submission;
 mod module_reload;
 pub mod persona_hosts;
 pub(crate) mod prompt;

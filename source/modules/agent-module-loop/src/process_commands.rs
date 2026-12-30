@@ -255,6 +255,12 @@ impl CredentialHost {
                 },
                 None => self.error("凭证库未接线（嵌入式部署无此能力）"),
             },
+            // 专用提交不走长期凭证库，也不把明文交给聊天或模块分发。
+            BackendCommand::SubmitCredential { id, values } if id == "configure-github-release" => {
+                if let Err(message) = self.emitter.submit_release_secret(values).await {
+                    self.error(message);
+                }
+            }
             BackendCommand::SubmitCredential { id, values } => match &self.admin {
                 Some(admin) => match admin.submit(id, values.clone()) {
                     Ok(target) => {

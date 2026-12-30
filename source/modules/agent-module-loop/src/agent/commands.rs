@@ -299,6 +299,11 @@ impl Agent {
                 }
             }
         }
+        // 在模块探测、面板回显和 hook 序列化之前脱敏。普通消息绝不解析配置命令。
+        let mut cmd = cmd;
+        if let BackendCommand::SendMessage { content, .. } = &mut cmd {
+            *content = self.redact_text(content);
+        }
         // ── 命令域归模块（echo-fabric-arch v0.8 的 `Contribution::Command`）──
         //
         // 在落内置 match **之前**问一次模块：有模块声明处理这条命令就交给它，

@@ -154,6 +154,7 @@ impl TurnState {
 /// 指标漏一处就是账单对不上，日志不去重就是 321 条/天。
 #[derive(Default)]
 pub(crate) struct Instrumentation {
+    pub(super) release_secrets: super::release_secret::ReleaseSecrets,
     /// 敏感信息脱敏器（组合根注入；None = 透传）。
     ///
     /// 覆盖：入站内容、工具事件与会话落盘的参数、工具结果、LLM 请求出口、
