@@ -1155,6 +1155,29 @@ fi
 #   VERSION_INFO    收尾摘要里那行版本
 # ═══════════════════════════════════════════════════════════════════════
 
+# 两个脚本都可独立运行。对暂存的程序取摘要，避免把并发换入的文件认作框架产物。
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum <"$1" | awk '{print tolower($1)}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 <"$1" | awk '{print tolower($1)}'
+    else
+        openssl dgst -sha256 <"$1" | awk '{print tolower($NF)}'
+    fi
+}
+
+# 只发布来源凭据；install.json 由 Core 核验后生成，不修改启用配置。
+write_module_origin() {
+    local origin="$1.origin" kind=$2 digest=$3 tmp
+    [[ $digest =~ ^[0-9a-f]{64}$ && ! -d "$origin" ]] || return 1
+    tmp=$(mktemp "$origin.new.XXXXXX")
+    if ! printf '%s\n%s\n' "$kind" "$digest" >"$tmp" ||
+       ! chmod 644 "$tmp" || ! mv -f "$tmp" "$origin"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
 if [[ "$INSTALL_MODE" == binary ]]; then
     # ── 前置工具（二进制模式的全部依赖）────────────────────────────────
     missing_tools=()
@@ -1177,17 +1200,6 @@ if [[ "$INSTALL_MODE" == binary ]]; then
         echo "       install them with your package manager and re-run." >&2
         exit 1
     fi
-
-    # 文件摘要：Linux 走 sha256sum，macOS 走 shasum（输出格式一致：hash + 空格 + 文件名）。
-    sha256_file() {
-        if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$1" | awk '{print $1}'
-        elif command -v shasum >/dev/null 2>&1; then
-            shasum -a 256 "$1" | awk '{print $1}'
-        else
-            openssl dgst -sha256 "$1" | awk '{print $NF}'
-        fi
-    }
 
     WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/echo-agent-install.XXXXXX")
     cleanup_work_dir() { rm -rf -- "$WORK_DIR"; }
@@ -1850,12 +1862,15 @@ unset _skill_dst _skill_name
 # 落点约定：`modules/<包名>/<二进制>`——modules.toml 的 command 直接指这里，
 # 两种安装模式同一套约定（用户手工往 modules/ 放二进制时不必区分装法）。
 install_one_module() { # <包名> <二进制路径>
-    local module_name=$1 binary=$2 module_dir module_temporary
+    local module_name=$1 binary=$2 module_dir module_temporary digest
     module_dir="$MODULES_DIR/$module_name"
     install -d -m 755 "$module_dir"
     module_temporary=$(mktemp "$module_dir/$module_name.new.XXXXXX")
     install -m 755 "$binary" "$module_temporary"
+    digest=$(sha256_file "$module_temporary") || return 1
+    [[ ! -d "$module_dir/$module_name" ]]
     mv -f "$module_temporary" "$module_dir/$module_name"
+    write_module_origin "$module_dir/$module_name" "framework_$INSTALL_MODE" "$digest"
     echo "==> Installed module binary: $module_dir/$module_name"
 }
 
@@ -1874,7 +1889,7 @@ if [[ "$INSTALL_MODE" == binary ]]; then
             # 真正的执行位由 `install -m 755` 落盘时统一给定。
             [[ -f "$binary" ]] || {
                 echo "error: module directory '$module_name' has no '$module_name' binary" >&2
-                exit 1
+                false  # 触发 ERR，连同此前已安装的模块一起回滚
             }
             install_one_module "$module_name" "$binary"
         done

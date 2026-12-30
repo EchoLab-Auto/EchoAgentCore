@@ -229,6 +229,7 @@ impl ModulePackageService {
             let result = service
                 .store
                 .install_with_claim(&pkg, install_source, |id| {
+                    service.check_owner(id, true)?;
                     service.claim_marker(id)?;
                     claimed = Some(id.to_owned());
                     Ok(())
@@ -483,6 +484,40 @@ impl ModulePackageService {
             .map(|p| p.join("panel-extensions"))
     }
 
+    // 必须早于写包、删配置和设待恢复标记；拒绝不应留下半安装状态。
+    fn check_owner(&self, id: &str, install: bool) -> Result<(), String> {
+        echo_module_package::manifest::validate_module_id(id)?;
+        let row = modules_toml::find_row(&self.modules_toml_path(), id)?;
+        let dir = self.store.module_dir(id);
+        if dir.is_symlink() {
+            return Err("安装目录为符号链接".into());
+        }
+        match self.store.read_record(id) {
+            Some(r) if r.source.framework() => {
+                Err(format!("{id} 由框架管理，请随框架更新，不能单独覆盖或卸载"))
+            }
+            Some(r)
+                if r.id == id
+                    && r.source.panel()
+                    && row.as_ref().is_none_or(|v| {
+                        v.kind == "stdio" && v.command.as_deref() == Some(&r.entry)
+                    }) =>
+            {
+                Ok(())
+            }
+            None if install
+                && row.is_none()
+                && !dir.try_exists().map_err(|e| e.to_string())?
+                && !self.modules.modules_list().iter().any(|m| m.id == id) =>
+            {
+                Ok(())
+            }
+            _ => Err(format!(
+                "{id} 没有匹配当前入口的面板安装记录，请先核对配置和安装来源"
+            )),
+        }
+    }
+
     async fn uninstall_inner(&self, id: &str) -> Result<String, String> {
         let modules_toml = self.modules_toml_path();
         if let Some(row) = modules_toml::find_row(&modules_toml, id)? {
@@ -500,6 +535,7 @@ impl ModulePackageService {
             return Err(format!("{id} 是编译进 Core 的内置模块，不能卸载"));
         }
 
+        self.check_owner(id, false)?;
         self.claim_marker(id)?;
         let pending = |e: String| {
             format!(
@@ -532,7 +568,7 @@ impl ModulePackageService {
             }
             self.store.uninstall(id).map_err(pending)?;
             self.modules
-                .set_install_info(install_infos_from(&self.store));
+                .set_install_info(refresh_infos(&self.store, &self.work_root));
             if previous.panel_ui.is_some() {
                 if let Some(ext_root) = self.panel_extensions_dir() {
                     if let Err(error) = std::fs::remove_dir_all(ext_root.join(id)) {
@@ -613,10 +649,73 @@ pub fn module_store() -> ModuleStore {
 
 /// 已安装模块的安装信息（`ModuleInfo.install` 的投影来源）：模块 id → 安装信息。
 ///
-/// 读存储区里的 `install.json`；没有记录（内置模块、手写 `modules.toml` 的条目）
-/// 不在表里——`modules_list` 那边就是 `None`。
+/// 启动及重载时核对框架安装器提供的来源凭据。没有凭据不推测历史归属。
 pub fn install_infos() -> Vec<(String, agent_module_management::protocol::ModuleInstallInfo)> {
-    install_infos_from(&module_store())
+    refresh_infos(&module_store(), &core_data_root().join("module-tmp"))
+}
+
+fn refresh_infos(
+    store: &ModuleStore,
+    work: &Path,
+) -> Vec<(String, agent_module_management::protocol::ModuleInstallInfo)> {
+    let root = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("modules")));
+    let verified = root
+        .as_deref()
+        .map(|d| sync_framework(store, work, d))
+        .unwrap_or_default();
+    install_infos_from(store)
+        .into_iter()
+        .filter(|(id, info)| match info.kind.as_str() {
+            "framework_source" | "framework_binary" => verified.contains(id),
+            _ => true,
+        })
+        .collect()
+}
+
+fn sync_framework(
+    store: &ModuleStore,
+    work: &Path,
+    root: &Path,
+) -> std::collections::HashSet<String> {
+    let mut verified = std::collections::HashSet::new();
+    if root.is_symlink() {
+        return verified;
+    }
+    let Ok(dirs) = std::fs::read_dir(root) else {
+        return verified;
+    };
+    for dir in dirs.flatten() {
+        let entry = dir.path().join(dir.file_name());
+        let Some(key) = entry
+            .file_name()
+            .and_then(|v| v.to_str())
+            .and_then(|n| n.strip_prefix("agent-module-"))
+        else {
+            continue;
+        };
+        if !entry.with_extension("origin").is_file() {
+            continue;
+        }
+        let marker = work.join(format!("pending-echo-agent.{key}"));
+        if std::fs::create_dir_all(work)
+            .and_then(|_| std::fs::create_dir(&marker))
+            .is_err()
+        {
+            continue;
+        }
+        match store.register_framework(&entry) {
+            Ok(r) => {
+                verified.insert(r.id);
+            }
+            Err(error) => tracing::warn!(%error, "框架模块登记跳过"),
+        }
+        if let Err(error) = std::fs::remove_dir(&marker) {
+            tracing::warn!(%error,"框架模块登记标记清理失败");
+        }
+    }
+    verified
 }
 
 /// 从指定存储区读安装信息（[`install_infos`] 的可测内核）。
@@ -626,6 +725,7 @@ pub fn install_infos_from(
     store
         .records()
         .into_iter()
+        .filter(|r| r.source.panel() || r.source.framework())
         .map(|record| {
             (
                 record.id.clone(),
@@ -874,6 +974,21 @@ mod tests {
         .unwrap();
         let pkg = make_package(&h.root, "echo-agent.demo", "0.2.0");
 
+        let before = std::fs::read_to_string(&modules_toml).unwrap();
+        let id = "echo-agent.demo";
+        let source = ModuleSource::Dir {
+            path: pkg.display().to_string(),
+        };
+        assert!(h.service.install_inner(&source, id).await.is_err());
+        assert!(h.service.uninstall_inner(id).await.is_err());
+        assert_eq!(std::fs::read_to_string(&modules_toml).unwrap(), before);
+        assert!(!h.service.pending_marker(id).exists());
+        let old = h
+            .service
+            .store
+            .install_package(&pkg, InstallSource::dir("old"))
+            .unwrap();
+        std::fs::write(&modules_toml, before.replace("/old", &old.entry)).unwrap();
         let service = h.service.clone();
         service
             .install(ModuleSource::Dir {
@@ -1091,6 +1206,57 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(h.service.busy.try_lock().is_ok());
         assert!(other.claim_marker(id).is_err());
+        std::fs::remove_dir_all(h.root).unwrap();
+    }
+    #[tokio::test]
+    async fn framework_receipt_lifecycle_and_ownership() {
+        let h = harness("framework");
+        let id = "echo-agent.demo";
+        let root = h.root.join("modules");
+        let dir = root.join("agent-module-demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("agent-module-demo");
+        let sync = || sync_framework(&h.service.store, &h.service.work_root, &root);
+        std::fs::write(&bin, b"one").unwrap();
+        assert!(sync().is_empty());
+        let receipt = |kind: &str| {
+            std::fs::write(
+                bin.with_extension("origin"),
+                format!(
+                    "{kind}\n{}\n",
+                    echo_module_package::store::sha256_file(&bin).unwrap()
+                ),
+            )
+            .unwrap()
+        };
+        receipt("framework_binary");
+        assert!(sync().contains(id));
+        let old = h.service.store.read_record(id).unwrap();
+        assert!(sync().contains(id));
+        assert_eq!(h.service.store.read_record(id).unwrap(), old);
+        let config = h.service.modules_toml_path();
+        modules_toml::upsert_row(&config, id, "demo", &old.entry).unwrap();
+        let before = std::fs::read(&config).unwrap();
+        assert!(h
+            .service
+            .uninstall_inner(id)
+            .await
+            .unwrap_err()
+            .contains("框架"));
+        let src = ModuleSource::Dir {
+            path: make_package(&h.root, id, "1.0.0").display().to_string(),
+        };
+        assert!(h.service.install_inner(&src, id).await.is_err());
+        assert_eq!(std::fs::read(&config).unwrap(), before);
+        assert!(!h.service.pending_marker(id).exists());
+        std::fs::write(&bin, b"two").unwrap();
+        assert!(sync().is_empty());
+        receipt("framework_source");
+        assert!(sync().contains(id));
+        let new = h.service.store.read_record(id).unwrap();
+        assert_ne!(old.sha256, new.sha256);
+        assert_eq!(new.source.kind, "framework_source");
+        assert!(h.service.store.uninstall(id).is_err());
         std::fs::remove_dir_all(h.root).unwrap();
     }
 }

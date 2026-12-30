@@ -49,6 +49,16 @@ pub struct InstallSource {
 }
 
 impl InstallSource {
+    /// 随框架发行或源码安装。
+    pub fn framework(&self) -> bool {
+        matches!(self.kind.as_str(), "framework_binary" | "framework_source")
+    }
+
+    /// 面板可独立更新与卸载。
+    pub fn panel(&self) -> bool {
+        matches!(self.kind.as_str(), "dir" | "git" | "package" | "upload")
+    }
+
     /// 本地文件夹。
     pub fn dir(path: impl Into<String>) -> Self {
         Self {
@@ -97,7 +107,7 @@ impl InstallSource {
     }
 }
 
-/// 一次安装的记录（`install.json`）——也是「这个模块归面板安装管」的凭据。
+/// 一次安装的记录（`install.json`）——面板与框架共用，归属由 source.kind 决定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallRecord {
     /// 模块 id。
@@ -121,6 +131,63 @@ pub struct InstallRecord {
     /// 安装时间（unix 秒）。
     #[serde(default)]
     pub installed_at: u64,
+}
+
+/// 仅供框架安装目录下的 agent-module-<key> 同名入口使用。
+pub fn framework_record(entry: &Path) -> Result<InstallRecord, String> {
+    let name = entry
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("入口名无效")?;
+    let key = name
+        .strip_prefix("agent-module-")
+        .filter(|k| !k.is_empty())
+        .ok_or("入口无模块键")?;
+    let id = format!("echo-agent.{key}");
+    crate::manifest::validate_module_id(&id)?;
+    let origin = entry.with_extension("origin");
+    let dir = entry.parent().ok_or("缺少模块目录")?;
+    if !entry.is_absolute()
+        || dir.file_name() != entry.file_name()
+        || dir.is_symlink()
+        || entry.is_symlink()
+        || !entry.is_file()
+        || origin.is_symlink()
+        || !origin.is_file()
+    {
+        return Err("框架入口或来源文件无效".into());
+    }
+    let meta = origin.metadata().map_err(|e| e.to_string())?;
+    if meta.len() > 128 {
+        return Err("来源记录超长".into());
+    }
+    let text = std::fs::read_to_string(origin).map_err(|e| e.to_string())?;
+    let mut lines = text.lines();
+    let detail = entry.display().to_string();
+    let source = InstallSource {
+        kind: lines.next().unwrap_or_default().into(),
+        detail: detail.clone(),
+        branch: None,
+    };
+    let sha256 = lines.next().unwrap_or_default();
+    if !source.framework() || lines.next().is_some() || sha256_file(entry)? != sha256 {
+        return Err(format!("{id} 来源或摘要不匹配"));
+    }
+    let installed_at = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    Ok(InstallRecord {
+        id,
+        name: name.into(),
+        version: format!("sha256:{sha256}"),
+        entry: detail,
+        sha256: sha256.into(),
+        panel_ui: None,
+        source,
+        installed_at,
+    })
 }
 
 /// 模块包安装存储。
@@ -167,7 +234,7 @@ impl ModuleStore {
             .filter(|entry| entry.path().is_dir())
             .filter_map(|entry| {
                 let id = entry.file_name().to_string_lossy().to_string();
-                self.read_record(&id)
+                self.read_record(&id).filter(|r| r.id == id)
             })
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -223,6 +290,13 @@ impl ModuleStore {
             ));
         }
 
+        if !source.panel()
+            || self
+                .read_record(&id)
+                .is_some_and(|r| !r.source.panel() || r.id != id)
+        {
+            return Err(format!("{id} 不归面板管理，拒绝覆盖"));
+        }
         claim(&id)?;
         let module_dir = self.module_dir(&id);
         std::fs::create_dir_all(&module_dir)
@@ -267,7 +341,39 @@ impl ModuleStore {
                 .map(|duration| duration.as_secs())
                 .unwrap_or(0),
         };
-        let record_text = serde_json::to_string_pretty(&record)
+        self.save_record(&record)?;
+        Ok(record)
+    }
+
+    /// 框架保留程序的生命周期；只登记核验后的入口，不复制程序或修改启用行。
+    pub fn register_framework(&self, entry: &Path) -> Result<InstallRecord, String> {
+        let record = framework_record(entry)?;
+        let dir = self.module_dir(&record.id);
+        if dir.is_symlink() {
+            return Err("安装目录为符号链接".into());
+        }
+        if dir.try_exists().map_err(|e| e.to_string())? {
+            let old = self
+                .read_record(&record.id)
+                .ok_or("已有目录缺少有效记录，拒绝接管")?;
+            if old.id != record.id || !old.source.framework() || old.entry != record.entry {
+                return Err(format!("{} 已由其他安装管理，拒绝接管", record.id));
+            }
+            if old == record {
+                return Ok(old);
+            }
+        } else {
+            std::fs::create_dir_all(&self.root)
+                .and_then(|_| std::fs::create_dir(&dir))
+                .map_err(|e| e.to_string())?;
+        }
+        self.save_record(&record)?;
+        Ok(record)
+    }
+
+    fn save_record(&self, record: &InstallRecord) -> Result<(), String> {
+        let module_dir = self.module_dir(&record.id);
+        let record_text = serde_json::to_string_pretty(record)
             .map_err(|error| format!("序列化安装记录失败：{error}"))?;
         let record_path = module_dir.join("install.json");
         let temporary = module_dir.join(format!(
@@ -279,7 +385,7 @@ impl ModuleStore {
             .map_err(|error| format!("写安装记录失败：{error}"))?;
         std::fs::rename(&temporary, &record_path)
             .map_err(|error| format!("替换安装记录失败：{error}"))?;
-        Ok(record)
+        Ok(())
     }
 
     /// 删除一个模块的安装目录（连同旧版本目录与 `install.json`）。
@@ -291,6 +397,12 @@ impl ModuleStore {
         let record = self.read_record(id);
         let dir = self.module_dir(id);
         if dir.exists() {
+            if !record
+                .as_ref()
+                .is_some_and(|r| r.id == id && r.source.panel())
+            {
+                return Err(format!("{id} 不归面板管理，拒绝删除"));
+            }
             std::fs::remove_dir_all(&dir)
                 .map_err(|error| format!("删除 {} 失败：{error}", dir.display()))?;
         }

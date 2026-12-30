@@ -192,11 +192,35 @@ MODULES_REPLACED=0
 ROLLBACK_BINARY=""
 ROLLBACK_UPDATER=""
 # 每个模块二进制本次的回滚副本路径（assoc array；失败时逐个还原）。
-declare -A MODULE_ROLLBACKS=()
+declare -A MODULE_ROLLBACKS=() ORIGIN_ROLLBACKS=()
+REPLACED_MODULES=()
 SELECTED_MODULES=("${MODULE_BINARIES[@]}")
 HOT_SWAPPED=()
 temporary=""
 FINALIZED=0
+
+# 两个脚本都可独立运行。对暂存的程序取摘要，避免把并发换入的文件认作框架产物。
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum <"$1" | awk '{print tolower($1)}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 <"$1" | awk '{print tolower($1)}'
+    else
+        openssl dgst -sha256 <"$1" | awk '{print tolower($NF)}'
+    fi
+}
+
+# 只发布来源凭据；install.json 由 Core 核验后生成，不修改启用配置。
+write_module_origin() {
+    local origin="$1.origin" kind=$2 digest=$3 tmp
+    [[ $digest =~ ^[0-9a-f]{64}$ && ! -d "$origin" ]] || return 1
+    tmp=$(mktemp "$origin.new.XXXXXX")
+    if ! printf '%s\n%s\n' "$kind" "$digest" >"$tmp" ||
+       ! chmod 644 "$tmp" || ! mv -f "$tmp" "$origin"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
 
 write_status() {
     local state=$1 message=$2 revision=${3:-unknown}
@@ -275,9 +299,17 @@ rollback_installation() {
     fi
     if ((MODULES_REPLACED)); then
         local _p
-        for _p in "${SELECTED_MODULES[@]}"; do
-            if [[ -n "${MODULE_ROLLBACKS[$_p]:-}" && -x "${MODULE_ROLLBACKS[$_p]}" ]]; then
+        # 只还原本次已动过的程序；原来没有的文件不能在回退后留下。
+        for _p in "${REPLACED_MODULES[@]}"; do
+            if [[ -n "${MODULE_ROLLBACKS[$_p]:-}" ]]; then
                 mv -f "${MODULE_ROLLBACKS[$_p]}" "$MODULES_DIR/$_p/$_p" || true
+            else
+                rm -f "$MODULES_DIR/$_p/$_p" || true
+            fi
+            if [[ -n "${ORIGIN_ROLLBACKS[$_p]:-}" ]]; then
+                mv -f "${ORIGIN_ROLLBACKS[$_p]}" "$MODULES_DIR/$_p/$_p.origin" || true
+            else
+                rm -f "$MODULES_DIR/$_p/$_p.origin" || true
             fi
         done
         MODULES_REPLACED=0
@@ -314,6 +346,7 @@ finalize_failure() {
     FINALIZED=1
     trap - ERR EXIT
     set +e
+    if [[ -n "$temporary" ]]; then rm -f "$temporary"; fi
     if ((BIN_REPLACED || UPDATER_REPLACED || MODULES_REPLACED)); then
         ROLLBACK_ACTIVE=1
         rollback_installation
@@ -637,19 +670,32 @@ if ((${#SELECTED_MODULES[@]} > 0)); then
             continue
         fi
         install -d -m 755 "$module_dir"
+        temporary=$(mktemp "$module_dir/$_module.new.XXXXXX")
+        install -m 755 "$module_source" "$temporary"
+        if ! module_digest=$(sha256_file "$temporary"); then
+            echo "error: cannot hash module $_module" >&2
+            false
+        fi
         module_rollback="$module_dir/$_module.rollback"
-        if [[ -x "$module_dir/$_module" ]]; then
+        [[ ! -d "$module_dir/$_module" && ! -d "$module_dir/$_module.origin" ]]
+        if [[ -f "$module_dir/$_module" ]]; then
             module_rollback_tmp=$(mktemp "${module_rollback}.new.XXXXXX")
-            install -m 755 "$module_dir/$_module" "$module_rollback_tmp"
+            cp -p "$module_dir/$_module" "$module_rollback_tmp"
             mv -f "$module_rollback_tmp" "$module_rollback"
             MODULE_ROLLBACKS["$_module"]=$module_rollback
         fi
-        module_tmp=$(mktemp "$module_dir/$_module.new.XXXXXX")
-        install -m 755 "$module_source" "$module_tmp"
-        mv -f "$module_tmp" "$module_dir/$_module"
+        if [[ -f "$module_dir/$_module.origin" ]]; then
+            origin_backup=$(mktemp "$module_dir/$_module.origin.rollback.XXXXXX")
+            cp -p "$module_dir/$_module.origin" "$origin_backup"
+            ORIGIN_ROLLBACKS["$_module"]=$origin_backup
+        fi
+        REPLACED_MODULES+=("$_module")
         MODULES_REPLACED=1
+        mv -f "$temporary" "$module_dir/$_module"
+        temporary=""
+        write_module_origin "$module_dir/$_module" framework_source "$module_digest"
     done
-    unset _module module_dir module_source module_rollback module_rollback_tmp module_tmp
+    unset _module module_dir module_source module_rollback module_rollback_tmp module_digest origin_backup
     if ((module_failed)); then
         false
     fi
@@ -662,6 +708,7 @@ if [[ "$UPDATE_SCOPE" == modules ]] && ((core_was_active)); then
         false
     fi
     for _module in "${SELECTED_MODULES[@]}"; do
+        module_dir="$MODULES_DIR/$_module"
         write_status running "hot upgrading $_module; core stays active" "$TARGET"
         "$BINARY" --config "$CORE_CONFIG" module-upgrade --binary "$module_dir/$_module" --timeout 30
         HOT_SWAPPED+=("$_module")
@@ -766,7 +813,7 @@ FINALIZED=1
 BIN_REPLACED=0
 UPDATER_REPLACED=0
 MODULES_REPLACED=0
-rm -f "$rollback" "$ROLLBACK_UPDATER" "${MODULE_ROLLBACKS[@]}" || true
+rm -f "$ROLLBACK_BINARY" "$ROLLBACK_UPDATER" "${MODULE_ROLLBACKS[@]}" "${ORIGIN_ROLLBACKS[@]}" || true
 MODULE_ROLLBACKS=()
 # 成功收尾后再修剪一次：本次的 .rollback 已删除，名额回滚给更早的备份。
 ROLLBACK_BINARY=""

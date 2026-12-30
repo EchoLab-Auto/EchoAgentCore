@@ -1637,8 +1637,17 @@ impl ModuleHost {
                 let gating = scope::scope_of_kind(&d.kind).as_str().to_string();
                 // 代码归属的仓库（「外部来源」判据：本仓 self / 仓库外 external）。
                 let repo_origin = repo_origin::of(&d.id, d.builtin).to_string();
-                // 面板安装信息（没有记录 = 非面板安装）。
-                let install = install_meta.get(&d.id).cloned();
+                // 不把框架程序的记录套给同 ID 的内置实现或另一个入口。
+                let install = install_meta
+                    .get(&d.id)
+                    .filter(|info| {
+                        !d.builtin
+                            && (!matches!(
+                                info.kind.as_str(),
+                                "framework_binary" | "framework_source"
+                            ) || d.command == info.detail)
+                    })
+                    .cloned();
                 agent_module_management::protocol::ModuleInfo {
                     id: d.id,
                     name: d.name,
