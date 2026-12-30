@@ -22,12 +22,36 @@ pub(super) async fn finish(
     result
 }
 
-// 控制入口启动失败时，先停止接收管理命令，再让外层排空模块。
+// 绑定接口没有返回值：校验读回的是同一实例（包括 trait object）。
+pub(super) fn check_binding<T: ?Sized>(
+    name: &str,
+    actual: Option<Arc<T>>,
+    expected: &Arc<T>,
+) -> Result<()> {
+    anyhow::ensure!(
+        actual.is_some_and(|value| Arc::ptr_eq(&value, expected)),
+        "required binding failed: {name}"
+    );
+    Ok(())
+}
+
+pub(super) async fn stop_workers(workers: &mut tokio::task::JoinSet<()>) {
+    workers.abort_all();
+    while let Some(result) = workers.join_next().await {
+        if let Err(error) = result {
+            if !error.is_cancelled() {
+                warn!(%error, "background worker failed");
+            }
+        }
+    }
+}
+
+// 正常退出与控制入口启动失败都要等命令泵释放所持资源。
 pub(super) async fn stop_pump(pump: tokio::task::JoinHandle<()>) {
     pump.abort();
     if let Err(error) = pump.await {
         if !error.is_cancelled() {
-            warn!(%error, "command pump failed during startup rollback");
+            warn!(%error, "command pump failed");
         }
     }
 }
@@ -139,6 +163,33 @@ mod tests {
             format!("{err:#}"),
             r#"mount builtin modules: failed; module a still waiting for injected services ["svc"] after 2s; module b still waiting for injected services ["other"] after 2s"#
         );
+    }
+
+    #[test]
+    fn required_binding_rejects_missing_or_different_instance() {
+        let expected = Arc::new(42);
+        check_binding("registry", Some(expected.clone()), &expected).unwrap();
+        for actual in [None, Some(Arc::new(42))] {
+            let err = check_binding("registry", actual, &expected).unwrap_err();
+            assert!(err.to_string().contains("registry"));
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_failure_does_not_skip_other_workers_before_drain() {
+        let mut workers = tokio::task::JoinSet::new();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        workers.spawn(async move {
+            let _guard = tx;
+            std::future::pending::<()>().await;
+        });
+        let failed = workers.spawn(async { panic!("mock worker failure") });
+        while !failed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        stop_workers(&mut workers).await;
+        assert!(workers.is_empty());
+        assert!(rx.await.is_err());
     }
 
     #[tokio::test]

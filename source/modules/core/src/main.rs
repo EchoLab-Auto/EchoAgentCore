@@ -391,7 +391,10 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
     // kill_on_drop 只是运输层兜底，不能替代协议 Drain。正常关机仍在内层
     // 人格收尾后、宿主服务释放前执行 shutdown，不在这里重复关停。
     let mut rollback = None;
-    let result = run_core_inner(args, cfg, &mut rollback).await;
+    let mut workers = tokio::task::JoinSet::new();
+    let result = run_core_inner(args, cfg, &mut rollback, &mut workers).await;
+    // 失败时也要等常驻任务退出，再走协议 Drain。正常路径已在宿主释放前收完。
+    bootstrap::stop_workers(&mut workers).await;
     bootstrap::finish(result, rollback).await
 }
 
@@ -399,6 +402,7 @@ async fn run_core_inner(
     args: Args,
     cfg: CoreConfig,
     rollback: &mut Option<Arc<modules_runtime::ModuleRuntime>>,
+    workers: &mut tokio::task::JoinSet<()>,
 ) -> Result<()> {
     let log_reload = init_tracing(&cfg.logging)?;
     // 级别热更新（2026-10 日志治理）：`SIGHUP` 重读 `[logging].level`，
@@ -526,11 +530,6 @@ async fn run_core_inner(
     // `0.0.0.0:3133`，见 plan_federation_listen；显式 `listen = ""` 才
     // 退回纯连出）；无 peer 则不连出、且 accept 侧靠 per-peer token 认证
     // 不放行任何已知链路；联邦管理面永远可用。
-    // 进程级事件出口的延迟槽位：联邦命令处理器在装配期就要绑好（端口集合
-    // 是值，构造后不再改），而 bridge 与 `event_sink` 在更后面才建立。
-    // 一次写、多次读。
-    let federation_emit_slot: std::sync::Arc<std::sync::OnceLock<agent_module_loop::EventSink>> =
-        std::sync::Arc::new(std::sync::OnceLock::new());
     // Shell 子系统句柄（技债清理：替代两个进程级锚点）。工具注册与 agent
     // 构造都早于 ShellManager 本体，所以先建空槽、就绪后再 bind。
     let shell_handle = agent_module_loop::shell::ShellHandle::new();
@@ -538,12 +537,6 @@ async fn run_core_inner(
     // bind」——`make_agent` 要往工具表里塞端口时 `AgentManager` 还没建。
     let agent_admin_handle =
         std::sync::Arc::new(agent_module_loop::agent_admin::AgentAdminHandle::new());
-    // manager 弱引用槽（技债清理：替代 `global_manager` 进程级锚点）。
-    // rt 随后被解构进路由泵，而 manager 更晚就绪——外层留同一份 Arc，
-    // 延迟写入即可；rt 内部读的是同一个槽。
-    let agent_manager_slot: std::sync::Arc<
-        std::sync::RwLock<std::sync::Weak<agent_module_loop::agent_manager::AgentManager>>,
-    > = Default::default();
     let federation = {
         let peers = cfg
             .federation
@@ -1280,8 +1273,6 @@ async fn run_core_inner(
             let _ = tx.send(event);
         })
     };
-    // 联邦命令处理器的出口（装配期已绑好槽位，这里交付实体）。
-    let _ = federation_emit_slot.set(event_sink.clone());
 
     // 进程级模块宿主（去主 P1）：所有人格共享同一实例，模块注册/挂载/卸载
     // 与「谁挂到 Panel」同样不再寄居在某个"默认人格"上。
@@ -1386,7 +1377,7 @@ async fn run_core_inner(
         ));
         platform_module_workers.push((name, persona, handle));
     }
-    // 进程级默认句柄：第一个平台实例（自动启动/停机与登录兜底用）；
+    // 进程级默认句柄：第一个平台实例（登录等操作的兜底）；
     // 无实例时 `None`（不再有内置空壳）。
     let platform_instance: Option<Arc<dyn echo_defs::module_instance::ModuleInstance>> =
         platform_handles
@@ -1861,6 +1852,9 @@ async fn run_core_inner(
     // 人格管理端口（`manage_agents` 工具）此刻可以绑定了：manager 已就绪，
     // 事件出口复用进程级核心服务代理。
     agent_admin_handle.bind(supervisor.manager(), core_agent.clone());
+    // bind 无返回值；list 是只读探针，空人格列表也是成功。
+    echo_defs::agent_admin::AgentAdmin::list(agent_admin_handle.as_ref())
+        .map_err(|error| anyhow::anyhow!("required binding failed: agent admin: {error}"))?;
     // 去"主智能体"：不存在默认人格。全局/管理用途一律走进程级核心服务代理
     // （`core_agent`，team_id 为空、不在 TeamsList 中）；聊天与会话按 team_id
     // 显式路由到具体人格。
@@ -1878,6 +1872,7 @@ async fn run_core_inner(
         //   ① 联邦链路状态事件有出口（否则静默丢弃）；
         //   ② 远程调用有执行宿主（否则一律 Forbidden）。
         rt.set_core_agent(&core_agent);
+        bootstrap::check_binding("federation core agent", rt.core_agent(), &core_agent)?;
         // 负载上报注入（P2 调度器）：握手 hello 时实时取全部 persona
         // 的活跃 turn 总数——对端调度器拿到实时负载而非启动快照。
         let load_supervisor = supervisor.clone();
@@ -1915,7 +1910,7 @@ async fn run_core_inner(
             }))
             .await;
         // 工具上报就绪后才起联邦监听/连出（顺序即协议契约：见上面延后说明）。
-        tokio::spawn(async move {
+        workers.spawn(async move {
             if let Err(e) = fed_runner.run(listen_for_run).await {
                 // 独立监听退出（bind 失败如端口占用、或运行期错误）＝入站
                 // 静默失效；此前仅 warn（2026-10 审计 P1-5b），升级为
@@ -1926,7 +1921,7 @@ async fn run_core_inner(
                 );
             }
         });
-        tokio::spawn(federation_router_pump(
+        workers.spawn(federation_router_pump(
             event_rx,
             rt,
             peer_policies,
@@ -2229,7 +2224,7 @@ async fn run_core_inner(
                 let module_host = module_host.clone();
                 let sink = event_sink.clone();
                 let mut shutdown = shutdown_rx.clone();
-                tokio::spawn(async move {
+                workers.spawn(async move {
                     const POLL_INTERVAL: std::time::Duration =
                         std::time::Duration::from_millis(500);
                     let mut ticker = tokio::time::interval(POLL_INTERVAL);
@@ -2299,16 +2294,91 @@ async fn run_core_inner(
         let mgr = std::sync::Arc::new(ShellManager::new());
         // 事件广播：接到默认 agent 的 handle，Panel 单连接即可实时可视化。
         let shell_emitter = core_agent.clone();
-        let emit = std::sync::Arc::new(move |event: ShellEvent| {
+        let emit: agent_module_loop::shell::ShellEmit = Arc::new(move |event: ShellEvent| {
             shell_emitter.emit(agent_module_loop::shell::shell_event_to_backend(event));
         });
         // 绑定到共享句柄：工具侧与命令侧读同一份（不再是进程级锚点）。
-        shell_handle.bind(std::sync::Arc::clone(&mgr), emit);
+        shell_handle.bind(mgr.clone(), emit.clone());
+        bootstrap::check_binding("shell manager", shell_handle.manager(), &mgr)?;
+        bootstrap::check_binding("shell emitter", Some(shell_handle.emit()), &emit)?;
         info!("background shell manager ready");
     }
 
     // （模块门控判定读的是各 persona 注入的宿主，不再需要进程级锚点——
     //   2026-10 技术债清理：`module_host_global` 已删除。）
+    // 进程级 AgentManager 锚点（RequestAgentsList / 命令路由 / 运行期启停）：
+    // supervisor 的**同一个**注册表——单一真源，不再镜像第二份。
+    // 此前 supervisor 与 manager 各持一份、对"全部人格被禁用时是否合成
+    // default"处理不一致，导致 Panel 报「智能体 default 不存在」。
+    {
+        let mgr_arc = supervisor.manager();
+        // 进程级 agent factory：运行时新增/重启人格时重建实例。与启动期
+        // 使用同一装配闭包（make_agent），实例接线完全一致。
+        {
+            let f = make_agent.clone();
+            let runner = loop_runner.clone();
+            mgr_arc.set_factory(move |id: String, p: AgentProfile| {
+                let agent = f(id, p);
+                // 运行期新建人格：与启动期同一共享 runner。
+                agent.set_loop_runner(runner.clone());
+                agent
+            });
+        }
+        // 配置写回：SaveAgent/DeleteAgent 持久化到 core.toml。
+        {
+            let store = config_store.clone();
+            mgr_arc.set_config_writer(Box::new(
+                move |teams: &std::collections::BTreeMap<String, agent_module_loop::TeamMember>| {
+                    store
+                        .patch(|root| {
+                            let agent = echo_config::ensure_table(root, "agent");
+                            let mut tbl = toml::map::Map::new();
+                            for (id, p) in teams {
+                                let mut v = toml::Value::try_from(p.clone())
+                                    .map_err(|e| format!("serialize profile: {e}"))?;
+                                if let Some(t) = v.as_table_mut() {
+                                    // 持久化 enabled 状态（与运行期启用开关保持一致）。
+                                    t.insert("enabled".into(), toml::Value::Boolean(p.enabled));
+                                }
+                                tbl.insert(id.clone(), v);
+                            }
+                            agent.insert("teams".into(), toml::Value::Table(tbl));
+                            // 已废弃字段清理（2026-11）：人格启停单轨到
+                            // `teams.<id>.enabled`，`disabled_teams` 只作旧
+                            // 配置的读入兼容（`AgentManager::build` 把它折进
+                            // `enabled`）。留着它反而危险——用户在面板里重新
+                            // 启用后，下次启动会被这份旧名单再按回 false。
+                            agent.remove("disabled_teams");
+                            Ok(())
+                        })
+                        .map_err(|e| e.to_string())
+                },
+            ));
+            // 每个 agent 绑定所属 manager（弱引用；技债清理：不再有进程级锚点）。
+            // `bind_all` 覆盖注册表内的全部人格；`core_agent` 不是人格、
+            // 不在注册表里，必须单独绑。
+            mgr_arc.bind_all(&mgr_arc);
+            // `core_agent` 是管理面/TeamsList 的命令宿主，但不是人格，
+            // 不包含在 `mgr_arc.all()` 中；漏绑会让 Panel 收到空 TeamsList。
+            //
+            // S4b：绑的是**两个收窄后的面向**（查询 / 管理），不是 manager 本身。
+            {
+                let registry: std::sync::Arc<
+                    dyn agent_module_loop::agent::registry::AgentRegistry,
+                > = mgr_arc.clone();
+                core_agent.set_registry(&registry);
+                bootstrap::check_binding("core registry", core_agent.registry(), &registry)?;
+                for persona in supervisor.personas() {
+                    bootstrap::check_binding(
+                        "persona registry",
+                        persona.agent.registry(),
+                        &registry,
+                    )
+                    .map_err(|error| anyhow::anyhow!("persona {}: {error}", persona.id))?;
+                }
+            }
+        }
+    }
     // Turn 驱动注入：所有人格共享组合根的 TurnRunner（含计量/脱敏装饰的
     // provider 与配置预算）。运行期新建人格由 set_agent_factory 的包装覆盖。
     // 会话数据：**懒加载**（2026-11，`[agent].lazy_sessions`，默认开）。
@@ -2399,17 +2469,13 @@ async fn run_core_inner(
         }
         // 每条消息按 team_id 解析**当前**实例；解析不到（人格被禁用/删除）
         // 就丢弃——"禁用不接新输入"。
-        let manager_slot = Arc::clone(&agent_manager_slot);
+        let manager = supervisor.manager();
         let hook_persona = persona_id.clone();
         let worker_instance = instance_id.clone();
         let mut inbound_rx = handle.inbound_rx;
-        tokio::spawn(async move {
+        workers.spawn(async move {
             while let Some(message) = inbound_rx.recv().await {
-                let live = manager_slot
-                    .read()
-                    .ok()
-                    .and_then(|slot| slot.upgrade())
-                    .and_then(|manager| manager.resolve(Some(&hook_persona)));
+                let live = manager.resolve(Some(&hook_persona));
                 let Some(agent) = live else {
                     tracing::debug!(
                         instance = %worker_instance,
@@ -2442,7 +2508,7 @@ async fn run_core_inner(
             .iter()
             .map(|instance| (instance.id.clone(), instance.persona.clone()))
             .collect();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             while let Some(change) = states.recv().await {
                 let Some(persona) = persona_by_instance.get(&change.instance) else {
                     continue;
@@ -2471,7 +2537,7 @@ async fn run_core_inner(
             .map(|instance| (instance.id.clone(), instance.persona.clone()))
             .collect();
         let ui_default_persona = platform_default_persona.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             while let Some(change) = ui_states.recv().await {
                 // persona 解析（01a §1.2-3）：优先状态文档自带
                 // `instance.persona`（模块上报），否则按实例名查映射；查不到
@@ -2511,22 +2577,13 @@ async fn run_core_inner(
     let deployment_gate = Arc::new(tokio::sync::RwLock::new(()));
     let pump_core = core_agent.clone();
     let pump_handle = handle.clone();
-    // 进程级命令（团队 CRUD / API 改名）：**不属于任何人格**，在路由到 agent
-    // 之前先问这里。
-    //
-    // 为什么在循环里惰性解析 manager 而不是进循环前拿一次：泵在装配早期就
-    // spawn 了，而 manager 更晚才就绪（同一个 `agent_manager_slot` 弱引用）。
-    // 惰性解析的代价是每条命令一次 `Weak::upgrade` —— 可忽略。
-    let pump_slot = agent_manager_slot.clone();
     let pump_gate = deployment_gate.clone();
     // 面板服务分发面（2026-11）：与登记表同一个实例（见上面
     // `PanelServiceTable::new()` 那段注释）。`Some(...)` 表示本部署装了
     // 注册表——嵌入式用法没有组合根，那边是 `None`。
     let pump_panel_services = Some(panel_services.invoker());
     // 模块自我管理面（`RequestModulesList` / `RestartModule`）：只问宿主
-    // "现在挂了什么 / 帮我重启这个"，**不需要人格管理器**。所以它比下面的
-    // `pump_slot` 早一步判定——面板一连上管理面就会问清单，那一刻 manager
-    // 可能还没就绪。
+    // "现在挂了什么 / 帮我重启这个"，在进程级命令之前判定。
     // ── 运行期重载（`ReloadModules`）：重读 modules.toml → 对账 → 回填宿主 ──
     //
     // 对账本体在 `ModuleRuntime::reload`（`ModuleSet::reconcile`：起 / 停 /
@@ -2571,8 +2628,16 @@ async fn run_core_inner(
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let removed: Vec<String> = known.difference(&wanted).cloned().collect();
                             for id in removed {
-                                let _ = module_host.registry.unmount(&id);
-                                module_host.registry.unregister(&id);
+                                if let Err(error) = module_host.registry.unmount(&id) {
+                                    warn!(module = %id, %error, "ReloadModules：门控壳卸载失败，保留登记待重试");
+                                    continue;
+                                }
+                                if !module_host.registry.unregister(&id)
+                                    && module_host.registry.module(&id).is_some()
+                                {
+                                    warn!(module = %id, "ReloadModules：门控壳注销失败");
+                                    continue;
+                                }
                                 known.remove(&id);
                             }
                             for entry in entries.iter().filter(|entry| entry.enabled_external()) {
@@ -2627,9 +2692,11 @@ async fn run_core_inner(
                         // ④ 技能表 reload：模块贡献来源读的是实时句柄
                         //    （`ModuleSkillContributions`），重载后旧 owner 的
                         //    技能消失、新 owner 的出现。
-                        let _ = bridge.send_command(
+                        if !bridge.send_command(
                             agent_module_management::protocol::BackendCommand::ReloadSkills,
-                        );
+                        ) {
+                            warn!("ReloadModules：技能重载命令通道已关闭");
+                        }
 
                         // ⑤ 每个人格的「模块工具」表换新 + 门控重算。
                         let module_tools = modules_runtime::module_tools(&outcome.started);
@@ -2729,13 +2796,13 @@ async fn run_core_inner(
         install: module_installer,
         uninstall: module_uninstaller,
     };
-    // 凭证命令（2026-12）：与上面同一条理由——**不需要人格管理器**。用户的
-    // 第一次配置往往发生在这个窗口里（装上就配），让它落到 agent 上会因为
-    // manager 未就绪而彻底没人接。
+    // 凭证命令同样独立于人格管理，直接交给凭证端口。
     let pump_credentials = agent_module_loop::process_commands::CredentialHost {
         emitter: pump_core.clone(),
         admin: Some(credential_vault.clone()),
     };
+    // 必需的管理面在泵启动前接好，不能在未就绪窗口把管理命令交给普通 agent。
+    let manager = supervisor.manager();
     let pump = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         loop {
@@ -2768,10 +2835,10 @@ async fn run_core_inner(
                 }
                 // 进程级命令：命中即 `continue`，不落到任何 agent 上。
                 // `admin` / `registry` 是同一个 manager 的两个面向。
-                if let Some(manager) = pump_slot.read().ok().and_then(|w| w.upgrade()) {
+                {
                     let host = agent_module_loop::process_commands::ProcessCommandHost {
                         admin: manager.clone(),
-                        registry: manager,
+                        registry: manager.clone(),
                         emitter: pump_core.clone(),
                         panel_services: pump_panel_services.clone(),
                     };
@@ -2791,74 +2858,6 @@ async fn run_core_inner(
             }
         }
     });
-    // 进程级 AgentManager 锚点（RequestAgentsList / 命令路由 / 运行期启停）：
-    // supervisor 的**同一个**注册表——单一真源，不再镜像第二份。
-    // 此前 supervisor 与 manager 各持一份、对"全部人格被禁用时是否合成
-    // default"处理不一致，导致 Panel 报「智能体 default 不存在」。
-    {
-        let mgr_arc = supervisor.manager();
-        // 进程级 agent factory：运行时新增/重启人格时重建实例。与启动期
-        // 使用同一装配闭包（make_agent），实例接线完全一致。
-        {
-            let f = make_agent.clone();
-            let runner = loop_runner.clone();
-            mgr_arc.set_factory(move |id: String, p: AgentProfile| {
-                let agent = f(id, p);
-                // 运行期新建人格：与启动期同一共享 runner。
-                agent.set_loop_runner(runner.clone());
-                agent
-            });
-        }
-        // 配置写回：SaveAgent/DeleteAgent 持久化到 core.toml。
-        {
-            let store = config_store.clone();
-            mgr_arc.set_config_writer(Box::new(
-                move |teams: &std::collections::BTreeMap<String, agent_module_loop::TeamMember>| {
-                    store
-                        .patch(|root| {
-                            let agent = echo_config::ensure_table(root, "agent");
-                            let mut tbl = toml::map::Map::new();
-                            for (id, p) in teams {
-                                let mut v = toml::Value::try_from(p.clone())
-                                    .map_err(|e| format!("serialize profile: {e}"))?;
-                                if let Some(t) = v.as_table_mut() {
-                                    // 持久化 enabled 状态（与运行期启用开关保持一致）。
-                                    t.insert("enabled".into(), toml::Value::Boolean(p.enabled));
-                                }
-                                tbl.insert(id.clone(), v);
-                            }
-                            agent.insert("teams".into(), toml::Value::Table(tbl));
-                            // 已废弃字段清理（2026-11）：人格启停单轨到
-                            // `teams.<id>.enabled`，`disabled_teams` 只作旧
-                            // 配置的读入兼容（`AgentManager::build` 把它折进
-                            // `enabled`）。留着它反而危险——用户在面板里重新
-                            // 启用后，下次启动会被这份旧名单再按回 false。
-                            agent.remove("disabled_teams");
-                            Ok(())
-                        })
-                        .map_err(|e| e.to_string())
-                },
-            ));
-            // 每个 agent 绑定所属 manager（弱引用；技债清理：不再有进程级锚点）。
-            // `bind_all` 覆盖注册表内的全部人格；`core_agent` 不是人格、
-            // 不在注册表里，必须单独绑。
-            mgr_arc.bind_all(&mgr_arc);
-            // `core_agent` 是管理面/TeamsList 的命令宿主，但不是人格，
-            // 不包含在 `mgr_arc.all()` 中；漏绑会让 Panel 收到空 TeamsList。
-            //
-            // S4b：绑的是**两个收窄后的面向**（查询 / 管理），不是 manager 本身。
-            {
-                let registry: std::sync::Arc<
-                    dyn agent_module_loop::agent::registry::AgentRegistry,
-                > = mgr_arc.clone();
-                core_agent.set_registry(&registry);
-            }
-            // 联邦运行时也绑定同一 manager（迁移需要枚举 source persona）。
-            if let Ok(mut slot) = agent_manager_slot.write() {
-                *slot = std::sync::Arc::downgrade(&mgr_arc);
-            }
-        }
-    }
     // 部署控制 socket：未设置 `ECHO_DEPLOY_CONTROL_SOCKET` 时返回 None，旧行为
     // 完全不变。设置后由独立 task 服务；Core 退出时 abort。
     let deployment_control =
@@ -2903,19 +2902,28 @@ async fn run_core_inner(
     }
 
     // ---- Main loop ----
-    tokio::select! {
-        _ = shutdown_signal() => info!("shutdown signal received, exiting"),
-        _ = shutdown_rx.changed() => info!("shutdown requested by admin command, exiting"),
+    let shutdown_result = tokio::select! {
+        signal = shutdown_signal() => signal.map(|()| info!("shutdown signal received, exiting")),
+        _ = shutdown_rx.changed() => {
+            info!("shutdown requested by admin command, exiting");
+            Ok(())
+        },
+    };
+    if let Err(error) = &shutdown_result {
+        warn!(%error, "shutdown signal handler failed, shutting down");
     }
 
     // Graceful shutdown: stop the command pump and instance handle, cancel
     // background tasks, and flush sessions to disk.
-    pump.abort();
+    bootstrap::stop_pump(pump).await;
     if let Some(control) = &deployment_control {
         control.abort();
     }
-    if let Some(instance) = &platform_instance {
-        let _ = instance.stop().await;
+    // 与启动使用同一清单；单个实例失败不能跳过后续实例及人格保存。
+    for (id, persona, instance) in &platform_handles {
+        if let Err(error) = instance.stop().await {
+            warn!(instance = %id, %persona, %error, "adapter instance stop failed");
+        }
     }
     // 所有人格都要优雅关闭（drain + save_now）。只保存 default 时，非默认
     // 人格（如 self-coding）的最近会话 flush 不到磁盘——叠加此前没有周期
@@ -2925,11 +2933,13 @@ async fn run_core_inner(
         .into_iter()
         .map(|p| {
             let agent = Arc::clone(&p.agent);
-            tokio::spawn(async move { agent.shutdown().await })
+            (p.id, tokio::spawn(async move { agent.shutdown().await }))
         })
         .collect();
-    for task in shutdown_tasks {
-        let _ = task.await;
+    for (persona, task) in shutdown_tasks {
+        if let Err(error) = task.await {
+            warn!(%persona, %error, "persona shutdown task failed");
+        }
     }
     // **已下线**的人格不在 `personas()` 的在册名单里（运行期被禁用/删除的实例
     // 已从注册表摘掉），但它们的收尾——停后台任务 + 等 turn 排空 + 最终保存
@@ -2949,34 +2959,30 @@ async fn run_core_inner(
     // `shutdown`：后者会广播"Core 正在重启…"并等满 drain 窗口——那条事件
     // 已经由各人格发过了，核心代理没有在飞 turn 要等。
     core_agent.retire().await;
+    // 在飞 turn 排空期间仍需要联邦路由；完成后再撤销常驻转发任务。
+    bootstrap::stop_workers(workers).await;
     // 子进程模块优雅关停（在人格 shutdown 之后、最终返回之前）。
-    if let Some(rt) = &module_runtime {
+    // 即使信号安装失败也完成正常收尾；取走回滚句柄，避免外层重复 Drain。
+    if let Some(rt) = rollback.take() {
         rt.shutdown().await;
     }
-    Ok(())
+    shutdown_result.map_err(|error| anyhow::anyhow!("shutdown signal handler failed: {error}"))
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
-    };
-
+async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?
             .recv()
             .await;
+        Ok(())
     };
-
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    let terminate = std::future::pending::<std::io::Result<()>>();
 
     tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        result = tokio::signal::ctrl_c() => result,
+        result = terminate => result,
     }
 }
 
