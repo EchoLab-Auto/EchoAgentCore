@@ -27,6 +27,9 @@ link: ["mobile-overlays | 模态与覆盖层"]
 
 **口径 1 · 断点同源**：`(max-width: 767.98px)` 与 `useTouchDevice().isMobile`（`innerWidth < 768`）严格互补——前者给 CSS，后者给模板 `v-if`，两者判定永不打架。
 
+**口径 1b · 横屏手机也算移动端（2026-12）**：手机横屏（如 844×390）宽度 > 768，只按宽度判定会落回桌面形态（顶栏变回视图按钮、双栏侧栏只剩百来像素高）。现在两类判定都追加第二条：
+CSS `@media (max-width: 767.98px), (pointer: coarse) and (max-height: 520px)`，JS 用 Panel 的 `useIsMobile()`（`web/src/use-mobile.ts`）代替 `useTouchDevice().isMobile`。`pointer: coarse` 排除桌面小窗口，`max-height: 520px` 排除平板横屏。横屏手机的 `--panel-display-radius` 取兜底 70px（`styles.css`），不落到桌面值 0。
+
 **口径 2 · 三把环境量**：窄屏的一切「为什么会错位」都出在这三个量没被算进去（桌面它们恒为 0，所以桌面看不出来）：
 
 | 量 | 取值 | 消费方 |
