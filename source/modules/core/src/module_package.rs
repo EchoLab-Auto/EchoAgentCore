@@ -19,7 +19,7 @@
 //! 命令处理完才取下一跳），若在泵里等构建完成，这段时间内面板的所有命令都会
 //! 卡住。所以 [`ModulePackageService::install`] 作为后台任务执行，进度经
 //! `BackendEvent::ModuleInstallProgress` 上报，结束时回 `Notice` 并重发
-//! `ModulesList`。同一时刻只允许一个安装 / 卸载任务（[`AtomicBool`] 闸）。
+//! `ModulesList`。每个服务一次只接受一个任务；同一工作根下按模块保留待恢复标记。
 //!
 //! ## 临时目录为什么不在 `/tmp`
 //!
@@ -36,7 +36,8 @@
 //! - 内置模块（`kind = "builtin"` 或编译进 Core 的）拒绝卸载。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use agent_module_loop::process_commands::ModuleReloadFn;
@@ -55,7 +56,7 @@ pub struct ModulePackageService {
     reload: ModuleReloadFn,
     modules: Arc<agent_module_host::ModuleHost>,
     emit: Arc<dyn Fn(BackendEvent) + Send + Sync>,
-    busy: AtomicBool,
+    busy: tokio::sync::Mutex<()>,
 }
 
 impl ModulePackageService {
@@ -93,7 +94,7 @@ impl ModulePackageService {
             reload,
             modules,
             emit,
-            busy: AtomicBool::new(false),
+            busy: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -104,16 +105,16 @@ impl ModulePackageService {
     /// 安装一个模块（后台任务本体：进度 / 回执 / 清单刷新都在这里发）。
     pub async fn install(self: Arc<Self>, source: ModuleSource) {
         let label = source_label(&source);
-        if self.busy.swap(true, Ordering::SeqCst) {
+        let Ok(_busy) = self.busy.try_lock() else {
             self.notice(
                 false,
                 format!("已有模块安装 / 卸载任务在进行中，{label} 的安装已忽略"),
             );
             return;
-        }
+        };
         self.progress(&label, "resolve", "开始安装…", false, true);
         let result = self.install_inner(&source, &label).await;
-        self.busy.store(false, Ordering::SeqCst);
+        drop(_busy);
         match result {
             Ok(message) => {
                 self.progress(&label, "done", &message, true, true);
@@ -129,15 +130,15 @@ impl ModulePackageService {
 
     /// 卸载一个模块（后台任务本体）。
     pub async fn uninstall(self: Arc<Self>, id: String) {
-        if self.busy.swap(true, Ordering::SeqCst) {
+        let Ok(_busy) = self.busy.try_lock() else {
             self.notice(
                 false,
                 format!("已有模块安装 / 卸载任务在进行中，{id} 的卸载已忽略"),
             );
             return;
-        }
+        };
         let result = self.uninstall_inner(&id).await;
-        self.busy.store(false, Ordering::SeqCst);
+        drop(_busy);
         match result {
             Ok(message) => self.notice(true, message),
             Err(error) => self.notice(false, format!("模块卸载失败：{error}")),
@@ -145,7 +146,11 @@ impl ModulePackageService {
         self.emit_modules_list();
     }
 
-    async fn install_inner(&self, source: &ModuleSource, label: &str) -> Result<String, String> {
+    async fn install_inner(
+        self: &Arc<Self>,
+        source: &ModuleSource,
+        label: &str,
+    ) -> Result<String, String> {
         std::fs::create_dir_all(&self.work_root)
             .map_err(|error| format!("创建 {} 失败：{error}", self.work_root.display()))?;
         let work = self.work_root.join(format!(
@@ -160,8 +165,53 @@ impl ModulePackageService {
         result
     }
 
+    // 放在单次 work 和版本目录之外，避免清理工作区或升级时丢失标记。
+    // 只用已校验的 id 命名；不存来源、错误内容或配置快照。
+    fn pending_marker(&self, id: &str) -> PathBuf {
+        self.work_root.join(format!("pending-{id}"))
+    }
+
+    fn recovery_hint(&self, id: &str) -> String {
+        format!(
+            "{id} 待恢复：请先确认无进行中的任务，核对 modules.toml 中该模块的入口、install.json、版本目录及面板扩展，修正并重载确认后再移除空标记目录 {}",
+            self.pending_marker(id).display()
+        )
+    }
+
+    // 同一 work_root 下不同服务也必须互斥。不要用 Drop 自动清理：任务取消时
+    // spawn_blocking 仍可能在写，且重载失败可能已部分生效。
+    fn claim_marker(&self, id: &str) -> Result<(), String> {
+        echo_module_package::manifest::validate_module_id(id)?;
+        let marker = self.pending_marker(id);
+        std::fs::create_dir_all(&self.work_root)
+            .and_then(|_| std::fs::create_dir(&marker))
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "未重复安装或卸载：任务进行中或标记已存在；{}",
+                        self.recovery_hint(id)
+                    )
+                } else {
+                    format!(
+                        "创建待恢复标记 {} 失败，未执行安装或卸载：{e}",
+                        marker.display()
+                    )
+                }
+            })
+    }
+
+    fn release_marker(&self, id: &str, outcome: &str) -> Result<(), String> {
+        // 永不递归清理标记，遇到未知内容留给人工核对。
+        std::fs::remove_dir(self.pending_marker(id)).map_err(|e| {
+            format!(
+                "{outcome}，但待恢复标记清理失败：{e}；{}",
+                self.recovery_hint(id)
+            )
+        })
+    }
+
     async fn install_in_work(
-        &self,
+        self: &Arc<Self>,
         source: &ModuleSource,
         label: &str,
         work: &Path,
@@ -169,15 +219,33 @@ impl ModulePackageService {
         // ① 来源 → 包目录
         let package_dir = self.resolve_package_dir(source, work).await?;
 
-        // ② 校验 + 落存储区
-        self.progress(label, "verify", "校验包内容与 sha256…", false, true);
-        let store = self.store.clone();
+        // ② 存储层校验通过后，以同一份清单的 id 在首个写操作前占位。
+        let service = Arc::clone(self);
         let pkg = package_dir.clone();
         let install_source = install_source_of(source);
-        let record =
-            tokio::task::spawn_blocking(move || store.install_package(&pkg, install_source))
-                .await
-                .map_err(|error| format!("安装任务异常：{error}"))??;
+        self.progress(label, "verify", "校验包内容与 sha256…", false, true);
+        let record = tokio::task::spawn_blocking(move || {
+            let mut claimed = None;
+            let result = service
+                .store
+                .install_with_claim(&pkg, install_source, |id| {
+                    service.claim_marker(id)?;
+                    claimed = Some(id.to_owned());
+                    Ok(())
+                });
+            match (result, claimed) {
+                (Err(error), Some(id)) => Err(format!("{error}；{}", service.recovery_hint(&id))),
+                (result, _) => result,
+            }
+        })
+        .await
+        .map_err(|e| format!("安装任务异常，请检查待恢复标记：{e}"))??;
+        let pending = |e: String| {
+            format!(
+                "{e}；保留现有文件和配置；{}",
+                self.recovery_hint(&record.id)
+            )
+        };
         self.progress(
             label,
             "install",
@@ -191,25 +259,32 @@ impl ModulePackageService {
 
         // ④ modules.toml 登记（保格式、只动这一行）
         let modules_toml = self.modules_toml_path();
-        modules_toml::upsert_row(&modules_toml, &record.id, &record.name, &record.entry)?;
+        modules_toml::upsert_row(&modules_toml, &record.id, &record.name, &record.entry)
+            .map_err(pending)?;
 
         // ⑤ 对账重载（起新模块 / 停旧模块 / 热替换）
         self.progress(label, "reload", "重载模块配置…", false, true);
-        let reloaded = (self.reload)().await;
-        // 只有重载成功后才清理旧版本目录：失败时保留旧版本，便于回退排查。
-        if reloaded.is_ok() {
-            let _ = self.store.prune_versions(&record.id, &record.version);
+        let summary = (self.reload)().await.map_err(|error| {
+            // 重载可能部分生效，且配置写锁已释放。不能据旧快照推断当前
+            // 行、安装记录或 UI 的归属；不做补偿写入，也不清理任何版本。
+            pending(format!("{} v{} 已落盘并写入 modules.toml，但重载失败：{error}；运行状态未确认，未回滚配置或删除文件",record.id,record.version))
+        })?;
+        let current = modules_toml::find_row(&modules_toml, &record.id).map_err(pending)?;
+        if current.and_then(|row| row.command).as_ref() != Some(&record.entry)
+            || self.store.read_record(&record.id).as_ref() != Some(&record)
+        {
+            return Err(pending(
+                "重载期间模块入口或安装记录已改变，未清理旧版本".into(),
+            ));
         }
-        match reloaded {
-            Ok(summary) => Ok(format!(
-                "已安装 {} v{}{}；{summary}",
-                record.id, record.version, panel_note
-            )),
-            Err(error) => Err(format!(
-                "{} v{} 已落盘并写入 modules.toml，但重载失败：{error}",
-                record.id, record.version
-            )),
-        }
+        self.store
+            .prune_versions(&record.id, &record.version)
+            .map_err(pending)?;
+        self.release_marker(&record.id, "安装和重载已成功")?;
+        Ok(format!(
+            "已安装 {} v{}{}；{summary}",
+            record.id, record.version, panel_note
+        ))
     }
 
     /// 把三种来源收束成「一个包目录」。
@@ -425,21 +500,50 @@ impl ModulePackageService {
             return Err(format!("{id} 是编译进 Core 的内置模块，不能卸载"));
         }
 
-        let record = self.store.uninstall(id)?;
-        if let Some(record) = &record {
-            if record.panel_ui.is_some() {
-                if let Some(ext_root) = self.panel_extensions_dir() {
-                    let _ = std::fs::remove_dir_all(ext_root.join(id));
-                }
-            }
+        self.claim_marker(id)?;
+        let pending = |e: String| {
+            format!(
+                "卸载可能部分生效：{e}；未进一步清理，{}",
+                self.recovery_hint(id)
+            )
+        };
+        let record = self.store.read_record(id);
+        if record.as_ref().is_some_and(|r| r.id != id)
+            || (record.is_none() && self.store.module_dir(id).exists())
+        {
+            return Err(pending("无法确认安装目录归属".into()));
         }
-        let removed_row = modules_toml::remove_row(&modules_toml, id)?;
+        let removed_row = modules_toml::remove_row(&modules_toml, id).map_err(pending)?;
         if record.is_none() && !removed_row {
+            self.release_marker(id, "未找到模块")?;
             return Err(format!(
                 "没有找到 {id}：它既不是面板安装的模块，也不在 modules.toml 里"
             ));
         }
-        let reloaded = (self.reload)().await?;
+        let reloaded = (self.reload)().await.map_err(pending)?;
+        // 重载成功且记录没被替换才清理文件。重载失败时保留原件供人工恢复。
+        if let Some(previous) = &record {
+            if modules_toml::find_row(&modules_toml, id)
+                .map_err(pending)?
+                .is_some()
+                || self.store.read_record(id) != record
+            {
+                return Err(pending("重载期间配置或安装记录已改变".into()));
+            }
+            self.store.uninstall(id).map_err(pending)?;
+            self.modules
+                .set_install_info(install_infos_from(&self.store));
+            if previous.panel_ui.is_some() {
+                if let Some(ext_root) = self.panel_extensions_dir() {
+                    if let Err(error) = std::fs::remove_dir_all(ext_root.join(id)) {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            return Err(pending(format!("清理面板扩展失败：{error}")));
+                        }
+                    }
+                }
+            }
+        }
+        self.release_marker(id, "卸载和重载已成功")?;
         Ok(format!("已卸载 {id}；{reloaded}"))
     }
 
@@ -900,5 +1004,93 @@ mod tests {
         )));
         assert_eq!(h.reloads.load(Ordering::SeqCst), 0, "失败不得触发重载");
         let _ = std::fs::remove_dir_all(&h.root);
+    }
+
+    #[tokio::test]
+    async fn failed_reload_keeps_files_and_concurrent_edits_until_review() {
+        let mut h = harness("pending-reload");
+        let id = "echo-agent.demo";
+        let source = ModuleSource::Dir {
+            path: make_package(&h.root, id, "0.2.0").display().to_string(),
+        };
+        let config = h.service.modules_toml_path();
+        let other = config.clone();
+        let reload = std::mem::replace(
+            &mut Arc::get_mut(&mut h.service).unwrap().reload,
+            Arc::new(move || {
+                modules_toml::upsert_row(&other, "other", "other", "/other").unwrap();
+                Box::pin(async { Err("simulated failure".into()) })
+            }),
+        );
+        let error = h.service.install_inner(&source, id).await.unwrap_err();
+        assert!(error.contains("待恢复") && error.contains("simulated failure"));
+        let installed = h.service.store.read_record(id).unwrap();
+        assert!(Path::new(&installed.entry).is_file());
+        let before = std::fs::read(&config).unwrap();
+        assert!(h
+            .service
+            .install_inner(&source, id)
+            .await
+            .unwrap_err()
+            .contains("未重复"));
+        assert!(h
+            .service
+            .uninstall_inner(id)
+            .await
+            .unwrap_err()
+            .contains("未重复"));
+        assert_eq!(std::fs::read(&config).unwrap(), before);
+        assert!(Path::new(&installed.entry).is_file());
+        // 模拟管理员核对后解除标记，再试正常安装。
+        std::fs::remove_dir(h.service.pending_marker(id)).unwrap();
+        Arc::get_mut(&mut h.service).unwrap().reload = reload;
+        h.service.install_inner(&source, id).await.unwrap();
+        assert!(!h.service.pending_marker(id).exists());
+        assert!(modules_toml::find_row(&config, "other").unwrap().is_some());
+        Arc::get_mut(&mut h.service).unwrap().reload =
+            Arc::new(|| Box::pin(async { Err("stop failed".into()) }));
+        assert!(h
+            .service
+            .uninstall_inner(id)
+            .await
+            .unwrap_err()
+            .contains("待恢复"));
+        assert!(Path::new(&installed.entry).is_file());
+        assert!(h.service.pending_marker(id).is_dir());
+        assert!(modules_toml::find_row(&config, "other").unwrap().is_some());
+        std::fs::remove_dir_all(h.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn marker_excludes_other_service_and_cancel_releases_busy() {
+        let mut h = harness("pending-busy");
+        let id = "echo-agent.demo";
+        let source = ModuleSource::Dir {
+            path: make_package(&h.root, id, "0.2.0").display().to_string(),
+        };
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let signal = ready.clone();
+        Arc::get_mut(&mut h.service).unwrap().reload = Arc::new(move || {
+            signal.notify_one();
+            Box::pin(std::future::pending())
+        });
+        let other = ModulePackageService::with_roots(
+            h.config_path.clone(),
+            h.service.store.clone(),
+            h.root.join("work"),
+            h.service.reload.clone(),
+            h.service.modules.clone(),
+            h.service.emit.clone(),
+        );
+        let task = tokio::spawn(h.service.clone().install(source));
+        tokio::time::timeout(std::time::Duration::from_secs(5), ready.notified())
+            .await
+            .unwrap();
+        assert!(other.claim_marker(id).is_err());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(h.service.busy.try_lock().is_ok());
+        assert!(other.claim_marker(id).is_err());
+        std::fs::remove_dir_all(h.root).unwrap();
     }
 }

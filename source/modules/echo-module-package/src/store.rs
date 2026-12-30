@@ -182,6 +182,16 @@ impl ModuleStore {
         package_root: &Path,
         source: InstallSource,
     ) -> Result<InstallRecord, String> {
+        self.install_with_claim(package_root, source, |_| Ok(()))
+    }
+
+    /// 在校验完成、首次写入之前，按实际将写入的模块 id 申请安装权。
+    pub fn install_with_claim(
+        &self,
+        package_root: &Path,
+        source: InstallSource,
+        claim: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<InstallRecord, String> {
         let manifest = PackageManifest::load(&package_root.join("module.toml"))?;
         manifest.validate_package()?;
         let id = manifest.id.clone();
@@ -213,6 +223,7 @@ impl ModuleStore {
             ));
         }
 
+        claim(&id)?;
         let module_dir = self.module_dir(&id);
         std::fs::create_dir_all(&module_dir)
             .map_err(|error| format!("创建 {} 失败：{error}", module_dir.display()))?;
