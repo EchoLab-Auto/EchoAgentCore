@@ -68,8 +68,8 @@ fn decl<T: TS>() -> String {
 ///
 /// 清单是**手写的**——ts-rs 不做传递闭包收集。漏一个类型的后果是生成
 /// 文件缺声明（`tsc` 报错，编译期就能发现），比运行期漂移好得多。
-/// 新增协议类型时记得加进来；`export_includes_every_ws_type` 测试
-/// 会盯住"命令/事件的直接载荷类型都在里面"这件事。
+/// 新增协议类型时记得加进来；Core 的 `every_referenced_type_is_exported`
+/// 测试会检查生成物中各声明引用的类型是否都有导出。
 pub fn declarations() -> String {
     let mut out = String::from(HEADER);
 

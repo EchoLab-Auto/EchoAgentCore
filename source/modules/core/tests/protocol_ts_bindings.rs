@@ -18,11 +18,13 @@
 //! 1. 生成能力本身没退化（`declarations()` 出得出东西）；
 //! 2. 关键 serde 形状被如实反映（tag+content 信封、内部标记 enum、
 //!    单元变体、untagged）；
-//! 3. 手写的导出清单**没有漏掉**根类型（漏了 Panel 会缺声明）。
+//! 3. 抽查根类型，并检查所有生成声明中的类型引用是否有对应导出。
 //!
 //! 第 3 条是这里最容易被破坏的：`ts-rs` 不做传递闭包收集，清单是人维护的。
 
 #![cfg(feature = "ts-bindings")]
+
+use std::collections::BTreeSet;
 
 /// 生成结果里的信封形状：`{"type":"command|event","payload":…}`。
 ///
@@ -111,7 +113,7 @@ fn every_root_type_is_exported() {
         "FederationPeerInfo",
     ] {
         assert!(
-            ts.contains(&format!("export type {name}")),
+            ts.contains(&format!("export type {name} =")),
             "导出清单漏了 {name}"
         );
     }
@@ -124,5 +126,97 @@ fn header_marks_the_file_as_generated() {
     assert!(
         ts.starts_with("// @generated"),
         "缺少 @generated 头：{ts:.80}"
+    );
+}
+
+/// 仅处理 ts-rs 当前输出的别名语法。声明跨行且夹有 Rust 文档注释，
+/// 不能按行扫描；字符串里的变体名、注释里的示例也不是类型引用。
+fn ts_tokens(mut ts: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    while let Some(first) = ts.chars().next() {
+        if ts.starts_with("//") {
+            ts = ts.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(comment) = ts.strip_prefix("/*") {
+            ts = comment.split_once("*/").expect("未闭合的 TS 注释").1;
+        } else if matches!(first, '"' | '\'') {
+            let mut chars = ts[1..].chars();
+            loop {
+                match chars.next().expect("未闭合的 TS 字符串") {
+                    '\\' => {
+                        chars.next();
+                    }
+                    c if c == first => break,
+                    _ => {}
+                }
+            }
+            ts = chars.as_str();
+        } else {
+            let len = ts
+                .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+                .unwrap_or(ts.len());
+            let (token, rest) = ts.split_at(len.max(first.len_utf8()));
+            if !first.is_whitespace() {
+                tokens.push(token);
+            }
+            ts = rest;
+        }
+    }
+    tokens
+}
+
+/// 返回 (缺失类型, 引用它的声明)。先收齐导出，允许前向引用和递归。
+fn missing_type_references(ts: &str) -> BTreeSet<(&str, &str)> {
+    let tokens = ts_tokens(ts);
+    let mut exports = BTreeSet::new();
+    let mut references = BTreeSet::new();
+    let mut rest = tokens.as_slice();
+    while !rest.is_empty() {
+        let ["export", "type", owner, "=", body @ ..] = rest else {
+            panic!("无法识别 TS 声明开头: {:?}", &rest[..rest.len().min(5)]);
+        };
+        exports.insert(*owner);
+        let end = body.iter().position(|t| *t == ";").expect("声明缺少分号");
+        for (i, &name) in body[..end].iter().enumerate() {
+            if !name.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$')
+                || matches!(name, "string" | "number" | "boolean" | "unknown" | "null" | "Array")
+                // 属性名（含可选属性）和映射类型的局部绑定 [key in string]。
+                || matches!(&body[i+1..], [":", ..] | ["?", ":", ..] | ["in", ..])
+                || name == "in"
+            {
+                continue;
+            }
+            references.insert((name, *owner));
+        }
+        rest = &body[end + 1..];
+    }
+    assert!(!exports.is_empty(), "没有找到 TS 导出");
+    references.retain(|(name, _)| !exports.contains(name));
+    references
+}
+
+#[test]
+fn every_referenced_type_is_exported() {
+    let ts = agent_module_management::protocol::ts_bindings::declarations();
+    let missing = missing_type_references(&ts);
+    assert!(
+        missing.is_empty(),
+        "缺少 TS 导出（类型, 引用方）: {missing:?}"
+    );
+}
+
+#[test]
+fn detects_missing_api_quota_export() {
+    // 重现手写清单曾漏掉 ApiQuota 的情况，保留 BackendEvent 中的可选引用。
+    let mut ts = agent_module_management::protocol::ts_bindings::declarations();
+    let start = ts
+        .find("export type ApiQuota =")
+        .expect("缺少 ApiQuota 声明");
+    let end = ts[start..]
+        .find("\nexport type ")
+        .map_or(ts.len(), |n| start + n);
+    ts.replace_range(start..end, "");
+    assert_eq!(
+        missing_type_references(&ts),
+        BTreeSet::from([("ApiQuota", "BackendEvent")])
     );
 }
