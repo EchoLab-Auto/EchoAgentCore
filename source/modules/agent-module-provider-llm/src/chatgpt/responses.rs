@@ -328,37 +328,55 @@ impl ChatGptProvider {
         auth: &ChatGptAuth,
         payload: Vec<u8>,
     ) -> Result<reqwest::Response, LlmError> {
-        const ATTEMPTS: u32 = 3;
+        // 重试预算与 openai / anthropic 共用同一张策略表（transport::TRANSIENT_*）：
+        // 连接失败与 429/5xx 都算可重发，退避一致。此前这里是 3 次 × 400ms 且
+        // 只认 connect——同一个 429 在三条通道上的行为各不相同。
+        use crate::providers::transport::{
+            TRANSIENT_BACKOFF_MS, TRANSIENT_RETRIES, TRANSPORT_BACKOFF_MS, TRANSPORT_RETRIES,
+        };
         // 每轮重试用同一个 client（同一地址）；地址在这一次请求内变了只会
         // 发生在"代理刚重启"这一瞬间，下一次请求自然会换成新的。
         let client = self.client_now()?;
-        let mut last: Option<String> = None;
-        for attempt in 1..=ATTEMPTS {
+        let mut connect_attempt = 0usize;
+        let mut transient_attempt = 0usize;
+        loop {
             let outcome =
                 apply_request_headers(client.post(self.endpoint()), auth, &self.session_id)
                     .body(payload.clone())
                     .send()
                     .await;
             match outcome {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    let status = response.status();
+                    // 429 / 5xx 是上游瞬时故障（请求无副作用，可安全重发）。
+                    if (status.as_u16() == 429 || status.is_server_error())
+                        && transient_attempt < TRANSIENT_RETRIES
+                    {
+                        let backoff = TRANSIENT_BACKOFF_MS[transient_attempt];
+                        transient_attempt += 1;
+                        tracing::warn!(
+                            status = status.as_u16(),
+                            attempt = transient_attempt,
+                            backoff_ms = backoff,
+                            "chatgpt 上游瞬时失败，重试"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                        continue;
+                    }
+                    return Ok(response);
+                }
                 Err(error) => {
                     let described = auth::describe_transport_error(&error);
-                    let retryable = error.is_connect() && attempt < ATTEMPTS;
-                    if !retryable {
+                    if !(error.is_connect() && connect_attempt < TRANSPORT_RETRIES) {
                         return Err(LlmError::Http(described));
                     }
-                    tracing::warn!(attempt, %described, "chatgpt 连接失败，重试");
-                    last = Some(described);
-                    // 抖动通常几百毫秒就过去；退避固定值即可，太复杂反而难猜。
-                    tokio::time::sleep(std::time::Duration::from_millis(400 * attempt as u64))
-                        .await;
+                    let backoff = TRANSPORT_BACKOFF_MS[connect_attempt.min(TRANSPORT_BACKOFF_MS.len() - 1)];
+                    connect_attempt += 1;
+                    tracing::warn!(attempt = connect_attempt, %described, "chatgpt 连接失败，重试");
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
                 }
             }
         }
-        // 循环必然在内部 return，这里只是给类型系统一个出口。
-        Err(LlmError::Http(
-            last.unwrap_or_else(|| "请求发送失败".into()),
-        ))
     }
 
     async fn chat_stream_inner(

@@ -25,7 +25,7 @@
 //! 阻塞方法一律 `spawn_blocking`：命令泵是单线程事件循环，一个 60 秒的下载
 //! 卡在那里会让整个面板的其它请求一起挂住。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -195,6 +195,12 @@ pub struct ProxyState {
     /// 代理是否处于运行态。`ProxyUrlSource::url()` 要廉价，不能每次跑
     /// `systemctl`，所以用这个原子量缓存——由 start/stop/status 维护。
     running: AtomicBool,
+    /// 正在运行的代理**实际**监听的端口（`0` = 未知）。
+    ///
+    /// 端口在启动时写进 mihomo 的配置文件；运行中改设置里的 `mixed_port`
+    /// 只是存盘，进程不会换端口。`proxy_url()` 要给这个实际在听的端口，
+    /// 不是设置里的新值——否则 provider 连一个没人监听的端口，全通道失败。
+    active_port: AtomicU32,
     /// 最近一次挑节点的结果（面板展示用）。
     last_pick: RwLock<Option<picker::PickOutcome>>,
     /// 最近一次失败原因（面板展示用；成功后清空）。
@@ -211,6 +217,7 @@ impl ProxyState {
             data_dir,
             settings: RwLock::new(settings),
             running: AtomicBool::new(false),
+            active_port: AtomicU32::new(0),
             last_pick: RwLock::new(None),
             last_error: RwLock::new(None),
             task: RwLock::new(TaskSnapshot::idle()),
@@ -242,10 +249,26 @@ impl ProxyState {
 
     pub fn set_running(&self, running: bool) {
         self.running.store(running, Ordering::Relaxed);
+        if !running {
+            self.active_port.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    /// 记下这次启动实际用的端口（见 [`Self::active_port`]）。
+    pub fn set_active_port(&self, port: u16) {
+        self.active_port.store(u32::from(port), Ordering::Relaxed);
+    }
+
+    /// 正在运行的代理实际监听的端口；未知 = None。
+    pub fn active_port(&self) -> Option<u16> {
+        match self.active_port.load(Ordering::Relaxed) {
+            0 => None,
+            port => Some(port as u16),
+        }
     }
 
     pub(crate) fn set_error(&self, error: Option<String>) {
@@ -263,12 +286,18 @@ impl ProxyState {
     }
 
     /// 当前代理 URL（未运行 → None，让下游回落环境变量）。
+    ///
+    /// 用**实际监听**的端口（[`Self::active_port`]），不是设置里刚改完
+    /// 还没生效的新值；未知时（例如状态来自 status() 轮询而不是本进程
+    /// 启动）才回落到设置值。
     pub fn proxy_url(&self) -> Option<String> {
-        if self.is_running() {
-            Some(self.settings().proxy_url())
-        } else {
-            None
+        if !self.is_running() {
+            return None;
         }
+        let port = self
+            .active_port()
+            .unwrap_or_else(|| self.settings().mixed_port);
+        Some(format!("http://127.0.0.1:{port}"))
     }
 }
 
@@ -469,7 +498,11 @@ impl ProxyService {
         let unit = supervisor::state(&settings);
         let binary_path = settings.effective_binary_path(&self.state.data_dir);
         let binary_present = binary_path.exists();
-        let proxy_url = settings.proxy_url();
+        // 运行中显示实际在听的端口（见 active_port）；未运行时显示设置里的。
+        let proxy_url = self
+            .state
+            .proxy_url()
+            .unwrap_or_else(|| settings.proxy_url());
 
         // 控制口可用时顺手读一下当前节点与成员数；读不到不是错误
         // （代理没起时这两个字段就是"未知"）。
@@ -1169,6 +1202,27 @@ mod tests {
             echo_defs::proxy::ProxyUrlSource::url(&*state).as_deref(),
             Some("http://127.0.0.1:17897")
         );
+    }
+
+    /// 运行中改端口：`proxy_url()` 给的是**实际在听**的端口，不是刚存盘的新值。
+    /// 改完端口立刻把新 URL 交给 provider，就是让全通道连一个没人监听的端口。
+    #[test]
+    fn proxy_url_uses_the_port_the_proxy_was_started_with() {
+        let state = state();
+        state.set_running(true);
+        state.set_active_port(17897);
+        // 设置里改成新端口（只是存盘——进程不会换端口）。
+        let mut settings = state.settings();
+        settings.mixed_port = 27897;
+        state.replace_settings(settings);
+        assert_eq!(
+            echo_defs::proxy::ProxyUrlSource::url(&*state).as_deref(),
+            Some("http://127.0.0.1:17897"),
+            "运行中必须给实际监听的旧端口"
+        );
+        // 停止后回落 None（下游走环境变量）。
+        state.set_running(false);
+        assert_eq!(echo_defs::proxy::ProxyUrlSource::url(&*state), None);
     }
 
     #[tokio::test]

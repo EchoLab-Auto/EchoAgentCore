@@ -37,7 +37,9 @@ pub struct OpenAiProvider {
 }
 
 // 传输层（超时口径 + 连接阶段重试）见 `super::transport`。
-use super::transport::{body_text, client, client_with, send_with_retry, ChannelProxy};
+use super::transport::{
+    body_text, client, client_with, send_with_transient_retry, ChannelProxy, Handshake,
+};
 
 impl OpenAiProvider {
     pub fn new(base_url: &str, api_key: &str, model: &str) -> Self {
@@ -153,35 +155,16 @@ impl LlmProvider for OpenAiProvider {
                 .headers(self.extra_headers.clone())
                 .json(&body)
         };
-        // 瞬时网关故障重试（见 `is_transient_gateway_error`）：chat 无副作用，
-        // 重发安全。
-        let mut attempt = 0usize;
-        let text = loop {
-            let resp = send_with_retry(&send).await?;
-            let status = resp.status();
-            let text = body_text(resp).await?;
-            if status.is_success() {
-                break text;
+        // 握手：连接重试 + 瞬时网关失败退避重发（三家共用一张策略，见 transport）。
+        let text = match send_with_transient_retry(&send).await? {
+            Handshake::Ok(resp) => body_text(resp).await?,
+            Handshake::Failed(status, text) => {
+                return Err(LlmError::Api(format!(
+                    "HTTP {status}: {}{}",
+                    echo_defs::token::truncate(&text, 300),
+                    html_endpoint_hint(&text)
+                )));
             }
-            if attempt < TRANSIENT_RETRIES && is_transient_gateway_error(status.as_u16(), &text) {
-                let backoff = TRANSIENT_BACKOFF_MS[attempt];
-                attempt += 1;
-                tracing::warn!(
-                    model = %self.model,
-                    status = status.as_u16(),
-                    attempt,
-                    backoff_ms = backoff,
-                    body = %echo_defs::token::truncate(&text, 200),
-                    "upstream transient failure; retrying"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
-                continue;
-            }
-            return Err(LlmError::Api(format!(
-                "HTTP {status}: {}{}",
-                echo_defs::token::truncate(&text, 300),
-                html_endpoint_hint(&text)
-            )));
         };
         let parsed: OpenAIResponse = serde_json::from_str(&text).map_err(|e| {
             LlmError::Parse(format!(
@@ -243,42 +226,26 @@ impl LlmProvider for OpenAiProvider {
         //   * 400 且原因指向 `stream_options` → 去掉该字段重发一次（有些网关
         //     不认它；OpenAI/DeepSeek/Kimi 官方端点都支持，这是第三方代理保险）。
         let mut body = body;
-        let mut attempt = 0usize;
         let resp = loop {
-            let candidate = send_with_retry(|| send(&body)).await?;
-            let status = candidate.status();
-            if status.is_success() {
-                break candidate;
-            }
-            let text = body_text(candidate).await?;
-            if status.as_u16() == 400
-                && text.contains("stream_options")
-                && body.get("stream_options").is_some()
-            {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("stream_options");
+            match send_with_transient_retry(|| send(&body)).await? {
+                Handshake::Ok(resp) => break resp,
+                Handshake::Failed(status, text) => {
+                    if status.as_u16() == 400
+                        && text.contains("stream_options")
+                        && body.get("stream_options").is_some()
+                    {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("stream_options");
+                        }
+                        tracing::debug!(model = %self.model, "gateway rejected stream_options; retrying without it");
+                        continue;
+                    }
+                    return Err(LlmError::Api(format!(
+                        "HTTP {status}: {}",
+                        echo_defs::token::truncate(&text, 300)
+                    )));
                 }
-                tracing::debug!(model = %self.model, "gateway rejected stream_options; retrying without it");
-                continue;
             }
-            if attempt < TRANSIENT_RETRIES && is_transient_gateway_error(status.as_u16(), &text) {
-                let backoff = TRANSIENT_BACKOFF_MS[attempt];
-                attempt += 1;
-                tracing::warn!(
-                    model = %self.model,
-                    status = status.as_u16(),
-                    attempt,
-                    backoff_ms = backoff,
-                    body = %echo_defs::token::truncate(&text, 200),
-                    "upstream transient failure; retrying stream handshake"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
-                continue;
-            }
-            return Err(LlmError::Api(format!(
-                "HTTP {status}: {}",
-                echo_defs::token::truncate(&text, 300)
-            )));
         };
         let mut stream = resp.bytes_stream();
         let mut buffer = String::new();
@@ -622,18 +589,6 @@ fn html_endpoint_hint(body: &str) -> &'static str {
 /// 后回吐的转述，请求体本身没问题（同一份请求隔一会儿再发就正常）。这类错误
 /// 必须与"请求本身有问题"分开：400 参数错、401 认证、404 端点都不会因为重发
 /// 而变好，重试纯浪费；5xx / 429 / 网关转述的上游失败就值得再试一次。
-fn is_transient_gateway_error(status: u16, body: &str) -> bool {
-    matches!(status, 429 | 500..=599)
-        || (status == 400
-            && (body.contains("\"type\":\"server_error\"")
-                || body.contains("Upstream request failed")))
-}
-
-/// 瞬时故障的重试预算：1 次首发 + 2 次重试；退避够短（400ms / 1.2s），
-/// 不把用户的等待拖成"卡住"。
-const TRANSIENT_RETRIES: usize = 2;
-const TRANSIENT_BACKOFF_MS: [u64; TRANSIENT_RETRIES] = [400, 1200];
-
 fn role_str(role: echo_defs::message::ChatRole) -> &'static str {
     match role {
         echo_defs::message::ChatRole::System => "system",
@@ -879,6 +834,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::providers::transport::is_transient_gateway_error;
     use echo_defs::message::ChatMessage;
 
     /// 假 SSE 服务器（与 echo-llm-anthropic 测试同款）：接受一次连接，

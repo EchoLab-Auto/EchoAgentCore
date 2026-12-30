@@ -2988,13 +2988,60 @@ async fn compact_history_is_serialized_by_compact_lock() {
     use std::sync::Arc;
     let store = Arc::new(TrunkStore::new(1000));
     let guard1 = store.compact_lock().await;
-    // 第二把锁必须等——try_lock 立即失败证明互斥
+    // 全局锁持有期间，另一个全局锁 / 任何单会话锁都必须等。
     assert!(
-        store.compact_lock.try_lock().is_err(),
+        tokio::time::timeout(std::time::Duration::from_millis(50), store.compact_lock())
+            .await
+            .is_err(),
         "compact_lock must be exclusive while held"
+    );
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            store.compact_lock_scoped(Some("sess-a")),
+        )
+        .await
+        .is_err(),
+        "全局锁持有期间，单会话锁也要等"
     );
     drop(guard1);
     let _guard2 = store.compact_lock().await;
+}
+
+/// 按会话的压缩互斥：不同会话可并行，同一会话串行（不再一把全局锁挡住
+/// 别的会话的清理 / 归档 / 压缩）。
+#[tokio::test]
+async fn compact_lock_is_per_session() {
+    let store = TrunkStore::new(1000);
+    let guard_a = store.compact_lock_scoped(Some("sess-a")).await;
+    // 另一个会话的锁可以立刻拿到（以前会等 A 的压缩跑完）。
+    let guard_b = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        store.compact_lock_scoped(Some("sess-b")),
+    )
+    .await
+    .expect("different session must not block");
+    // 同一会话的第二个锁必须等。
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            store.compact_lock_scoped(Some("sess-a")),
+        )
+        .await
+        .is_err(),
+        "same session must be exclusive"
+    );
+    drop((guard_a, guard_b));
+    // 会话锁持有期间，全局锁（全量清理/压缩）必须等。
+    let guard_c = store.compact_lock_scoped(Some("sess-c")).await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), store.compact_lock())
+            .await
+            .is_err(),
+        "global lock waits for session-scoped holders"
+    );
+    drop(guard_c);
+    let _global = store.compact_lock().await;
 }
 
 /// 真实会话文件离线体检（人工触发，不进 CI）：

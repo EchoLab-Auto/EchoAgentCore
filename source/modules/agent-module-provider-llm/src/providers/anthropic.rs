@@ -34,7 +34,9 @@ pub struct AnthropicProvider {
 }
 
 // 传输层（超时口径 + 连接阶段重试）见 `super::transport`。
-use super::transport::{body_text, client, client_with, send_with_retry, ChannelProxy};
+use super::transport::{
+    body_text, client, client_with, send_with_transient_retry, ChannelProxy, Handshake,
+};
 
 impl AnthropicProvider {
     pub fn new(base_url: &str, api_key: &str, model: &str) -> Self {
@@ -109,16 +111,17 @@ impl LlmProvider for AnthropicProvider {
                 .header("anthropic-version", "2023-06-01")
                 .json(&body)
         };
-        let resp = send_with_retry(send).await?;
-        let status = resp.status();
-        let text = body_text(resp).await?;
-        if !status.is_success() {
-            return Err(LlmError::Api(format!(
-                "HTTP {status}: {}{}",
-                echo_defs::token::truncate(&text, 300),
-                html_endpoint_hint(&text)
-            )));
-        }
+        // 握手：连接重试 + 瞬时网关失败退避重发（与 openai 同一张策略）。
+        let text = match send_with_transient_retry(send).await? {
+            Handshake::Ok(resp) => body_text(resp).await?,
+            Handshake::Failed(status, text) => {
+                return Err(LlmError::Api(format!(
+                    "HTTP {status}: {}{}",
+                    echo_defs::token::truncate(&text, 300),
+                    html_endpoint_hint(&text)
+                )));
+            }
+        };
         let parsed: MessagesResponse = serde_json::from_str(&text).map_err(|e| {
             LlmError::Parse(format!(
                 "{e} — body: {}{}",
@@ -195,15 +198,15 @@ impl LlmProvider for AnthropicProvider {
         };
         // 握手阶段失败（还没读到任何字节）可以安全重发；进入
         // `bytes_stream()` 之后就不能重来了（增量已发出去一部分）。
-        let resp = send_with_retry(send).await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = body_text(resp).await?;
-            return Err(LlmError::Api(format!(
-                "HTTP {status}: {}",
-                echo_defs::token::truncate(&text, 300)
-            )));
-        }
+        let resp = match send_with_transient_retry(send).await? {
+            Handshake::Ok(resp) => resp,
+            Handshake::Failed(status, text) => {
+                return Err(LlmError::Api(format!(
+                    "HTTP {status}: {}",
+                    echo_defs::token::truncate(&text, 300)
+                )));
+            }
+        };
         let mut stream = resp.bytes_stream();
         let mut buffer = String::new();
         let mut acc = ChatStreamAccumulator::new();

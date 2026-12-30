@@ -625,6 +625,22 @@ pub(crate) async fn federation_router_pump(
                     }
                     agent_module_federation::LinkEvent::Down { peer_node_id, reason } => {
                         tracing::info!(target: "federation", peer = %peer_node_id, %reason, "link down");
+                        // 对端掉线：它名下仍在飞的远程委派永远不会回
+                        // SubagentEvent——按失败销账并投递聚合摘要，否则父
+                        // turn 永远等不到「全部完成」，分组条目也永久驻留。
+                        // 成员的 peer 记的是配置名（也可能直接是 node_id），
+                        // 两个都试。
+                        let lost_peer_name =
+                            rt.node_to_peer.read().await.get(&peer_node_id).cloned();
+                        let mut lost_peers = vec![peer_node_id.clone()];
+                        if let Some(name) = lost_peer_name {
+                            lost_peers.push(name);
+                        }
+                        for lost in lost_peers {
+                            for summary in ports.aggregator.fail_peer(&lost) {
+                                federation_import::deliver_aggregate_summary(&rt, summary).await;
+                            }
+                        }
                         rt.router.drop_peer(&peer_node_id);
                         let package = peer_package(&rt, &peer_node_id).await;
                         // 用执行宿主而不是"人格"：零人格节点的核心服务代理

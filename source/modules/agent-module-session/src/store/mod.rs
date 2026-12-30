@@ -483,6 +483,20 @@ pub(crate) struct PersistTestHooks {
     pub(crate) before_load_commit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
 }
 
+/// 压缩编排互斥的凭据（见 [`TrunkStore::compact_lock_scoped`]）。
+///
+/// `Global` = 全量操作（与所有单会话操作互斥）；`Session` = 单会话
+/// （同会话串行、其他会话并行）。持有着离开作用域即释放。
+pub enum CompactGuard<'a> {
+    /// 全量：独占整张表（`write` 锁）。
+    Global(tokio::sync::RwLockWriteGuard<'a, ()>),
+    /// 单会话：共享读锁（挡住全量操作）+ 该会话自己的互斥。
+    Session {
+        _shared: tokio::sync::RwLockReadGuard<'a, ()>,
+        _session: tokio::sync::OwnedMutexGuard<()>,
+    },
+}
+
 pub struct TrunkStore {
     /// Owning team id (None = default). Set once by the Agent.
     team_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -493,11 +507,18 @@ pub struct TrunkStore {
     /// 事实来源，这里只是它的按会话投影（见 `reproject_session`）。
     session_histories: Arc<DashMap<String, Arc<parking_lot::Mutex<Vec<ChatMessage>>>>>,
     trunk_turn_lock: Arc<tokio::sync::Mutex<()>>,
-    /// 压缩编排互斥（2026-10 巡检 🔴）：double compact / compact 与
-    /// clear_history 竞争会按过时摘要重写日志、统计错乱——压缩全程
-    /// 持有（预览→归档→摘要→落地），与 turn 写路径解耦（不阻塞正常
-    /// 消息，只互斥压缩类操作）。
-    compact_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 压缩编排互斥（2026-10 巡检 🔴；2026-12 改为**按会话**）：
+    /// double compact / compact 与 clear_history 竞争会按过时摘要重写日志、
+    /// 统计错乱——压缩全程持有（预览→归档→摘要→落地），与 turn 写路径
+    /// 解耦（不阻塞正常消息，只互斥压缩类操作）。
+    ///
+    /// 此前是**一把全局锁**：压缩 A 会话（摘要调 LLM，超时 180s、最多续
+    /// 3 次）会把 B 会话的清理 / 归档一起挡住，最长 9 分钟。现在分两层：
+    /// - `compact_gate`：全量操作（压缩全部 / 清空全部 / 归档全部）取**写**
+    ///   锁，单会话操作取**读**锁——全量与单会话互斥，单会话之间并行；
+    /// - `compact_locks`：每个会话一把互斥锁，同会话的压缩/清理/归档串行。
+    compact_gate: Arc<tokio::sync::RwLock<()>>,
+    compact_locks: Arc<parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// 落盘互斥（2026-10 审计）：周期保存与各 save_now（清空 / 压缩 /
     /// 归档后）共用 `{path}.tmp`——并发写时旧快照可能**后** rename，
     /// 覆盖较新状态（重启后"压缩丢失 / 清空复活"）。所有写盘路径经此
@@ -605,7 +626,8 @@ impl Clone for TrunkStore {
             memory_limit_tokens: AtomicUsize::new(self.memory_limit_tokens.load(Ordering::Relaxed)),
             session_histories: Arc::clone(&self.session_histories),
             trunk_turn_lock: Arc::clone(&self.trunk_turn_lock),
-            compact_lock: Arc::clone(&self.compact_lock),
+            compact_gate: Arc::clone(&self.compact_gate),
+            compact_locks: Arc::clone(&self.compact_locks),
             save_lock: Arc::clone(&self.save_lock),
             persist_origin: Arc::clone(&self.persist_origin),
             save_error: Arc::clone(&self.save_error),
@@ -753,7 +775,8 @@ impl TrunkStore {
             session_histories: Arc::new(DashMap::new()),
             history_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             trunk_turn_lock: Arc::new(tokio::sync::Mutex::new(())),
-            compact_lock: Arc::new(tokio::sync::Mutex::new(())),
+            compact_gate: Arc::new(tokio::sync::RwLock::new(())),
+            compact_locks: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             save_lock: Arc::new(tokio::sync::Mutex::new(())),
             persist_origin: Arc::new(std::sync::Mutex::new(PersistOrigin::Unbaselined)),
             save_error: Arc::new(std::sync::Mutex::new(None)),
@@ -862,8 +885,35 @@ impl TrunkStore {
     }
 
     /// 压缩编排互斥锁（见字段注释）。`compact_history` 全程持有。
-    pub async fn compact_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.compact_lock.lock().await
+    ///
+    /// **全量**语义（与所有单会话操作互斥）；单会话用
+    /// [`Self::compact_lock_scoped`]。
+    pub async fn compact_lock(&self) -> CompactGuard<'_> {
+        self.compact_lock_scoped(None).await
+    }
+
+    /// 按会话的压缩编排互斥：`Some(id)` 只锁该会话（其他会话并行），
+    /// `None` 是全局独占（与所有单会话操作互斥）。
+    pub async fn compact_lock_scoped(&self, session_id: Option<&str>) -> CompactGuard<'_> {
+        match session_id {
+            None => CompactGuard::Global(self.compact_gate.write().await),
+            Some(id) => {
+                // 先取共享读锁：全量操作（写锁）进行中时要等它结束。
+                let shared = self.compact_gate.read().await;
+                let lock = {
+                    let mut map = self.compact_locks.lock();
+                    Arc::clone(
+                        map.entry(id.to_string())
+                            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                    )
+                };
+                let session = lock.lock_owned().await;
+                CompactGuard::Session {
+                    _shared: shared,
+                    _session: session,
+                }
+            }
+        }
     }
 
     /// 当前脏代次（写盘前快照用）。

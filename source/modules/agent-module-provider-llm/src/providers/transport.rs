@@ -38,10 +38,74 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 pub(super) const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// 连接阶段失败的重试次数（不含首次尝试）。
-const TRANSPORT_RETRIES: usize = 1;
+pub(crate) const TRANSPORT_RETRIES: usize = 1;
 
 /// 每次重试前的等待（抖动是毫秒级的，不需要长退避）。
-const TRANSPORT_BACKOFF_MS: [u64; 1] = [600];
+pub(crate) const TRANSPORT_BACKOFF_MS: [u64; 1] = [600];
+
+/// 瞬时网关故障的重试预算：1 次首发 + 2 次重试；退避 400ms / 1.2s。
+///
+/// **三家协议共用这一份**（OpenAI 兼容 / Anthropic / ChatGPT 订阅）。
+/// 此前各写一套：OpenAI 重试 2 次、Anthropic 完全没有、ChatGPT 3 次且只认
+/// 连接失败——同一个 429 在 Anthropic 通道会直接失败，在另外两家的表现也
+/// 各不相同。重试策略是**传输层**的事，不该由各家协议自己决定。
+pub(crate) const TRANSIENT_RETRIES: usize = 2;
+
+/// 每次瞬时失败重试前的等待（毫秒）。够短：不把用户等待拖成"卡住"。
+pub(crate) const TRANSIENT_BACKOFF_MS: [u64; TRANSIENT_RETRIES] = [400, 1200];
+
+/// 上游是否回了一个**瞬时**失败：429 / 5xx / 网关转述的 400 server_error。
+///
+/// 这三种重发是安全的：chat 请求无副作用；流式重发只发生在**读到任何字节
+/// 之前**（握手阶段）。body 级错误（解码失败、200 但内容坏）一律不重发。
+pub(crate) fn is_transient_gateway_error(status: u16, body: &str) -> bool {
+    matches!(status, 429 | 500..=599)
+        || (status == 400
+            && (body.contains("\"type\":\"server_error\"")
+                || body.contains("Upstream request failed")))
+}
+
+/// 一次请求握手的结果（见 [`send_with_transient_retry`]）。
+pub(crate) enum Handshake {
+    /// 成功：响应体还没读，调用方可直接 `bytes_stream()` / `body_text()`。
+    Ok(reqwest::Response),
+    /// 失败且不值得重试：状态 + 已读出的正文。调用方据此拼错误，或做特定
+    /// 字段的重发判断（如某些网关不认 `stream_options`）。
+    Failed(reqwest::StatusCode, String),
+}
+
+/// 握手 = 连接重试（[`send_with_retry`]）+ 瞬时网关失败退避重发。
+///
+/// 三家协议共用同一口径；`send` 每次重建请求（`RequestBuilder` 在 `send()`
+/// 时被消费）。重发安全性见 [`is_transient_gateway_error`]。
+pub(crate) async fn send_with_transient_retry<F>(send: F) -> Result<Handshake, LlmError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let mut attempt = 0usize;
+    loop {
+        let response = send_with_retry(&send).await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(Handshake::Ok(response));
+        }
+        let text = body_text(response).await?;
+        if attempt < TRANSIENT_RETRIES && is_transient_gateway_error(status.as_u16(), &text) {
+            let backoff = TRANSIENT_BACKOFF_MS[attempt];
+            attempt += 1;
+            tracing::warn!(
+                status = status.as_u16(),
+                attempt,
+                backoff_ms = backoff,
+                body = %echo_defs::token::truncate(&text, 200),
+                "upstream transient failure; retrying"
+            );
+            tokio::time::sleep(Duration::from_millis(backoff)).await;
+            continue;
+        }
+        return Ok(Handshake::Failed(status, text));
+    }
+}
 
 /// provider 出站客户端该走哪条路。
 ///
@@ -239,6 +303,25 @@ mod tests {
             "应附上 source 链（否则仍然看不出失败在哪一跳）: {text}"
         );
         assert!(retryable(&error), "拒绝连接属于可重试的连接失败: {text}");
+    }
+
+    #[test]
+    fn transient_gateway_error_policy_is_shared() {
+        // 429 / 5xx 是瞬时故障；其它 4xx 与 200 不是。
+        assert!(is_transient_gateway_error(429, ""));
+        assert!(is_transient_gateway_error(500, "oops"));
+        assert!(is_transient_gateway_error(503, ""));
+        assert!(!is_transient_gateway_error(401, ""));
+        assert!(!is_transient_gateway_error(400, "bad request"));
+        // 网关把上游失败转述成 400 的两种已知形态。
+        assert!(is_transient_gateway_error(
+            400,
+            r#"{"type":"server_error"}"#
+        ));
+        assert!(is_transient_gateway_error(400, "Upstream request failed"));
+        // 预算：1 次首发 + 2 次重试，退避递增。
+        assert_eq!(TRANSIENT_RETRIES, 2);
+        assert!(TRANSIENT_BACKOFF_MS[0] < TRANSIENT_BACKOFF_MS[1]);
     }
 
     #[test]

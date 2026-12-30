@@ -104,7 +104,7 @@ impl TrunkStore {
     /// - 压缩互斥同 [`Self::clear_history`]（清理与压缩落地竞争同样会
     ///   让旧事件被 replace_all 复活）。
     pub async fn clear_session(&self, session_id: &str) -> Result<(), PersistSaveError> {
-        let _compact_guard = self.compact_lock().await;
+        let _compact_guard = self.compact_lock_scoped(Some(session_id)).await;
         let (removed, timeline_removed, timeline_remaining) =
             self.clear_session_in_memory(session_id);
         self.save_now_checked().await?;
@@ -281,7 +281,7 @@ impl TrunkStore {
         // 压缩互斥仍贯穿全程：压缩的 replace_all / 另一次归档不能插入
         // “捕获快照 → 写归档 → 提交清理”之间，否则归档与清理会指向
         // 两个不可解释的状态。
-        let _compact_guard = self.compact_lock().await;
+        let _compact_guard = self.compact_lock_scoped(session.as_deref()).await;
         #[cfg(test)]
         let io_hook = self
             .hooks

@@ -139,6 +139,58 @@ impl RemoteSubagentAggregator {
         Some(Self::summarize(&key, group))
     }
 
+    /// 某条链路断开：该 peer 上**仍在飞**的成员一律按失败销账。
+    ///
+    /// 对端掉线后它名下的远程委派永远不会回 SubagentEvent——不清理的话，
+    /// 父 turn 的聚合摘要永不产出（模型永远等那条"全部完成"），分组与
+    /// `by_call` 条目也永久驻留。返回已闭合分组的摘要（由调用方投递）。
+    ///
+    /// 只标 `peer` 匹配且尚未终态的成员；其他成员（已成功 / 其他 peer）
+    /// 保持原样。组内全员终态才闭合——部分完成时返回空，等剩下的回来。
+    pub fn fail_peer(&self, peer: &str) -> Vec<AggregateSummary> {
+        // 先收集键，再改表：DashMap 的 iter() 持分片锁，边迭代边 remove
+        // 会自锁。
+        let keys: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|entry| {
+                entry
+                    .value()
+                    .members
+                    .iter()
+                    .any(|m| m.peer == peer && m.terminal.is_none())
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut summaries = Vec::new();
+        for key in keys {
+            let all_terminal = {
+                let Some(mut group) = self.groups.get_mut(&key) else {
+                    continue;
+                };
+                for member in group.members.iter_mut() {
+                    if member.peer == peer && member.terminal.is_none() {
+                        member.terminal = Some((
+                            SubagentStatus::Failed,
+                            Some(format!("对端链路已断开（{peer}）")),
+                        ));
+                    }
+                }
+                group.members.iter().all(|m| m.terminal.is_some())
+            };
+            if !all_terminal {
+                continue;
+            }
+            if let Some((_, group)) = self.groups.remove(&key) {
+                for member in &group.members {
+                    self.by_call.remove(&member.call_id);
+                }
+                summaries.push(Self::summarize(&key, group));
+            }
+        }
+        summaries
+    }
+
     /// 汇总文本：逐成员 `peer 状态 + 任务/结果摘要`，末尾成功 x/y。
     fn summarize(key: &str, group: Group) -> AggregateSummary {
         let total = group.members.len();
@@ -305,6 +357,41 @@ mod tests {
         // 组已移除：重复销账不再聚合。
         assert!(agg.settle("call-b", SubagentStatus::Failed, None).is_none());
         assert_eq!(agg.pending_groups(), 0);
+    }
+
+    #[test]
+    fn link_down_fails_pending_members_and_closes_the_group() {
+        let agg = RemoteSubagentAggregator::new();
+        agg.register("sess-1", "turn-1", "call-a", "node-a", "任务 A");
+        agg.register("sess-1", "turn-1", "call-b", "node-b", "任务 B");
+        // A 已完成；B 还在飞时 node-b 断链。
+        assert!(agg
+            .settle("call-a", SubagentStatus::Completed, Some("A 的结论".into()))
+            .is_none());
+        let summaries = agg.fail_peer("node-b");
+        assert_eq!(summaries.len(), 1, "断链应闭合整组并产出摘要");
+        let text = &summaries[0].text;
+        assert!(text.contains("成功 1/2"), "统计: {text}");
+        assert!(text.contains("对端链路已断开"), "失败原因: {text}");
+        assert_eq!(agg.pending_groups(), 0, "组应被移除");
+        // 已闭合：再断一次不再产出，重复销账也不产出。
+        assert!(agg.fail_peer("node-b").is_empty());
+        assert!(agg.settle("call-b", SubagentStatus::Failed, None).is_none());
+    }
+
+    #[test]
+    fn link_down_of_other_peer_leaves_the_group_pending() {
+        let agg = RemoteSubagentAggregator::new();
+        agg.register("sess-1", "turn-1", "call-a", "node-a", "任务 A");
+        agg.register("sess-1", "turn-1", "call-b", "node-b", "任务 B");
+        assert!(agg.fail_peer("node-a").is_empty(), "还有在飞成员，不该闭合");
+        assert_eq!(agg.pending_groups(), 1);
+        // B 随后正常完成 → 组闭合，A 计为断链失败。
+        let summary = agg
+            .settle("call-b", SubagentStatus::Completed, Some("B 的结论".into()))
+            .expect("all terminal → aggregate");
+        assert!(summary.text.contains("成功 1/2"), "{}", summary.text);
+        assert!(summary.text.contains("对端链路已断开"), "{}", summary.text);
     }
 
     #[test]

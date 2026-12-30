@@ -300,6 +300,9 @@ pub(crate) fn start_proxy_with(
     supervisor::wait_ready(&settings, Duration::from_secs(20))?;
     // 控制口一通就算起来了：订阅成员是异步拉的，等不到也不该把"启动失败"
     // 报给用户（代理已经在转发流量了）。
+    // 记下这次启动实际用的端口：之后设置里改 mixed_port 只是存盘，进程
+    // 还在旧端口上——`proxy_url()` 要按实际在听的那个给。
+    state.set_active_port(settings.mixed_port);
     state.set_running(true);
     on_step(StartStep::WaitingSubscription);
     let _ = supervisor::wait_provider(&settings, config::GROUP, Duration::from_secs(45));
