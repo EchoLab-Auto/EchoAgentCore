@@ -178,6 +178,10 @@ impl ChatGptAuth {
 /// 与会话/附件同一数据根（`~/.local/share/echo-agent-core/`）：登录态是
 /// "本机这份数据"的一部分，不是进程状态——重启、升级都该留着。
 pub fn auth_path() -> PathBuf {
+    #[cfg(test)]
+    if let Ok(path) = MOCK.try_with(|(path, _)| path.clone()) {
+        return path;
+    }
     auth_path_with(
         std::env::var_os("ECHO_CHATGPT_AUTH"),
         std::env::var_os("HOME"),
@@ -219,6 +223,7 @@ fn load_from(path: &std::path::Path) -> Result<Option<ChatGptAuth>, String> {
 ///
 /// 0600 不是可选项：这份文件等价于账户凭证，同机其它用户能读等于泄露。
 pub fn save(auth: &ChatGptAuth) -> Result<(), String> {
+    let _write = AUTH_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     save_to(&auth_path(), auth)
 }
 
@@ -259,6 +264,7 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
 
 /// 删除本地令牌（登出）。
 pub fn clear() -> Result<(), String> {
+    let _write = AUTH_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let path = auth_path();
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
@@ -1082,7 +1088,7 @@ pub async fn refresh_with_mode(
         ("client_id", CLIENT_ID),
     ];
     let response = client
-        .post(TOKEN_URL)
+        .post(refresh_url())
         .form(&form)
         .send()
         .await
@@ -1161,16 +1167,22 @@ fn truncate(text: &str, max: usize) -> String {
     text.chars().take(max).collect::<String>() + "…"
 }
 
-/// 串行化 ChatGPT 令牌刷新（进程级一把）。
-///
-/// refresh_token 是**轮换**的：两次并发刷新里后到的那个拿的是一份已经作废
-/// 的 refresh_token，换不回来——用户被迫重新登录。`refresh_after_unauthorized`
-/// 此前有一把锁、`ensure_fresh_with` 却没有：本地时钟过期的路径（两个请求
-/// 同时发现 `expires_at_ms` 已过）可以并发打到 token 端点，正是上面那个事故。
-///
-/// 两处共用这一把锁，且**拿锁后重新读盘**（`load()`）：等锁期间可能已经有人
-/// 刷新成功，此时直接返回它、不再重复刷新。
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static MOCK: (PathBuf, String);
+}
+
+fn refresh_url() -> String {
+    #[cfg(test)]
+    if let Ok(url) = MOCK.try_with(|(_, base)| format!("{base}/token")) {
+        return url;
+    }
+    TOKEN_URL.into()
+}
+
+// 所有自动续期共用异步锁；手工登录/登出只与最后的检查和提交互斥，不等网络。
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static AUTH_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 取一份**可用**的令牌：必要时自动刷新并写回磁盘。
 ///
@@ -1190,16 +1202,42 @@ pub async fn ensure_fresh_with(explicit: Option<&str>) -> Result<ChatGptAuth, St
     if !auth.is_expired() {
         return Ok(auth);
     }
+    refresh_snapshot(&auth, false, explicit, true).await
+}
+
+/// 只复用同一账号的新一代凭证。401 针对被拒的 access token，而非整个账号。
+pub(super) async fn refresh_snapshot(
+    snapshot: &ChatGptAuth,
+    unauthorized: bool,
+    explicit: Option<&str>,
+    allow_env: bool,
+) -> Result<ChatGptAuth, String> {
     let _guard = REFRESH_LOCK.lock().await;
-    // 拿锁后再读一次：等锁期间别的请求可能已经刷新并落盘。
-    let Some(current) = load()? else {
-        return Err("未登录 ChatGPT 订阅：先运行 `echo-agent-core login-chatgpt`".into());
-    };
-    if !current.is_expired() {
+    let path = auth_path();
+    let read = || load_from(&path)?.ok_or_else(|| "ChatGPT 已登出，请重新登录".to_string());
+    let current = read()?;
+    if snapshot.account_id.is_empty() || current.account_id != snapshot.account_id {
+        return Err("ChatGPT 账号已变更，请重新选择通道".into());
+    }
+    if current.usable()
+        && !current.is_expired()
+        && (!unauthorized || current.access_token != snapshot.access_token)
+    {
         return Ok(current);
     }
-    let fresh = refresh_with(&current, explicit).await?;
-    save(&fresh)?;
+    let fresh = refresh_with_mode(&current, explicit, allow_env).await?;
+    if !fresh.usable() || fresh.account_id != current.account_id {
+        return Err("ChatGPT 刷新响应缺失令牌或账号不匹配".into());
+    }
+    let _write = AUTH_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let latest = read()?;
+    if latest.account_id != current.account_id
+        || latest.access_token != current.access_token
+        || latest.refresh_token != current.refresh_token
+    {
+        return Err("ChatGPT 登录态已变更，取消令牌写回".into());
+    }
+    save_to(&path, &fresh)?;
     Ok(fresh)
 }
 
@@ -1213,24 +1251,16 @@ pub async fn ensure_fresh_with(explicit: Option<&str>) -> Result<ChatGptAuth, St
 /// （"Please try refreshing it"），而 refresh_token 仍然有效，换一份新令牌
 /// 立刻 200。只按本地时钟走，额度查询会一直失败到用户手工重新登录。
 ///
-/// `stale_access_token` 是刚被上游拒掉的那份：如果磁盘上已经是另一份令牌
-/// （别的请求刚刷过），直接返回它、不再重复刷新——refresh_token 是轮换的，
-/// 两次并发刷新里后到的那个会拿一份作废的输入去换。
+/// 兼容只传 token 的调用方：若读盘时 token 已变，无法证明账号一致，拒绝跨账号复用。
 pub async fn refresh_after_unauthorized(
     stale_access_token: &str,
     explicit: Option<&str>,
     allow_env: bool,
 ) -> Result<ChatGptAuth, String> {
-    let _guard = REFRESH_LOCK.lock().await;
-    let Some(current) = load()? else {
-        return Err("未登录 ChatGPT 订阅：先运行 `echo-agent-core login-chatgpt`".into());
-    };
-    if !current.access_token.is_empty() && current.access_token != stale_access_token {
-        return Ok(current);
-    }
-    let fresh = refresh_with_mode(&current, explicit, allow_env).await?;
-    save(&fresh)?;
-    Ok(fresh)
+    let snapshot = load()?
+        .filter(|a| a.access_token == stale_access_token)
+        .ok_or_else(|| "ChatGPT 登录态已变更".to_string())?;
+    refresh_snapshot(&snapshot, true, explicit, allow_env).await
 }
 
 #[cfg(test)]

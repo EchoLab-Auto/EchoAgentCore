@@ -102,7 +102,7 @@ impl LlmProvider for AnthropicProvider {
                 self.prompt_cache,
             );
         // 闭包而不是现成的 RequestBuilder：连接阶段失败要能重建请求重发
-        //（见 `super::transport::send_with_retry`）。
+        //（见 `super::transport::send_with_transient_retry`）。
         let send = || {
             self.client
                 .post(format!("{}/v1/messages", self.base_url))

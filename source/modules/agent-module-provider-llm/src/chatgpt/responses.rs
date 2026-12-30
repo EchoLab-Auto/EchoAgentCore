@@ -219,11 +219,9 @@ impl ChatGptProvider {
             return Ok(guard.clone());
         }
         let proxy = self.effective_proxy();
-        let refreshed = auth::refresh_with_mode(&guard, proxy.as_deref(), self.proxy_allow_env)
-        .await
+        let refreshed = auth::refresh_snapshot(&guard, false, proxy.as_deref(), self.proxy_allow_env)
+            .await
             .map_err(|error| LlmError::Config(format!("ChatGPT 令牌刷新失败：{error}")))?;
-        auth::save(&refreshed)
-            .map_err(|error| LlmError::Config(format!("ChatGPT 令牌写回失败：{error}")))?;
         *guard = refreshed.clone();
         Ok(refreshed)
     }
@@ -242,8 +240,9 @@ impl ChatGptProvider {
             return Ok(guard.clone());
         }
         let proxy = self.effective_proxy();
-        let refreshed = auth::refresh_after_unauthorized(
-            stale_access_token,
+        let refreshed = auth::refresh_snapshot(
+            &guard,
+            true,
             proxy.as_deref(),
             self.proxy_allow_env,
         )
@@ -254,6 +253,10 @@ impl ChatGptProvider {
     }
 
     fn endpoint(&self) -> String {
+        #[cfg(test)]
+        if let Ok(url) = auth::MOCK.try_with(|(_, base)| format!("{base}/responses")) {
+            return url;
+        }
         format!("{}/responses", auth::API_BASE)
     }
 }
@@ -310,75 +313,6 @@ impl LlmProvider for ChatGptProvider {
 
 /// `chat_stream` 的内部实现：`tx` 为 `None` 时只解析不投递（给 `chat()` 用）。
 impl ChatGptProvider {
-    /// 发请求，**只在连接层失败时**重试。
-    ///
-    /// # 为什么重试是安全的
-    ///
-    /// `is_connect()` 为真表示连接没建立起来（DNS / TCP / TLS / 代理 CONNECT
-    /// 任一环节失败）——请求字节一个都没到上游。这类失败是瞬时抖动
-    /// （节点切换、代理重启）的典型形态，重试能直接吸收掉。
-    ///
-    /// 反过来，body 发到一半断掉时 `is_connect()` 为假——那种情况**不能**
-    /// 重试：上游可能已经开始生成，重发等于让模型说两遍。
-    ///
-    /// 实测背景：线上出现过一次 756ms 的 `error sending request`，而连接
-    /// 超时是 15s——说明失败发生在建连途中而非等超时，正是这里处理的情形。
-    async fn send_with_retry(
-        &self,
-        auth: &ChatGptAuth,
-        payload: Vec<u8>,
-    ) -> Result<reqwest::Response, LlmError> {
-        // 重试预算与 openai / anthropic 共用同一张策略表（transport::TRANSIENT_*）：
-        // 连接失败与 429/5xx 都算可重发，退避一致。此前这里是 3 次 × 400ms 且
-        // 只认 connect——同一个 429 在三条通道上的行为各不相同。
-        use crate::providers::transport::{
-            TRANSIENT_BACKOFF_MS, TRANSIENT_RETRIES, TRANSPORT_BACKOFF_MS, TRANSPORT_RETRIES,
-        };
-        // 每轮重试用同一个 client（同一地址）；地址在这一次请求内变了只会
-        // 发生在"代理刚重启"这一瞬间，下一次请求自然会换成新的。
-        let client = self.client_now()?;
-        let mut connect_attempt = 0usize;
-        let mut transient_attempt = 0usize;
-        loop {
-            let outcome =
-                apply_request_headers(client.post(self.endpoint()), auth, &self.session_id)
-                    .body(payload.clone())
-                    .send()
-                    .await;
-            match outcome {
-                Ok(response) => {
-                    let status = response.status();
-                    // 429 / 5xx 是上游瞬时故障（请求无副作用，可安全重发）。
-                    if (status.as_u16() == 429 || status.is_server_error())
-                        && transient_attempt < TRANSIENT_RETRIES
-                    {
-                        let backoff = TRANSIENT_BACKOFF_MS[transient_attempt];
-                        transient_attempt += 1;
-                        tracing::warn!(
-                            status = status.as_u16(),
-                            attempt = transient_attempt,
-                            backoff_ms = backoff,
-                            "chatgpt 上游瞬时失败，重试"
-                        );
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
-                        continue;
-                    }
-                    return Ok(response);
-                }
-                Err(error) => {
-                    let described = auth::describe_transport_error(&error);
-                    if !(error.is_connect() && connect_attempt < TRANSPORT_RETRIES) {
-                        return Err(LlmError::Http(described));
-                    }
-                    let backoff = TRANSPORT_BACKOFF_MS[connect_attempt.min(TRANSPORT_BACKOFF_MS.len() - 1)];
-                    connect_attempt += 1;
-                    tracing::warn!(attempt = connect_attempt, %described, "chatgpt 连接失败，重试");
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
-                }
-            }
-        }
-    }
-
     async fn chat_stream_inner(
         &self,
         request: &ChatRequest,
@@ -395,34 +329,32 @@ impl ChatGptProvider {
         // 序列化只做一次。
         let payload = serde_json::to_vec(&body)
             .map_err(|error| LlmError::Parse(format!("请求体序列化失败：{error}")))?;
-        let mut response = match self.send_with_retry(&auth, payload.clone()).await {
-            Ok(response) => response,
-            Err(error) => return Err(error),
+        use crate::providers::transport::{Handshake, RetryBudget};
+        let mut budget = RetryBudget::default();
+        let mut renewed = false;
+        let response = loop {
+            let client = self.client_now()?;
+            let send = || {
+                apply_request_headers(client.post(self.endpoint()), &auth, &self.session_id)
+                    .body(payload.clone())
+            };
+            match budget.send(send, auth::describe_transport_error).await? {
+                Handshake::Ok(response) => break response,
+                Handshake::Failed(status, _) if status.as_u16() == 401 && !renewed => {
+                    renewed = true;
+                    auth = self.refresh_after_unauthorized(&auth.access_token).await?;
+                }
+                Handshake::Failed(status, text) => {
+                    let explained = auth::explain_http_error(status.as_u16(), &text);
+                    let hint = if status.as_u16() == 401 {
+                        "\n（ChatGPT 登录可能已失效：重新运行 `echo-agent-core login-chatgpt`）"
+                    } else {
+                        ""
+                    };
+                    return Err(LlmError::Api(format!("{explained}{hint}")));
+                }
+            }
         };
-        // 上游会用 401 `token_expired` 提前否掉本地还没到期的令牌（与额度
-        // 查询同一个坑，见 auth::refresh_after_unauthorized）：强制续期一次
-        // 并重发。只在 401 时做，且只做一次——再 401 说明续期也救不了。
-        if response.status().as_u16() == 401 {
-            auth = self.refresh_after_unauthorized(&auth.access_token).await?;
-            response = match self.send_with_retry(&auth, payload).await {
-                Ok(response) => response,
-                Err(error) => return Err(error),
-            };
-        }
-
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            // 地区封锁 / client 被拒这类"不是请求写错了"的失败，交给统一的
-            // 翻译给出可执行动作（配代理 / 改用官方客户端）。
-            let explained = auth::explain_http_error(status.as_u16(), &text);
-            let hint = if status.as_u16() == 401 {
-                "\n（ChatGPT 登录可能已失效：重新运行 `echo-agent-core login-chatgpt`）"
-            } else {
-                ""
-            };
-            return Err(LlmError::Api(format!("{explained}{hint}")));
-        }
 
         let mut accumulator = ChatStreamAccumulator::new();
         let mut stream = response.bytes_stream();
@@ -1610,3 +1542,6 @@ mod tests {
         assert_eq!(body["prompt_cache_key"], a.session_id);
     }
 }
+
+#[cfg(test)]
+mod retry_tests;

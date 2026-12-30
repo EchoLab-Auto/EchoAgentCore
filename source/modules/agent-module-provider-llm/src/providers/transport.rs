@@ -17,12 +17,7 @@
 //!    `error sending request for url (...)`，看不出失败在 DNS / TCP / TLS
 //!    哪一跳，下次出问题仍然只能靠猜。
 //!
-//! ## 为什么可以只看 `is_timeout()`
-//!
-//! 客户端**不设总超时**（思考模式 + 大 completion 预算下一次响应可以合法跑
-//! 好几分钟），所以 `reqwest::Error::is_timeout()` 只能来自 `connect_timeout`
-//! ——连接从未建立，重发不会造成重复计费。这也是本模块不重试 `is_body` /
-//! `is_decode` / `is_status` 的原因：那几种发生时上游可能已经处理了请求。
+//! 只有明确的连接失败可以重试。单独的 timeout 不能证明请求尚未发出。
 
 use std::time::Duration;
 
@@ -41,7 +36,7 @@ pub(super) const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const TRANSPORT_RETRIES: usize = 1;
 
 /// 每次重试前的等待（抖动是毫秒级的，不需要长退避）。
-pub(crate) const TRANSPORT_BACKOFF_MS: [u64; 1] = [600];
+pub(crate) const TRANSPORT_BACKOFF_MS: [u64; TRANSPORT_RETRIES] = [600];
 
 /// 瞬时网关故障的重试预算：1 次首发 + 2 次重试；退避 400ms / 1.2s。
 ///
@@ -74,36 +69,62 @@ pub(crate) enum Handshake {
     Failed(reqwest::StatusCode, String),
 }
 
-/// 握手 = 连接重试（[`send_with_retry`]）+ 瞬时网关失败退避重发。
-///
-/// 三家协议共用同一口径；`send` 每次重建请求（`RequestBuilder` 在 `send()`
-/// 时被消费）。重发安全性见 [`is_transient_gateway_error`]。
+/// 每个逻辑请求最多 1 次连接重试、2 次瞬时错误重试；协议补发不重置预算。
+#[derive(Default)]
+pub(crate) struct RetryBudget {
+    connects: usize,
+    transient: usize,
+}
+
 pub(crate) async fn send_with_transient_retry<F>(send: F) -> Result<Handshake, LlmError>
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
-    let mut attempt = 0usize;
-    loop {
-        let response = send_with_retry(&send).await?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(Handshake::Ok(response));
-        }
-        let text = body_text(response).await?;
-        if attempt < TRANSIENT_RETRIES && is_transient_gateway_error(status.as_u16(), &text) {
-            let backoff = TRANSIENT_BACKOFF_MS[attempt];
-            attempt += 1;
-            tracing::warn!(
-                status = status.as_u16(),
-                attempt,
-                backoff_ms = backoff,
-                body = %echo_defs::token::truncate(&text, 200),
-                "upstream transient failure; retrying"
-            );
+    RetryBudget::default().send(send, describe).await
+}
+
+impl RetryBudget {
+    pub(crate) async fn send(
+        &mut self,
+        build: impl Fn() -> reqwest::RequestBuilder,
+        describe_error: fn(&reqwest::Error) -> String,
+    ) -> Result<Handshake, LlmError> {
+        loop {
+            let backoff = match tokio::time::timeout(READ_IDLE_TIMEOUT, build().send()).await {
+                Ok(Ok(response)) => {
+                    let status = response.status();
+                    if status.is_success() {
+                        return Ok(Handshake::Ok(response));
+                    }
+                    let text = body_text(response).await?;
+                    if self.transient >= TRANSIENT_RETRIES
+                        || !is_transient_gateway_error(status.as_u16(), &text)
+                    {
+                        return Ok(Handshake::Failed(status, text));
+                    }
+                    let delay = TRANSIENT_BACKOFF_MS[self.transient];
+                    self.transient += 1;
+                    tracing::warn!(%status, attempt = self.transient, "retrying transient failure");
+                    delay
+                }
+                Ok(Err(error)) => {
+                    if self.connects >= TRANSPORT_RETRIES || !retryable(&error) {
+                        return Err(LlmError::Http(describe_error(&error)));
+                    }
+                    let delay = TRANSPORT_BACKOFF_MS[self.connects];
+                    self.connects += 1;
+                    tracing::warn!(attempt = self.connects, "retrying connection failure");
+                    delay
+                }
+                Err(_) => {
+                    return Err(LlmError::Http(format!(
+                        "send idle timeout: no response headers from upstream for {}s",
+                        READ_IDLE_TIMEOUT.as_secs()
+                    )))
+                }
+            };
             tokio::time::sleep(Duration::from_millis(backoff)).await;
-            continue;
         }
-        return Ok(Handshake::Failed(status, text));
     }
 }
 
@@ -184,44 +205,6 @@ pub fn client_with(choice: ChannelProxy<'_>) -> reqwest::Client {
     }
 }
 
-/// 发一次请求：读空闲超时 + 连接阶段失败重试一次。
-///
-/// 接收 `build` 而不是 `RequestBuilder`：重发必须能重建请求（`RequestBuilder`
-/// 在 `send()` 时被消费）。
-pub(super) async fn send_with_retry<F>(build: F) -> Result<reqwest::Response, LlmError>
-where
-    F: Fn() -> reqwest::RequestBuilder,
-{
-    let mut attempt = 0usize;
-    loop {
-        match tokio::time::timeout(READ_IDLE_TIMEOUT, build().send()).await {
-            Ok(Ok(response)) => return Ok(response),
-            Ok(Err(error)) => {
-                let detail = describe(&error);
-                if attempt < TRANSPORT_RETRIES && retryable(&error) {
-                    let backoff = TRANSPORT_BACKOFF_MS[attempt.min(TRANSPORT_BACKOFF_MS.len() - 1)];
-                    attempt += 1;
-                    tracing::warn!(
-                        attempt,
-                        backoff_ms = backoff,
-                        error = %detail,
-                        "upstream connection failed; retrying once"
-                    );
-                    tokio::time::sleep(Duration::from_millis(backoff)).await;
-                    continue;
-                }
-                return Err(LlmError::Http(detail));
-            }
-            Err(_) => {
-                return Err(LlmError::Http(format!(
-                    "send idle timeout: no response headers from upstream for {}s",
-                    READ_IDLE_TIMEOUT.as_secs()
-                )))
-            }
-        }
-    }
-}
-
 /// 读响应体（同样只杀"无字节流动"，不设总时长）。
 pub(super) async fn body_text(response: reqwest::Response) -> Result<String, LlmError> {
     match tokio::time::timeout(READ_IDLE_TIMEOUT, response.text()).await {
@@ -233,16 +216,11 @@ pub(super) async fn body_text(response: reqwest::Response) -> Result<String, Llm
     }
 }
 
-/// 这个失败是否值得重发。
-///
-/// 只看"连接没建立"这一类（见模块文档）：`is_timeout()` 在本客户端上只能来自
-/// `connect_timeout`，`is_connect()` 是明确的连接失败。body / decode / status
-/// / redirect 全部不重发——那时上游可能已经处理过请求。
 fn retryable(error: &reqwest::Error) -> bool {
     if error.is_body() || error.is_decode() || error.is_status() || error.is_redirect() {
         return false;
     }
-    error.is_connect() || error.is_timeout()
+    error.is_connect()
 }
 
 /// 把 reqwest 错误展开成「一句话 + source 链」。
@@ -250,7 +228,7 @@ fn retryable(error: &reqwest::Error) -> bool {
 /// reqwest 的 `Display` 只给 `error sending request for url (...)`，看不出是
 /// DNS、TCP 还是 TLS 失败。source 链里才有 `dns error` /
 /// `tcp connect error` / `TLS handshake` 这类判据。
-fn describe(error: &reqwest::Error) -> String {
+pub(super) fn describe(error: &reqwest::Error) -> String {
     let mut out = error.to_string();
     let mut source = std::error::Error::source(error);
     let mut depth = 0;

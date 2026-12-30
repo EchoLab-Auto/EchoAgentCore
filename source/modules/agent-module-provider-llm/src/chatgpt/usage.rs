@@ -181,8 +181,8 @@ pub async fn fetch_usage_with(proxy_url: Option<&str>) -> Result<ChatGptUsage, S
         return Err("ChatGPT 令牌不完整（缺 account_id），请重新登录".into());
     }
     let client = auth::build_client_with(proxy_url)?;
-    fetch_usage_from(&client, USAGE_ENDPOINTS, &mut auth, |stale| async move {
-        auth::refresh_after_unauthorized(&stale, proxy_url, true).await
+    fetch_usage_from(&client, USAGE_ENDPOINTS, &mut auth, |snapshot| async move {
+        auth::refresh_snapshot(&snapshot, true, proxy_url, true).await
     })
     .await
 }
@@ -217,7 +217,7 @@ async fn fetch_usage_from<F, Fut>(
     refresh: F,
 ) -> Result<ChatGptUsage, String>
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(auth::ChatGptAuth) -> Fut,
     Fut: std::future::Future<Output = Result<auth::ChatGptAuth, String>>,
 {
     let mut refresh = Some(refresh);
@@ -228,8 +228,7 @@ where
                 Ok(usage) => return Ok(usage),
                 Err(failure) if failure.unauthorized && refresh.is_some() => {
                     let refresh = refresh.take().expect("上面刚判过 is_some");
-                    let stale = auth.access_token.clone();
-                    match refresh(stale).await {
+                    match refresh(auth.clone()).await {
                         Ok(fresh) => {
                             *auth = fresh;
                             // 用新令牌重试同一个端点。
@@ -573,7 +572,7 @@ mod tests {
         let usage = fetch_usage_from(&client, &[base.as_str()], &mut auth, move |stale| {
             let recorder = Arc::clone(&recorder);
             async move {
-                *recorder.lock().unwrap() = Some(stale);
+                *recorder.lock().unwrap() = Some(stale.access_token);
                 Ok(auth::ChatGptAuth {
                     access_token: "fresh-token".into(),
                     account_id: "acc-1".into(),

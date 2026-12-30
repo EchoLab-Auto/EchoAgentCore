@@ -226,8 +226,9 @@ impl LlmProvider for OpenAiProvider {
         //   * 400 且原因指向 `stream_options` → 去掉该字段重发一次（有些网关
         //     不认它；OpenAI/DeepSeek/Kimi 官方端点都支持，这是第三方代理保险）。
         let mut body = body;
+        let mut budget = super::transport::RetryBudget::default();
         let resp = loop {
-            match send_with_transient_retry(|| send(&body)).await? {
+            match budget.send(|| send(&body), super::transport::describe).await? {
                 Handshake::Ok(resp) => break resp,
                 Handshake::Failed(status, text) => {
                     if status.as_u16() == 400
@@ -286,53 +287,12 @@ impl LlmProvider for OpenAiProvider {
                 }
             }
         }
+        // 工具调用增量也已发送给消费者；不能再通过非流式重发补齐缺失的工具名。
         let response = acc.finish();
-        // 上游丢工具名的补救（2026-11-09）：整份流式响应里 tool_calls 全都没有
-        // 名字时，用**同一请求的非流式**通路重取一次。观测到丢名只发生在流式
-        // 转发路径上（非流式响应完整），所以这是最省的一次补救：一次额外请求
-        // 换回整轮可用，胜过让模型对着 `找不到工具: ` 空转几十次。
         if !response.tool_calls.is_empty()
-            && response
-                .tool_calls
-                .iter()
-                .all(|call| call.name.trim().is_empty())
+            && response.tool_calls.iter().all(|call| call.name.trim().is_empty())
         {
-            tracing::warn!(
-                model = %self.model,
-                calls = response.tool_calls.len(),
-                "streamed tool calls arrived without function names; retrying once (non-stream)"
-            );
-            match self.chat(request).await {
-                Ok(retry)
-                    if !retry.tool_calls.is_empty()
-                        && retry
-                            .tool_calls
-                            .iter()
-                            .all(|call| !call.name.trim().is_empty()) =>
-                {
-                    tracing::warn!(
-                        model = %self.model,
-                        calls = retry.tool_calls.len(),
-                        "non-stream retry recovered the tool names"
-                    );
-                    // 文本/思考沿用流式那份（已增量发过，不能重复），
-                    // 工具调用与用量以非流式为准。
-                    return Ok(ChatResponse {
-                        tool_calls: retry.tool_calls,
-                        usage: retry.usage,
-                        stop_reason: retry.stop_reason,
-                        ..response
-                    });
-                }
-                Ok(_) => {
-                    tracing::warn!(model = %self.model, "non-stream retry still has no tool names")
-                }
-                Err(error) => tracing::warn!(
-                    model = %self.model,
-                    error = %error,
-                    "non-stream retry failed"
-                ),
-            }
+            return Err(LlmError::Api("流式响应缺少工具名称".into()));
         }
         Ok(response)
     }
@@ -581,14 +541,6 @@ fn html_endpoint_hint(body: &str) -> &'static str {
     }
 }
 
-/// 上游瞬时故障判定（2026-11-09）。
-///
-/// 网关会把自己的**上游失败**包成 HTTP 400 + `{"type":"server_error"}`：
-/// 实测收到过 `Upstream request failed: [MissingParameter] Invalid request:
-/// missing required parameter trace_id: <hex>`——那是网关到后端的某次请求失败
-/// 后回吐的转述，请求体本身没问题（同一份请求隔一会儿再发就正常）。这类错误
-/// 必须与"请求本身有问题"分开：400 参数错、401 认证、404 端点都不会因为重发
-/// 而变好，重试纯浪费；5xx / 429 / 网关转述的上游失败就值得再试一次。
 fn role_str(role: echo_defs::message::ChatRole) -> &'static str {
     match role {
         echo_defs::message::ChatRole::System => "system",
