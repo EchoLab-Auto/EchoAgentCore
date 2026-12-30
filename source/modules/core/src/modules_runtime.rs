@@ -4,15 +4,9 @@
 //! 休眠（零行为变化）。
 //!
 //! 语义：
-//! - [`start_with_specs`]：`config_path.with_file_name("modules.toml")`
-//!   不存在 → `None`（debug 日志）。存在 → [`echo_module_loader::load`]
-//!   合成 / 校验模块树；失败 → warn + `None`。之后 best-effort 启动全部
-//!   enabled 的 stdio 模块（单个失败逐条 warn 但继续）。成功 →
-//!   `tracing::info!(count, skipped)` 并返回 [`ModuleRuntime`]。
-//! - [`ModuleRuntime::tools`]：全部已启动模块的远程工具模块实例
-//!   （`Arc<RemoteTool>`——`RemoteTool` 已实现 `agent_module_loop::tool::Tool`，
-//!   注册时可直接向上转型为 `Arc<dyn Tool>`；同时保留 `package()` 供注册
-//!   方打「按包分组」标签）。
+//! - [`StartupModules`]：启动时一次合成。无 profile 或解析失败时仍允许动态实例；
+//!   仅有基线时只供内置计划使用。重载重新解析，不复用启动快照。
+//! - [`module_tools`]：从同一轮模块句柄投影工具、包与模块归属。
 //! - [`ModuleRuntime::shutdown`]：5s 期限排空全部句柄（best-effort）。
 //! - [`dump_config`]：`dump-config` 子命令的实现——只合成不启动，把分层
 //!   合成树渲染回 TOML（每行带来源注释）。
@@ -26,7 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_module_loop::adapter::{CoreApiService, RemoteInstance, RemoteTool};
+use agent_module_loop::adapter::{CoreApiService, RemoteInstance};
 use echo_module_host::bootstrap::StartedModules;
 use echo_module_host::{HostServiceRegistry, ModuleSupervisor};
 
@@ -61,6 +55,10 @@ pub struct ModuleRuntime {
 
 /// 一次 [`ModuleRuntime::reload`] 的结果。
 pub struct ReloadOutcome {
+    /// 本轮对账的句柄与失败，避免组合根再次读取已被下一轮更新的镜像。
+    pub started: StartedModules,
+    /// 与本轮对账的条目同源，发布时不得重读文件。
+    pub origins: Vec<(String, String)>,
     /// 对账报告（启动 / 停止 / 热替换 / 重启 / 未变 / 失败）。
     pub report: echo_module_host::reconcile::ReconcileReport,
     /// 对账后的静态条目（已填上失败原因）。
@@ -139,7 +137,8 @@ pub async fn start_with_specs(
     register_host_services: impl FnOnce(&HostServiceRegistry),
     extra_specs: Vec<echo_module_host::bootstrap::LaunchSpec>,
 ) -> Option<ModuleRuntime> {
-    start_with_specs_and_secrets(config_path, register_host_services, extra_specs, None).await
+    let startup = StartupModules::load(config_path);
+    start_with_specs_and_secrets(&startup, register_host_services, extra_specs, None).await
 }
 
 /// [`start_with_specs`] 的完整版：额外拿到脱敏器，用于模块凭证的"写入即脱敏"。
@@ -147,38 +146,17 @@ pub async fn start_with_specs(
 /// 分成两个入口而不是加一个必填参数：测试与"没有脱敏器"的部署（极简宿主）
 /// 不该被迫构造一个 `Redactor` 才能启动模块。
 pub async fn start_with_specs_and_secrets(
-    config_path: &Path,
+    startup: &StartupModules,
     register_host_services: impl FnOnce(&HostServiceRegistry),
     extra_specs: Vec<echo_module_host::bootstrap::LaunchSpec>,
     redactor: Option<Arc<dyn echo_defs::sanitize::Redactor>>,
 ) -> Option<ModuleRuntime> {
-    let path = config_path.with_file_name("modules.toml");
-    let mut load_failed = false;
-    let mut entries: Vec<StaticModuleEntry> = Vec::new();
-    let (mut specs, skipped) = if path.exists() {
-        match echo_module_loader::load(&path) {
-            Ok(tree) => {
-                // 记下静态条目（进模块清单）+ 逐条诊断（同层重复 id 等）。
-                entries = static_entries(&tree);
-                echo_module_host::bootstrap::launch_specs(&tree)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "modules.toml load failed; continuing with dynamic specs only"
-                );
-                load_failed = true;
-                (Vec::new(), Vec::new())
-            }
-        }
-    } else {
-        tracing::debug!(
-            path = %path.display(),
-            "modules.toml not found; static subprocess modules dormant"
-        );
-        (Vec::new(), Vec::new())
-    };
+    // 仅有基线时内置计划生效，但不能唤醒静态子进程。
+    let profile = startup.tree().filter(|_| startup.has_profile);
+    let mut entries = profile.map(static_entries).unwrap_or_default();
+    let (mut specs, skipped) = profile
+        .map(echo_module_host::bootstrap::launch_specs)
+        .unwrap_or_default();
     if !extra_specs.is_empty() {
         tracing::info!(
             count = extra_specs.len(),
@@ -188,7 +166,7 @@ pub async fn start_with_specs_and_secrets(
     }
     // 无静态条目且无动态实例：休眠（非法 modules.toml 也按原语义休眠，
     // 不改变「错误配置 = 特性不启用」的行为）。
-    if specs.is_empty() && (!path.exists() || load_failed) {
+    if specs.is_empty() && profile.is_none() {
         return None;
     }
     // ── 模块配置的"运维基线"与"用户覆盖层" ──
@@ -273,7 +251,7 @@ pub async fn start_with_specs_and_secrets(
         snapshot: std::sync::RwLock::new(snapshot),
         entries: std::sync::RwLock::new(entries),
         dynamic_specs,
-        modules_toml: path.clone(),
+        modules_toml: startup.profile.clone(),
         reconcile: tokio::sync::Mutex::new(()),
         skipped,
         core_api,
@@ -430,6 +408,18 @@ pub struct RemoteInstanceHandle {
     pub inbound_rx: tokio::sync::mpsc::Receiver<agent_module_loop::adapter::IncomingMessage>,
 }
 
+/// 首次建人格和重载替换走同一条投影；归属模块决定 MCP 工具随谁门控。
+pub fn module_tools(started: &StartedModules) -> Vec<agent_module_loop::ModuleTool> {
+    agent_module_loop::adapter::tools_of(started)
+        .into_iter()
+        .map(|tool| {
+            let package = tool.package().map(str::to_string);
+            let module = tool.module().map(str::to_string);
+            agent_module_loop::ModuleTool::new(tool, package).with_module(module)
+        })
+        .collect()
+}
+
 impl ModuleRuntime {
     /// 当前句柄（同步镜像；对账后更新）。
     pub fn handles(&self) -> Vec<echo_module_host::supervisor::ModuleHandle> {
@@ -493,11 +483,6 @@ impl ModuleRuntime {
         self.snapshot
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// 全部已启动模块的远程工具模块实例（未注册工具贡献的模块贡献空表）。
-    pub fn tools(&self) -> Vec<Arc<RemoteTool>> {
-        agent_module_loop::adapter::tools_of(&self.started())
     }
 
     /// 全部已启动模块的模块实例贡献的远程模块实例（P1，2026-10 实例模块化）。
@@ -597,8 +582,16 @@ impl ModuleRuntime {
         *self
             .snapshot
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
-        Ok(ReloadOutcome { report, entries })
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = StartedModules {
+            handles: snapshot.handles.clone(),
+            errors: snapshot.errors.clone(),
+        };
+        Ok(ReloadOutcome {
+            started: snapshot,
+            report,
+            entries,
+            origins: config_origins(Some(&tree)),
+        })
     }
 }
 
@@ -714,34 +707,41 @@ pub fn ensure_modules_base(config_path: &Path, entries: &[(String, String)]) {
     );
 }
 
-/// 合成模块树：`modules.toml`（profile）+ 同目录的 `modules-base.toml`（基线）。
-///
-/// 判据是**两个文件任一存在**，不是只看 profile。基线本身就是一份能单独生效
-/// 的声明：用户删掉 profile、只想留一份基线时，基线必须仍然被读到——否则
-/// "删掉 modules.toml 回到隐式行为"会变成"基线的开关全部失效"，两个说法
-/// 矛盾，而后者更难查（配置还在，就是不生效）。
-///
-/// 返回 `None` 只表示**两个文件都没有**（外部模块特性休眠，与改造前一致）。
-fn load_tree(config_path: &Path) -> Option<echo_module_loader::LoadedTree> {
-    let profile = config_path.with_file_name("modules.toml");
-    let base = config_path.with_file_name(BASE_FILE_NAME);
-    let path = if profile.exists() {
-        profile
-    } else if base.exists() {
-        // 没有 profile 时直接以基线为入口：装载器会因为"文件名等于基线"而
-        // 跳过自动应用，正好读一次、不重复。
-        base
-    } else {
-        return None;
-    };
-    match echo_module_loader::load(&path) {
-        Ok(tree) => Some(tree),
-        Err(error) => {
-            // 与启动路径同款：坏文件 warn 后按"无配置"继续（内置模块照旧
-            // 全挂载），把可读错误留给用户从日志里看到具体哪一行坏了。
-            tracing::warn!(path = %path.display(), %error, "modules config load failed; builtin plan falls back to defaults");
+/// 启动专用。基线单独存在也能控制内置模块，但不是子进程的启动入口。
+/// 运行期只保留 profile 路径；reload 仍须重新解析，失败时不改现状。
+pub struct StartupModules {
+    profile: std::path::PathBuf,
+    has_profile: bool,
+    tree: Option<echo_module_loader::LoadedTree>,
+}
+
+impl StartupModules {
+    pub fn load(config_path: &Path) -> Self {
+        let profile = config_path.with_file_name("modules.toml");
+        let base = config_path.with_file_name(BASE_FILE_NAME);
+        let has_profile = profile.exists();
+        let path = if has_profile { &profile } else { &base };
+        let tree = if has_profile || base.exists() {
+            echo_module_loader::load(path)
+                .map_err(|error| {
+                    tracing::warn!(
+                        path = %path.display(), %error,
+                        "modules config load failed; using builtin defaults and dynamic specs only"
+                    );
+                })
+                .ok()
+        } else {
             None
+        };
+        Self {
+            profile,
+            has_profile,
+            tree,
         }
+    }
+
+    pub fn tree(&self) -> Option<&echo_module_loader::LoadedTree> {
+        self.tree.as_ref()
     }
 }
 
@@ -750,20 +750,13 @@ fn load_tree(config_path: &Path) -> Option<echo_module_loader::LoadedTree> {
 /// 只挑 `kind = "builtin"`：`stdio` 行走子进程启动路径（[`start_with_specs`]），
 /// 两类条目在同一次合成里共存、各管各的。
 ///
-/// 语义（与启动路径共用同一个 `load()`，所以不存在"dump 看到的树"与
-/// "装载的树"不一致）：
-/// - 文件不存在 / 解析失败 → **空计划**（外部模块特性休眠，或是坏文件——
-///   后者启动路径会 warn 并继续，这里同样不阻断启动：内置模块的缺省行为
-///   是"全挂载"，空计划正好等价于改造前的行为）；
-/// - 条目顺序即挂载顺序（`requires` 已在合成期拓扑排序过）；
-/// - `enabled = false` 的内置行 → 计划里保留但标记禁用：注册表仍会注册它
-///   （Panel 清单可见、可就地启用），只是启动时不挂载。
-///
-/// 未在计划里出现的内置模块仍按目录顺序挂载——见
-/// [`agent_module_host::resolve_mount_order`] 的说明。
-pub fn builtin_mount_plan(config_path: &Path) -> Vec<agent_module_host::MountStep> {
+/// 缺失或解析失败时返回空计划。显式禁用仍保留为步骤；外部模块默认关闭、
+/// 内核检查和服务排序由 [`crate::builtin_modules::startup_order`] 统一完成。
+pub fn builtin_mount_plan(
+    tree: Option<&echo_module_loader::LoadedTree>,
+) -> Vec<agent_module_host::MountStep> {
     use echo_module_loader::EntryKind;
-    let Some(tree) = load_tree(config_path) else {
+    let Some(tree) = tree else {
         return Vec::new();
     };
     tree.entries
@@ -771,23 +764,6 @@ pub fn builtin_mount_plan(config_path: &Path) -> Vec<agent_module_host::MountSte
         .filter(|entry| entry.kind == EntryKind::Builtin)
         .map(|entry| agent_module_host::MountStep::new(entry.id.clone(), entry.enabled))
         .collect()
-}
-
-/// `modules.toml` 里**任何 kind** 的条目 id（内置行 + 外部行）。
-///
-/// 与 [`builtin_mount_plan`] 的分工：那份只收 `kind = "builtin"`（它们决定
-/// 内置模块的挂载顺序与启停）；这份收全部——用于回答"部署方**显式提到**了
-/// 哪些 id"。
-///
-/// 为什么需要它：`main` 对"不在 `BUILTIN_MODULE_IDS` 里的模块"有一条默认
-/// 禁用的规则（外部仓的进程内可选模块必须显式启用）。判据此前只看**内置行**
-/// 计划，于是 `kind = "stdio"` 的外部模块行虽然写进了配置，仍被当成"没提到"
-/// → 默认 `enabled = false` → 注册表标记禁用 → persona 门控把它的工具包一并
-/// 关掉。实测症状：模块握手成功、贡献注册成功、面板可见，但模型没有那个工具。
-pub fn configured_entry_ids(path: &Path) -> std::collections::HashSet<String> {
-    load_tree(path)
-        .map(|tree| tree.entries.iter().map(|entry| entry.id.clone()).collect())
-        .unwrap_or_default()
 }
 
 /// `modules.toml` 里内置行（`kind = "builtin"`）的 `[module.config]` → 配置表。
@@ -802,9 +778,11 @@ pub fn configured_entry_ids(path: &Path) -> std::collections::HashSet<String> {
 ///
 /// 降级：文件不存在 / 解析失败 / 该行没写 `[module.config]` → 空表
 /// （与 [`config_origins`] 同款：配置缺失不该阻断启动）。
-pub fn builtin_configs(config_path: &Path) -> Vec<(String, serde_json::Value)> {
+pub fn builtin_configs(
+    tree: Option<&echo_module_loader::LoadedTree>,
+) -> Vec<(String, serde_json::Value)> {
     use echo_module_loader::EntryKind;
-    let Some(tree) = load_tree(config_path) else {
+    let Some(tree) = tree else {
         return Vec::new();
     };
     tree.entries
@@ -829,20 +807,14 @@ pub fn builtin_configs(config_path: &Path) -> Vec<(String, serde_json::Value)> {
 /// 配置未提及的模块不会出现在结果里（调用方保持空串 = 编译内置的缺省）。
 /// 文件不存在 / 解析失败 → 空表（与 [`builtin_mount_plan`] 同款降级：
 /// 展示信息缺失不该阻断启动）。
-pub fn config_origins(config_path: &Path) -> Vec<(String, String)> {
-    let Some(tree) = load_tree(config_path) else {
+pub fn config_origins(tree: Option<&echo_module_loader::LoadedTree>) -> Vec<(String, String)> {
+    let Some(tree) = tree else {
         return Vec::new();
     };
-    let profile_name = config_path
-        .with_file_name("modules.toml")
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("modules.toml")
-        .to_string();
     tree.entries
         .iter()
         .map(|entry| {
-            let origin = if entry.layer_source == profile_name {
+            let origin = if entry.layer_source == "modules.toml" {
                 // 本文件行内条目：直接报文件名，不必说第几层。
                 entry.layer_source.clone()
             } else {
@@ -853,11 +825,45 @@ pub fn config_origins(config_path: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+impl StaticModuleEntry {
+    pub fn enabled_external(&self) -> bool {
+        self.kind != "builtin" && self.enabled
+    }
+}
+
+/// 启动与重载共用投影，保留禁用条目的诊断信息；不发布环境变量值。
+pub fn publish_entry_metadata(
+    host: &agent_module_host::ModuleHost,
+    config_path: &Path,
+    entries: &[StaticModuleEntry],
+) {
+    let source_path = config_path
+        .with_file_name("modules.toml")
+        .display()
+        .to_string();
+    host.set_definitions(entries.iter().filter(|e| e.kind != "builtin").map(|entry| {
+        (
+            entry.id.clone(),
+            echo_module::ModuleDefinition {
+                source_path: source_path.clone(),
+                command: entry.command.clone(),
+                args: entry.args.clone(),
+                env_keys: entry.env_keys.clone(),
+            },
+        )
+    }));
+    host.set_module_errors(
+        entries
+            .iter()
+            .filter_map(|entry| entry.error.clone().map(|error| (entry.id.clone(), error))),
+    );
+}
+
 /// 已被外部条目顶替的内置模块 id 集合（装配期从模块目录里摘掉它们）。
 pub fn external_replaced_ids(entries: &[StaticModuleEntry]) -> std::collections::HashSet<String> {
     entries
         .iter()
-        .filter(|entry| entry.kind != "builtin" && entry.enabled)
+        .filter(|entry| entry.enabled_external())
         .map(|entry| entry.id.clone())
         .collect()
 }
@@ -878,6 +884,80 @@ mod tests {
             "echo-core-modules-{tag}-{}-{nanos}-{n}",
             std::process::id()
         ))
+    }
+
+    #[tokio::test]
+    async fn startup_uses_one_generation_even_if_profile_changes_before_launch() {
+        let dir = unique_dir("startup-snapshot");
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = dir.join("modules.toml");
+        let config = dir.join("core.toml");
+        ensure_modules_base(&config, &[("test.base".into(), "base".into())]);
+        std::fs::write(
+            &profile,
+            r#"[[module]]
+id = "test.old"
+kind = "builtin"
+enabled = false
+[module.config]
+revision = 1
+[[module]]
+id = "test.external"
+kind = "stdio"
+command = "/nonexistent/test"
+enabled = false
+"#,
+        )
+        .unwrap();
+        let startup = StartupModules::load(&config);
+        std::fs::write(&profile, "[[module]]\nid='test.new'\nkind='builtin'\n").unwrap();
+        let runtime = start_with_specs_and_secrets(&startup, |_| {}, vec![], None)
+            .await
+            .unwrap();
+        assert!(runtime.entry("test.external").is_some());
+        assert!(runtime.entry("test.new").is_none());
+        let plan = builtin_mount_plan(startup.tree());
+        assert!(plan.iter().any(|s| s.id == "test.old" && !s.enabled));
+        assert_eq!(
+            builtin_configs(startup.tree()),
+            [("test.old".into(), serde_json::json!({"revision":1}))]
+        );
+        let origins = config_origins(startup.tree());
+        assert!(origins
+            .iter()
+            .any(|(id, origin)| id == "test.base" && origin.starts_with(BASE_FILE_NAME)));
+        assert!(origins.contains(&("test.old".into(), "modules.toml".into())));
+        let outcome = runtime.reload().await.unwrap();
+        assert!(outcome
+            .origins
+            .contains(&("test.new".into(), "modules.toml".into())));
+        assert!(runtime.entry("test.old").is_none());
+        assert_eq!(config_origins(startup.tree()), origins);
+        runtime.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn baseline_alone_controls_builtins_without_waking_subprocesses() {
+        let dir = unique_dir("base-only");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(BASE_FILE_NAME),
+            "[[module]]\nid='test.off'\nkind='builtin'\nenabled=false\n",
+        )
+        .unwrap();
+        let startup = StartupModules::load(&dir.join("core.toml"));
+        assert!(!builtin_mount_plan(startup.tree())[0].enabled);
+        std::fs::write(dir.join("modules.toml"), "").unwrap();
+        assert!(start_with_specs_and_secrets(
+            &startup,
+            |_| panic!("unexpected launch"),
+            vec![],
+            None
+        )
+        .await
+        .is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// modules.toml 不存在 → None（特性休眠，零行为变化）。
@@ -954,6 +1034,10 @@ mod tests {
         )
         .expect("write modules.toml");
         let outcome = runtime.reload().await.expect("reload must succeed");
+        assert!(outcome
+            .origins
+            .contains(&("reload.b".into(), "modules.toml".into())));
+        assert!(outcome.started.errors.iter().any(|(id, _)| id == "reload.b"));
         assert_eq!(outcome.entries.len(), 2, "entries 按新配置重建");
         assert!(
             outcome
@@ -1070,7 +1154,10 @@ mod tests {
     fn builtin_plan_is_empty_without_modules_toml() {
         let dir = unique_dir("plan-missing");
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        assert!(builtin_mount_plan(&dir.join("echo-agent-core.toml")).is_empty());
+        assert!(
+            builtin_mount_plan(StartupModules::load(&dir.join("echo-agent-core.toml")).tree())
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1088,7 +1175,8 @@ mod tests {
         )
         .expect("write profile");
 
-        let plan = builtin_mount_plan(&dir.join("echo-agent-core.toml"));
+        let plan =
+            builtin_mount_plan(StartupModules::load(&dir.join("echo-agent-core.toml")).tree());
         let ids: Vec<&str> = plan.iter().map(|step| step.id.as_str()).collect();
         assert_eq!(ids, vec!["skills.dir", "tools.builtin"], "{plan:?}");
         assert!(plan[0].enabled, "缺省 enabled = true");
@@ -1103,7 +1191,10 @@ mod tests {
         let dir = unique_dir("plan-broken");
         std::fs::create_dir_all(&dir).expect("create temp dir");
         std::fs::write(dir.join("modules.toml"), "not = valid = toml [[[").expect("write toml");
-        assert!(builtin_mount_plan(&dir.join("echo-agent-core.toml")).is_empty());
+        assert!(
+            builtin_mount_plan(StartupModules::load(&dir.join("echo-agent-core.toml")).tree())
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1114,7 +1205,10 @@ mod tests {
     fn builtin_configs_empty_without_modules_toml() {
         let dir = unique_dir("cfg-missing");
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        assert!(builtin_configs(&dir.join("echo-agent-core.toml")).is_empty());
+        assert!(
+            builtin_configs(StartupModules::load(&dir.join("echo-agent-core.toml")).tree())
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1134,7 +1228,8 @@ mod tests {
         )
         .expect("write profile");
 
-        let configs = builtin_configs(&dir.join("echo-agent-core.toml"));
+        let configs =
+            builtin_configs(StartupModules::load(&dir.join("echo-agent-core.toml")).tree());
         assert_eq!(configs.len(), 1, "只有管理面写了 config: {configs:?}");
         assert_eq!(configs[0].0, "echo-agent.management.panel");
         assert_eq!(configs[0].1["address"], "127.0.0.1:8737");
@@ -1147,7 +1242,10 @@ mod tests {
         let dir = unique_dir("cfg-broken");
         std::fs::create_dir_all(&dir).expect("create temp dir");
         std::fs::write(dir.join("modules.toml"), "not = valid = toml [[[").expect("write toml");
-        assert!(builtin_configs(&dir.join("echo-agent-core.toml")).is_empty());
+        assert!(
+            builtin_configs(StartupModules::load(&dir.join("echo-agent-core.toml")).tree())
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1176,7 +1274,9 @@ mod tests {
             },
         );
         let host = agent_module_host::ModuleHost::new();
-        host.set_configs(builtin_configs(&dir.join("echo-agent-core.toml")));
+        host.set_configs(builtin_configs(
+            StartupModules::load(&dir.join("echo-agent-core.toml")).tree(),
+        ));
         host.register_and_mount(Arc::new(module)).expect("mount ok");
 
         assert_eq!(seen.lock().unwrap().as_deref(), Some("127.0.0.1:9999"));
@@ -1185,7 +1285,7 @@ mod tests {
 
     // ── 内置模块基线（modules-base.toml）────────────────────────────
 
-    /// `configured_entry_ids` 收**全部 kind**（内置行 + 外部行）。
+    /// 启用的外部行生成门控壳，不能与内置行计划混用。
     ///
     /// 这条守的是一次实测事故（2026-11-21 清单外置）：`main` 对"不在
     /// `BUILTIN_MODULE_IDS` 的模块"默认禁用，判据此前只看内置行计划，于是
@@ -1193,7 +1293,7 @@ mod tests {
     /// persona 门控把它的工具包关掉。症状是模块明明起来了、面板也看得见，
     /// 但模型没有那个工具。
     #[test]
-    fn configured_entry_ids_covers_every_entry_kind() {
+    fn only_enabled_external_rows_supply_shells() {
         let dir = unique_dir("cfg-entry-ids");
         std::fs::create_dir_all(&dir).expect("create temp dir");
         std::fs::write(
@@ -1203,18 +1303,13 @@ mod tests {
              command = \"/tmp/x.so\"\n",
         )
         .expect("write profile");
-        let ids = configured_entry_ids(&dir.join("echo-agent-core.toml"));
-        assert!(ids.contains("a.builtin"), "内置行要收");
-        assert!(
-            ids.contains("a.external"),
-            "stdio 行要收（否则会被默认禁用）"
+        let startup = StartupModules::load(&dir.join("echo-agent-core.toml"));
+        let ids = external_replaced_ids(&static_entries(startup.tree().unwrap()));
+        assert_eq!(
+            ids,
+            std::collections::HashSet::from(["a.external".to_string()])
         );
-        assert!(
-            ids.contains("a.disabled"),
-            "显式 enabled=false 的行也算\"部署方提到了\"——关掉它是它的意图，而不是\"没提\""
-        );
-        // 内置行计划仍然只收 builtin（两份视图的分工不能混）。
-        let plan = builtin_mount_plan(&dir.join("echo-agent-core.toml"));
+        let plan = builtin_mount_plan(startup.tree());
         assert_eq!(plan.len(), 1, "builtin_mount_plan 只收内置行：{plan:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1247,7 +1342,7 @@ mod tests {
             "内置行的 name 字段不生效，不该写成键"
         );
 
-        let plan = builtin_mount_plan(&config);
+        let plan = builtin_mount_plan(StartupModules::load(&config).tree());
         let ids: Vec<&str> = plan.iter().map(|step| step.id.as_str()).collect();
         assert_eq!(ids, vec!["echo-agent.tools", "echo-agent.skills"]);
         assert!(plan.iter().all(|step| step.enabled), "生成的基线全部启用");
@@ -1293,7 +1388,7 @@ mod tests {
         )
         .expect("write profile");
 
-        let plan = builtin_mount_plan(&config);
+        let plan = builtin_mount_plan(StartupModules::load(&config).tree());
         assert_eq!(plan.len(), 1, "只有基线里的 builtin 行进计划");
         assert_eq!(plan[0].id, "echo-agent.tools");
         assert!(!plan[0].enabled, "基线写 enabled = false 必须生效");
@@ -1308,7 +1403,10 @@ mod tests {
     fn config_origins_empty_without_modules_toml() {
         let dir = unique_dir("origins-missing");
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        assert!(config_origins(&dir.join("echo-agent-core.toml")).is_empty());
+        assert!(
+            config_origins(StartupModules::load(&dir.join("echo-agent-core.toml")).tree())
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1331,7 +1429,7 @@ mod tests {
         .expect("write profile");
 
         let origins: std::collections::HashMap<String, String> =
-            config_origins(&dir.join("echo-agent-core.toml"))
+            config_origins(StartupModules::load(&dir.join("echo-agent-core.toml")).tree())
                 .into_iter()
                 .collect();
         // bundle 里的行：报 bundle 文件名 + 层号。

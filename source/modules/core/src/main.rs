@@ -1137,6 +1137,7 @@ async fn run_core_inner(
         .or_else(|| cfg.instances.iter().next())
         .map(|(name, _)| name.clone())
         .unwrap_or_default();
+    // 这里只决定启动时给谁分配实例，不替代挂载事件触发的运行期门控。
     // persona 门控：启用了 `echo-agent.instance.<platform>` 的人格各自获得实例
     // （未配置实例时自动建档），legacy 单实例部署行为不变。
     let platform_enabled_personas: Vec<String> = cfg
@@ -1312,9 +1313,18 @@ async fn run_core_inner(
     // P2：模块启动前注册宿主服务——子进程模块经 HostCall 回呼
     // `"sanitizer"`（redact / scan / register_secret），与进程内模块
     // 共用同一脱敏器实例。
+    // 在首次装载前用静态目录生成基线；外部替换和实例不改变基线成员。
+    let version = env!("CARGO_PKG_VERSION");
+    let mut catalog = crate::builtin_modules::catalog_with(
+        version,
+        external_builtin_modules(version, &cfg.core),
+    )?;
+    let baseline = builtin_modules::baseline_entries(&catalog);
+    modules_runtime::ensure_modules_base(&args.config_path(), &baseline);
+    let startup = modules_runtime::StartupModules::load(&args.config_path());
     let module_runtime: Option<std::sync::Arc<modules_runtime::ModuleRuntime>> =
         modules_runtime::start_with_specs_and_secrets(
-            &args.config_path(),
+            &startup,
             |services| {
                 if let Some(redactor) = &redactor {
                     services.register(
@@ -1413,13 +1423,6 @@ async fn run_core_inner(
         }
         map
     };
-    let module_tools: std::sync::Arc<Vec<std::sync::Arc<agent_module_loop::adapter::RemoteTool>>> =
-        std::sync::Arc::new(
-            module_runtime
-                .as_ref()
-                .map(|r| r.tools())
-                .unwrap_or_default(),
-        );
     // 工作区状态镜像（每个 persona 一份）：模块 emit `workspace.changed` 时
     // 由事件桥写入，宿主读它渲染会话通道 / 广播列表。
     let workspace_mirrors: std::sync::Arc<
@@ -1431,7 +1434,8 @@ async fn run_core_inner(
         >,
     > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let factory_workspace_mirrors = workspace_mirrors.clone();
-    let factory_module_tools = module_tools.clone();
+    // 重载后新建的人格也必须读取当前工具，不能捕获启动期工具表。
+    let factory_module_runtime = module_runtime.clone();
 
     // 多人格装配闭包：persona id + profile -> 独立 Agent 实例。
     // 用 Arc 包一层：supervisor 与"进程级核心服务代理"共用同一装配逻辑；
@@ -1513,7 +1517,6 @@ async fn run_core_inner(
             let outbound_policy = factory_outbound_policy;
             let config_store_path = factory_config_path.clone();
             let agents_config_store = factory_config_store.clone();
-            let pt = factory_module_tools.clone();
             let workspace_mirrors = factory_workspace_mirrors.clone();
             let tool_ctx = tool_ctx.clone();
             let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1658,14 +1661,11 @@ async fn run_core_inner(
                 // 内置实现保持不变——否则 `register` 的覆盖语义会让模块悄悄
                 // 顶掉内置实现（内置工具外迁为模块后 `calculator` /
                 // `web_search` 曾经如此，线上只能看到"功能还在但行为变了"）。
-                let registration = t.register_module_tools(pt.iter().map(|tool| {
-                    agent_module_loop::ModuleTool::new(
-                        tool.clone() as std::sync::Arc<dyn agent_module_loop::Tool>,
-                        tool.package().map(str::to_string),
-                    )
-                    // 归属模块（模块附带接入的 MCP）：随模块人格勾选生效。
-                    .with_module(tool.module().map(str::to_string))
-                }));
+                let tools = factory_module_runtime
+                    .as_ref()
+                    .map(|runtime| modules_runtime::module_tools(&runtime.started()))
+                    .unwrap_or_default();
+                let registration = t.register_module_tools(tools);
                 for (name, package) in &registration.skipped {
                     tracing::warn!(
                         persona = %id,
@@ -1993,20 +1993,12 @@ async fn run_core_inner(
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     // 外部模块的**门控壳** id（`modules.toml` 里启用的进程外条目）：运行期
     // 对账按条目增删壳体（新条目补壳、删掉的摘壳）。
-    let module_shell_ids: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(
-            module_runtime
-                .as_ref()
-                .map(|runtime| {
-                    runtime
-                        .entries()
-                        .into_iter()
-                        .filter(|entry| entry.kind != "builtin" && entry.enabled)
-                        .map(|entry| entry.id)
-                        .collect()
-                })
-                .unwrap_or_default(),
-        ));
+    let startup_entries = module_runtime
+        .as_ref()
+        .map(|rt| rt.entries())
+        .unwrap_or_default();
+    let replaced_by_external = modules_runtime::external_replaced_ids(&startup_entries);
+    let module_shell_ids = Arc::new(std::sync::Mutex::new(replaced_by_external.clone()));
     {
         use echo_module::MountContext;
 
@@ -2069,7 +2061,6 @@ async fn run_core_inner(
             ));
         }
 
-        let version = env!("CARGO_PKG_VERSION");
         // 配置化组合（P4）：内置模块的**构造**留在代码里（mount 闭包要
         // 捕获运行期句柄：端口 / token / 实例句柄 / broker…），但**集合、
         // 顺序、启用状态**交给 modules.toml——构造结果先进"内置目录"，
@@ -2146,10 +2137,6 @@ async fn run_core_inner(
         // 实测的两条硬错误就是这个缺口的症状（2026-11 清单模块外置时）：
         //     module id already registered: echo-agent.checklist
         //     service key `echo-agent.checklist.tools` is already provided
-        let replaced_by_external: std::collections::HashSet<String> = module_runtime
-            .as_ref()
-            .map(|runtime| modules_runtime::external_replaced_ids(&runtime.entries()))
-            .unwrap_or_default();
         {
             let version = version.to_string();
             // 人格目录的工厂闭包要 `'static`：把宿主默认值先取出来（`cfg`
@@ -2180,11 +2167,6 @@ async fn run_core_inner(
             }));
         }
 
-        // ── 内置模块目录：零参数（纯静态：这个二进制里有什么）──
-        let mut catalog = crate::builtin_modules::catalog_with(
-            version,
-            external_builtin_modules(version, &cfg.core),
-        )?;
         if !replaced_by_external.is_empty() {
             let before = catalog.len();
             catalog.retain(|module| {
@@ -2206,23 +2188,10 @@ async fn run_core_inner(
         if let Some(platform) = (!platform.is_empty()).then_some(platform.as_str()) {
             catalog.push(crate::builtin_modules::instance_module(version, platform));
         }
-        for entry in module_runtime
-            .as_ref()
-            .map(|runtime| {
-                runtime
-                    .entries()
-                    .into_iter()
-                    .filter(|entry| entry.kind != "builtin")
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
+        for entry in startup_entries
+            .iter()
+            .filter(|entry| entry.enabled_external())
         {
-            // `enabled = false` 的条目直接不进目录：不注册、不出现在清单。
-            // 清单的语义是「当前挂载的模块」，配置关掉的条目连"存在"都不该
-            // 上报（否则用户看到一条永远点不亮的死条目）。
-            if !entry.enabled {
-                continue;
-            }
             let entry = crate::builtin_modules::ExternalEntry {
                 id: entry.id.clone(),
                 name: entry.name.clone(),
@@ -2231,34 +2200,13 @@ async fn run_core_inner(
             catalog.push(crate::builtin_modules::external_module(version, &entry));
         }
 
-        // ── 内置模块基线（`modules-base.toml`）──
-        //
-        // 缺失时按**当前目录**生成：内置模块的集合与顺序此前是隐式的
-        // （配置不提也照样挂载），结果是"这份部署到底装了什么、什么顺序"
-        // 只能去面板里翻，而顺序在面板里调不了。写进文件就变成可读可改。
-        //
-        // 只收 `BUILTIN_MODULE_IDS`（编译进 Core 的这批）：外部仓模块与
-        // 子进程模块归 `modules.toml` 追加——那是"部署方装了什么"，与
-        // "宿主带了什么"不是一回事。实例模块（由 `[instances.<平台>]`
-        // 派生）同属部署配置，也不进基线。
-        {
-            let baseline: Vec<(String, String)> = catalog
-                .iter()
-                .filter(|module| {
-                    agent_module_host::BUILTIN_MODULE_IDS.contains(&module.manifest().id.as_str())
-                })
-                .map(|module| (module.manifest().id.clone(), module.manifest().name.clone()))
-                .collect();
-            modules_runtime::ensure_modules_base(&args.config_path(), &baseline);
-        }
-
         // 模块清单的来源层（面板展示「这行配置来自 modules.toml 的哪一层」）：
         // 配置未提及的模块保持空串 = 编译内置的缺省行为。
         //
         // 这两处登记**必须在任何 mount 之前**（`mount` 取的是当时登记的值），
         // 也必须排在基线生成之后——否则第一次启动读到的是还没有基线文件的
         // 那一版树，`config_origins` 会少一层来源，要到重启才对上。
-        module_host.set_config_origins(modules_runtime::config_origins(&args.config_path()));
+        module_host.set_config_origins(modules_runtime::config_origins(startup.tree()));
         // 面板安装信息（2026-12）：模块包存储区的 `install.json` → `ModuleInfo.install`。
         // 面板「安装方式」那一行读它；没有记录的模块（内置 / 手写 modules.toml）= None。
         module_host.set_install_info(crate::module_package::install_infos());
@@ -2266,101 +2214,17 @@ async fn run_core_inner(
         // `[module.config]` 按 id 送进注册表，`mount` 时注入
         // `MountContext.config`——内置模块因此能"改配置不改代码"，且各拿
         // 各的那一份（不必自己去解析分层合成结果）。
-        module_host.set_configs(modules_runtime::builtin_configs(&args.config_path()));
+        module_host.set_configs(modules_runtime::builtin_configs(startup.tree()));
 
-        // ── 按计划挂载（配置化组合 P4 的落点）──
-        // 计划来自 modules.toml 里 kind = "builtin" 的行：出现的按行序挂载、
-        // 可 `enabled = false` 关掉；**没提到的一律照旧挂载**（现网
-        // modules.toml 大多只登记子进程模块，绝不能因此关掉内置功能）。
-        // 无 modules.toml / 无 builtin 行 → 计划为空 = 目录顺序全启用，
-        // 与改造前逐字一致。
-        let plan = modules_runtime::builtin_mount_plan(&args.config_path());
-        let catalog_ids: Vec<String> = catalog
-            .iter()
-            .map(|module| module.manifest().id.clone())
-            .collect();
-        // ── kernel 模块不可禁用（fail-closed）──────────────────────────
-        //
-        // `kind = "kernel"` 的模块是其它模块的运行地基（词汇 / 线契约 /
-        // 工具注册表 / 事件日志 / 配置存储 / 循环驱动）。`modules.toml` 里给
-        // 它们写 `enabled = false` 时**启动失败并点名**——而不是像能力模块
-        // 那样"注册但不挂载"。
-        //
-        // 为什么必须失败而不是静默跳过：静默跳过等于给了运维一个**假动作**
-        // （"我关掉了它，系统还在跑"），而实际后果要么是启动到一半才发现
-        // 缺东西，要么是运行期某个能力静默失效。假动作比不给开关更糟。
-        if let Some(off) = agent_module_host::disabled_kernel_modules(&catalog_ids, &plan) {
-            return Err(anyhow::anyhow!(
-                "modules.toml 试图禁用 kernel 模块 {off:?}——它们是其它模块的运行地基\
-                 （kind = \"kernel\"），禁用后系统无法启动。\n\
-                 请删掉那一行的 `enabled = false`，或在 `[security.sanitize]` 这类\
-                 专属开关里关闭对应能力（脱敏）而不是禁用模块。"
-            )
-            .context("kernel module cannot be disabled"));
-        }
-        // 外部仓的可选进程内模块：**显式启用才挂载**。
-        //
-        // Panel 与工作区都归外部仓。只给 Panel 特判会让 workspace 在写了
-        // modules.toml 时被漏掉默认禁用，出现「只想加载 Core 内置模块，
-        // workspace 却仍被挂载」的部署偏差。按 catalog 是否位于
-        // BUILTIN_MODULE_IDS 判定，新增外部仓可选模块自动获得同一语义。
-        //
-        // 例外见 [`DEFAULT_ENABLED_EXTERNAL_IDS`]（工作区默认启用）。
-        let optional_ids = catalog
-            .iter()
-            .map(|module| module.manifest().id.clone())
-            .filter(|id| needs_explicit_enable(id))
-            .collect::<Vec<_>>();
-        // 「显式提到」= 内置行计划里有它 **或** `modules.toml` 里有任何一行
-        // 是它（`kind = "stdio"` / `"dylib"` 的外部模块行走的是第二条）。
-        //
-        // 只看内置行计划会漏掉外部行：那种行不进 `builtin_mount_plan`，于是
-        // 这里的默认禁用规则把它当成"部署方没提到"，注册表标记 `enabled =
-        // false`，persona 门控再把它的工具包一并关掉。症状极具误导性——模块
-        // 握手成功、贡献注册成功、面板可见，但模型就是没有那个工具。
-        let configured = modules_runtime::configured_entry_ids(&args.config_path());
-        let plan = optional_ids
-            .iter()
-            .filter(|id| !configured.contains(*id) && !plan.iter().any(|step| step.id == **id))
-            .map(|id| agent_module_host::MountStep::new(id.clone(), false))
-            .chain(plan.iter().cloned())
-            .collect::<Vec<_>>();
-        let (order, diagnostics) = agent_module_host::resolve_mount_order(&catalog_ids, &plan);
-        for diagnostic in &diagnostics {
+        let planned = builtin_modules::startup_order(
+            &catalog,
+            modules_runtime::builtin_mount_plan(startup.tree()),
+            &replaced_by_external,
+        )?;
+        drop(startup);
+        let order = planned.order;
+        for diagnostic in planned.diagnostics {
             warn!(%diagnostic, "builtin mount plan");
-        }
-        // 再按**模块自己声明的** provides / requires 排一次：配置的行序不知道
-        // "shell 要用工具集注册表"这类事实（它写在各自的 `module.toml` 里）。
-        // 无约束的模块保持上面的顺序，所以人工行序仍然有效。
-        let provides_of = |id: &str| -> Vec<String> {
-            catalog
-                .iter()
-                .find(|module| module.manifest().id == id)
-                .map(|module| module.provides())
-                .unwrap_or_default()
-        };
-        // 排序用 **硬 + 软** 依赖（2026-11）：软依赖只表达"有则先于我"，
-        // 不参与 `mount_when_ready` 的缺失判定（那里只看 `required`）。
-        // 只按硬依赖排会漏掉一大类真实顺序——例如 subagent 的
-        // `optional_requires = ["echo-agent.host.skill_registrar"]`：它不是
-        // 硬依赖（关掉技能目录不该让 subagent 起不来），但技能模块确实必须
-        // 先挂上，否则 mount 时接缝还没就位、技能静默丢失。
-        let requires_of = |id: &str| -> Vec<String> {
-            catalog
-                .iter()
-                .find(|module| module.manifest().id == id)
-                .map(|module| {
-                    let inject = module.inject();
-                    let mut keys = inject.required;
-                    keys.extend(inject.optional);
-                    keys
-                })
-                .unwrap_or_default()
-        };
-        let (order, dependency_diagnostics) =
-            agent_module_host::order_by_service_dependencies(order, provides_of, requires_of);
-        for diagnostic in &dependency_diagnostics {
-            warn!(%diagnostic, "module service dependency");
         }
         // 就绪等待（echo-fabric-arch v0.6）：每个模块挂载前先等它的
         // `inject` 就绪，最多 2s。现网正常启动时依赖早已注册，第一次检查
@@ -2484,42 +2348,14 @@ async fn run_core_inner(
                 });
             }
         }
-        // 定义来源（面板技术信息）：外部条目报「modules.toml 路径 + 启动命令 +
-        // 环境变量键名」——排查「为什么不起来」不必翻配置文件。
-        if let Some(runtime) = &module_runtime {
-            let modules_toml = args
-                .config_path()
-                .with_file_name("modules.toml")
-                .display()
-                .to_string();
-            module_host.set_definitions(
-                runtime
-                    .entries()
-                    .into_iter()
-                    .filter(|e| e.kind != "builtin")
-                    .map(|entry| {
-                        (
-                            entry.id.clone(),
-                            echo_module::ModuleDefinition {
-                                source_path: modules_toml.clone(),
-                                command: entry.command.clone(),
-                                args: entry.args.clone(),
-                                env_keys: entry.env_keys.clone(),
-                            },
-                        )
-                    }),
+        if module_runtime.is_some() {
+            modules_runtime::publish_entry_metadata(
+                &module_host,
+                &args.config_path(),
+                &startup_entries,
             );
         }
-        // 外部条目的启动失败原因 + 配置来源层（面板据此区分「配置关了」
-        // 与「起不来」，并指出该去改哪一层）。
-        if let Some(runtime) = &module_runtime {
-            module_host.set_module_errors(
-                runtime
-                    .entries()
-                    .into_iter()
-                    .filter_map(|entry| entry.error.clone().map(|error| (entry.id.clone(), error))),
-            );
-        }
+        drop(startup_entries);
         info!(
             registered,
             mounted = ?mounted,
@@ -2816,17 +2652,13 @@ async fn run_core_inner(
                     Box::pin(async move {
                         let outcome = runtime.reload().await?;
                         let entries = outcome.entries;
-                        let handles = runtime.handles();
+                        let handles = &outcome.started.handles;
                         let version = env!("CARGO_PKG_VERSION");
 
                         // ① 门控壳随条目增删：删掉的摘壳（卸下 + 注销），新出现
                         //    的补壳（注册 + 挂载；挂载会 emit module.mounted，
                         //    门控事件桥随之重算人格可用性）。
-                        let wanted: std::collections::HashSet<String> = entries
-                            .iter()
-                            .filter(|entry| entry.kind != "builtin" && entry.enabled)
-                            .map(|entry| entry.id.clone())
-                            .collect();
+                        let wanted = modules_runtime::external_replaced_ids(&entries);
                         {
                             let mut known = module_shell_ids
                                 .lock()
@@ -2837,10 +2669,7 @@ async fn run_core_inner(
                                 module_host.registry.unregister(&id);
                                 known.remove(&id);
                             }
-                            for entry in entries
-                                .iter()
-                                .filter(|entry| entry.kind != "builtin" && entry.enabled)
-                            {
+                            for entry in entries.iter().filter(|entry| entry.enabled_external()) {
                                 if known.contains(&entry.id) {
                                     continue;
                                 }
@@ -2866,35 +2695,14 @@ async fn run_core_inner(
 
                         // ② 外部模块的消费面换成本次对账后的句柄。
                         module_host.set_external_modules(handles.clone());
-                        let modules_toml = config_path
-                            .with_file_name("modules.toml")
-                            .display()
-                            .to_string();
-                        module_host.set_definitions(
-                            entries
-                                .iter()
-                                .filter(|entry| entry.kind != "builtin")
-                                .map(|entry| {
-                                    (
-                                        entry.id.clone(),
-                                        echo_module::ModuleDefinition {
-                                            source_path: modules_toml.clone(),
-                                            command: entry.command.clone(),
-                                            args: entry.args.clone(),
-                                            env_keys: entry.env_keys.clone(),
-                                        },
-                                    )
-                                }),
-                        );
-                        module_host.set_module_errors(entries.iter().filter_map(|entry| {
-                            entry.error.clone().map(|error| (entry.id.clone(), error))
-                        }));
-                        module_host.set_config_origins(crate::modules_runtime::config_origins(
+                        modules_runtime::publish_entry_metadata(
+                            &module_host,
                             &config_path,
-                        ));
+                            &entries,
+                        );
+                        module_host.set_config_origins(outcome.origins);
                         // 安装信息随存储区刷新：刚装上的出现、刚卸掉的消失。
-                        module_host
-                            .set_install_info(crate::module_package::install_infos());
+                        module_host.set_install_info(crate::module_package::install_infos());
 
                         // ③ 面板 UI 贡献重算（先撤旧一批 → 再登记新的）。
                         external_panel_ui_keep
@@ -2904,7 +2712,7 @@ async fn run_core_inner(
                         let keeps = crate::panel_ui::register_external_contributions(
                             &panel_ui,
                             &panel_ui_registrar,
-                            &handles,
+                            handles,
                         );
                         *external_panel_ui_keep
                             .lock()
@@ -2918,17 +2726,7 @@ async fn run_core_inner(
                         );
 
                         // ⑤ 每个人格的「模块工具」表换新 + 门控重算。
-                        let tools = runtime.tools();
-                        let module_tools: Vec<agent_module_loop::ModuleTool> = tools
-                            .iter()
-                            .map(|tool| {
-                                agent_module_loop::ModuleTool::new(
-                                    tool.clone() as std::sync::Arc<dyn agent_module_loop::Tool>,
-                                    tool.package().map(str::to_string),
-                                )
-                                .with_module(tool.module().map(str::to_string))
-                            })
-                            .collect();
+                        let module_tools = modules_runtime::module_tools(&outcome.started);
                         for running in supervisor.manager().all() {
                             let registration = running
                                 .agent
@@ -3278,34 +3076,6 @@ async fn shutdown_signal() {
     }
 }
 
-/// 外部仓的**进程内**模块里，默认启用（不需要部署方在 `modules.toml` 提一句）。
-///
-/// 默认禁用的理由只对一类模块成立：**默认启用等于默认对外开一个面**。
-/// Panel 就是那类（它监听端口）。工作区不是——它是纯客户端能力（面板多会话 /
-/// 多目录 + 一个 `workspace` 工具），不监听任何端口、不引入新的信任边界。
-///
-/// 把它留在"可选"名单里的实际后果是**所有新部署都没有工作区入口**：
-/// `emit_modules_list` 只发 `enabled` 的模块（禁用即卸载，"清单的语义是当前
-/// 挂载的模块"），所以它在面板上既不可见、也无从就地启用。实测就是这个症状
-/// ——一个全新二进制安装的部署，模块清单里根本没有 `echo-agent.workspace`。
-///
-/// 不想要它的部署照旧写 `enabled = false`（那比"想要却看不到开关"好查得多）。
-pub(crate) const DEFAULT_ENABLED_EXTERNAL_IDS: [&str; 1] = [agent_module_workspace::MODULE_ID];
-
-/// 该模块是否**必须**由部署方在 `modules.toml` 里显式启用才挂载。
-///
-/// 判据只有两条：不在 [`agent_module_host::BUILTIN_MODULE_IDS`]
-/// （本仓声明的内置模块）里，且不在 [`DEFAULT_ENABLED_EXTERNAL_IDS`] 里。
-///
-/// 平台实例模块（`echo-agent.instance.<平台>`，由 `[instances.<平台>]` 派生）
-/// **不算**外部可选模块：没有那段配置就没有这个条目，"在目录里"本身就等于
-/// 部署方显式声明过。否则模块清单会缺失该平台，连带隐藏入口和工具。
-fn needs_explicit_enable(module_id: &str) -> bool {
-    !agent_module_host::BUILTIN_MODULE_IDS.contains(&module_id)
-        && !DEFAULT_ENABLED_EXTERNAL_IDS.contains(&module_id)
-        && !module_id.starts_with(crate::instance_manifests::MODULE_ID_PREFIX)
-}
-
 /// 来自其它仓库、编译进本二进制的进程内模块。
 ///
 /// 这里只做「工厂 → 目录」的通用装配：模块的 ID、manifest、配置校验、
@@ -3338,6 +3108,7 @@ fn external_builtin_modules(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builtin_modules::needs_explicit_enable;
 
     /// `--config` 是 global：前置后置等价。
     ///

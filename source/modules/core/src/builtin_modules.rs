@@ -381,6 +381,122 @@ fn reject_reserved_commands(catalog: &[Arc<dyn Module>]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 外部仓的**进程内**模块里，默认启用（不需要部署方在 `modules.toml` 提一句）。
+///
+/// 默认禁用的理由只对一类模块成立：**默认启用等于默认对外开一个面**。
+/// Panel 就是那类（它监听端口）。工作区不是——它是纯客户端能力（面板多会话 /
+/// 多目录 + 一个 `workspace` 工具），不监听任何端口、不引入新的信任边界。
+///
+/// 把它留在"可选"名单里的实际后果是**所有新部署都没有工作区入口**：
+/// `emit_modules_list` 只发 `enabled` 的模块（禁用即卸载，"清单的语义是当前
+/// 挂载的模块"），所以它在面板上既不可见、也无从就地启用。实测就是这个症状
+/// ——一个全新二进制安装的部署，模块清单里根本没有 `echo-agent.workspace`。
+///
+/// 不想要它的部署照旧写 `enabled = false`（那比"想要却看不到开关"好查得多）。
+const DEFAULT_ENABLED_EXTERNAL_IDS: [&str; 1] = [agent_module_workspace::MODULE_ID];
+
+/// 该模块是否**必须**由部署方在 `modules.toml` 里显式启用才挂载。
+///
+/// 除了实例，判据有两条：不在 [`agent_module_host::BUILTIN_MODULE_IDS`]
+/// （本仓声明的内置模块）里，且不在 [`DEFAULT_ENABLED_EXTERNAL_IDS`] 里。
+///
+/// 平台实例模块（`echo-agent.instance.<平台>`，由 `[instances.<平台>]` 派生）
+/// **不算**外部可选模块：没有那段配置就没有这个条目，"在目录里"本身就等于
+/// 部署方显式声明过。否则模块清单会缺失该平台，连带隐藏入口和工具。
+pub(crate) fn needs_explicit_enable(module_id: &str) -> bool {
+    !is_builtin(module_id)
+        && !DEFAULT_ENABLED_EXTERNAL_IDS.contains(&module_id)
+        && !module_id.starts_with(crate::instance_manifests::MODULE_ID_PREFIX)
+}
+
+fn is_builtin(id: &str) -> bool {
+    agent_module_host::BUILTIN_MODULE_IDS.contains(&id)
+}
+
+pub(crate) fn baseline_entries(catalog: &[Arc<dyn Module>]) -> Vec<(String, String)> {
+    catalog
+        .iter()
+        .filter(|m| is_builtin(&m.manifest().id))
+        .map(|m| (m.manifest().id.clone(), m.manifest().name.clone()))
+        .collect()
+}
+
+pub(crate) struct StartupOrder {
+    pub order: Vec<agent_module_host::MountStep>,
+    pub diagnostics: Vec<String>,
+}
+
+/// 只处理启动计划。非 builtin 行不参与行序；只有真正启用的外部壳才豁免默认关闭。
+pub(crate) fn startup_order(
+    catalog: &[Arc<dyn Module>],
+    plan: Vec<agent_module_host::MountStep>,
+    external_shells: &std::collections::HashSet<String>,
+) -> anyhow::Result<StartupOrder> {
+    let catalog_ids: Vec<String> = catalog
+        .iter()
+        .map(|module| module.manifest().id.clone())
+        .collect();
+    // ── kernel 模块不可禁用（fail-closed）──────────────────────────
+    //
+    // `kind = "kernel"` 的模块是其它模块的运行地基（词汇 / 线契约 /
+    // 工具注册表 / 事件日志 / 配置存储 / 循环驱动）。`modules.toml` 里给
+    // 它们写 `enabled = false` 时**启动失败并点名**——而不是像能力模块
+    // 那样"注册但不挂载"。
+    //
+    // 为什么必须失败而不是静默跳过：静默跳过等于给了运维一个**假动作**
+    // （"我关掉了它，系统还在跑"），而实际后果要么是启动到一半才发现
+    // 缺东西，要么是运行期某个能力静默失效。假动作比不给开关更糟。
+    if let Some(off) = agent_module_host::disabled_kernel_modules(&catalog_ids, &plan) {
+        return Err(anyhow::anyhow!(
+            "modules.toml 试图禁用 kernel 模块 {off:?}——它们是其它模块的运行地基\
+             （kind = \"kernel\"），禁用后系统无法启动。\n\
+             请删掉那一行的 `enabled = false`，或在 `[security.sanitize]` 这类\
+             专属开关里关闭对应能力（脱敏）而不是禁用模块。"
+        )
+        .context("kernel module cannot be disabled"));
+    }
+    let plan = catalog_ids
+        .iter()
+        .filter(|id| needs_explicit_enable(id) && !external_shells.contains(*id))
+        .filter(|id| !plan.iter().any(|step| step.id == **id))
+        .map(|id| agent_module_host::MountStep::new(id.clone(), false))
+        .chain(plan.iter().cloned())
+        .collect::<Vec<_>>();
+    let (order, mut diagnostics) = agent_module_host::resolve_mount_order(&catalog_ids, &plan);
+    // 再按**模块自己声明的** provides / requires 排一次：配置的行序不知道
+    // "shell 要用工具集注册表"这类事实（它写在各自的 `module.toml` 里）。
+    // 无约束的模块保持上面的顺序，所以人工行序仍然有效。
+    let provides_of = |id: &str| -> Vec<String> {
+        catalog
+            .iter()
+            .find(|module| module.manifest().id == id)
+            .map(|module| module.provides())
+            .unwrap_or_default()
+    };
+    // 排序用 **硬 + 软** 依赖（2026-11）：软依赖只表达"有则先于我"，
+    // 不参与 `mount_when_ready` 的缺失判定（那里只看 `required`）。
+    // 只按硬依赖排会漏掉一大类真实顺序——例如 subagent 的
+    // `optional_requires = ["echo-agent.host.skill_registrar"]`：它不是
+    // 硬依赖（关掉技能目录不该让 subagent 起不来），但技能模块确实必须
+    // 先挂上，否则 mount 时接缝还没就位、技能静默丢失。
+    let requires_of = |id: &str| -> Vec<String> {
+        catalog
+            .iter()
+            .find(|module| module.manifest().id == id)
+            .map(|module| {
+                let inject = module.inject();
+                let mut keys = inject.required;
+                keys.extend(inject.optional);
+                keys
+            })
+            .unwrap_or_default()
+    };
+    let (order, dependency_diagnostics) =
+        agent_module_host::order_by_service_dependencies(order, provides_of, requires_of);
+    diagnostics.extend(dependency_diagnostics);
+    Ok(StartupOrder { order, diagnostics })
+}
+
 /// 目录形状的**可执行守卫**（全模块化 S6 的回归防线）。
 ///
 /// 模块零捕获之后，"我需要什么"写在模块的 `inject()` 里，"我能给什么"写在
@@ -390,6 +506,91 @@ fn reject_reserved_commands(catalog: &[Arc<dyn Module>]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod catalog_shape_tests {
     use super::*;
+
+    #[test]
+    fn startup_order_respects_defaults_explicit_steps_and_kernel_guard() {
+        use agent_module_host::MountStep;
+        let version = "0.0.0-test";
+        let mut catalog = catalog_with(
+            version,
+            crate::external_builtin_modules(version, &Default::default()),
+        )
+        .unwrap();
+        catalog.push(instance_module(version, "example"));
+        let instance = crate::instance_manifests::module_id_for("example");
+        let workspace = agent_module_workspace::MODULE_ID;
+        let panel = agent_module_panel::MODULE_ID;
+        let outside = "example.outside";
+        catalog.push(external_module(
+            version,
+            &ExternalEntry {
+                id: outside.into(),
+                name: "outside".into(),
+                kind: "stdio".into(),
+            },
+        ));
+        let baseline = baseline_entries(&catalog);
+        assert_eq!(baseline.len(), agent_module_host::BUILTIN_MODULE_IDS.len());
+        assert!(baseline.iter().all(|(id, _)| is_builtin(id)));
+        let enabled =
+            |plan: &StartupOrder, id: &str| plan.order.iter().find(|s| s.id == id).unwrap().enabled;
+        let defaults = startup_order(&catalog, vec![], &Default::default()).unwrap();
+        assert!(enabled(&defaults, workspace) && enabled(&defaults, &instance));
+        assert!(!enabled(&defaults, panel) && !enabled(&defaults, outside));
+        let explicit = startup_order(
+            &catalog,
+            vec![
+                MountStep::new(workspace, false),
+                MountStep::new(&instance, false),
+                MountStep::new(panel, true),
+                MountStep::new(panel, false),
+                MountStep::new("example.unknown", true),
+            ],
+            &[outside.to_owned()].into_iter().collect(),
+        )
+        .unwrap();
+        assert!(!enabled(&explicit, workspace) && !enabled(&explicit, &instance));
+        assert!(enabled(&explicit, panel) && enabled(&explicit, outside));
+        assert!(explicit
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("example.unknown")));
+        assert!(explicit.diagnostics.iter().any(|d| d.contains(panel)));
+        assert!(startup_order(
+            &catalog,
+            vec![MountStep::new(echo_defs::MODULE_ID, false)],
+            &Default::default()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn startup_order_places_optional_provider_before_consumer_when_present() {
+        use agent_module_host::{MountStep, SKILLS_DIR_MODULE_ID, SUBAGENT_MODULE_ID};
+        let mut modules = catalog("0.0.0-test").unwrap();
+        modules.retain(|m| {
+            [SKILLS_DIR_MODULE_ID, SUBAGENT_MODULE_ID].contains(&m.manifest().id.as_str())
+        });
+        let result = startup_order(
+            &modules,
+            vec![MountStep::new(SUBAGENT_MODULE_ID, true)],
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(result.diagnostics.is_empty());
+        assert_eq!(
+            result
+                .order
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            [SKILLS_DIR_MODULE_ID, SUBAGENT_MODULE_ID]
+        );
+        modules.retain(|m| m.manifest().id == SUBAGENT_MODULE_ID);
+        let result = startup_order(&modules, vec![], &Default::default()).unwrap();
+        assert!(result.diagnostics.is_empty());
+        assert_eq!(result.order[0].id, SUBAGENT_MODULE_ID);
+    }
 
     /// 每个模块声明的硬依赖，宿主都得真的会注册。
     ///

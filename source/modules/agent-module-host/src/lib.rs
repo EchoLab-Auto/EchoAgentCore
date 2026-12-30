@@ -149,7 +149,7 @@ pub const BUILTIN_MODULE_IDS: [&str; 18] = [
     agent_module_sanitize::MODULE_ID,
     // ── 运行地基（`kind = "kernel"`，2026-11 取消「中间层 / 模块」二分）──
     //
-    // 这 9 项此前是「只是库」的 crate，没有 manifest、不进 Panel 清单。
+    // 这 4 项此前是「只是库」的 crate，没有 manifest、不进 Panel 清单。
     // 现在它们和其它模块同形：有 manifest、进 catalog、出现在 Panel 里。
     // `kind = kernel` 的语义是「**不可禁用**」——`modules.toml` 写
     // `enabled = false` 会让启动失败并指出具体哪一条（见
@@ -280,26 +280,6 @@ pub fn disabled_kernel_modules(catalog_ids: &[String], plan: &[MountStep]) -> Op
         .find(|id| KERNEL_IDS.contains(&id.as_str()) && catalog_ids.iter().any(|c| c == id))
 }
 
-/// 把「内置目录顺序」与「配置给出的挂载计划」解析成**实际挂载序列**。
-///
-/// 语义（保守优先，任何配置都不会"顺手关掉一堆东西"）：
-///
-/// 1. 计划里出现的 id **按计划顺序**排在前面，启用状态取计划值；
-/// 2. 计划里出现、目录里没有的 id → 诊断（配置写错了），不挂载；
-/// 3. 目录里有、计划里**没提到**的 id → 追加在末尾、默认启用。
-///
-/// 第 3 条是关键：`modules.toml` 长期只用来登记**子进程**模块（实例模块
-/// 等），绝大多数部署里它一个内置 id 都不提。若"计划未提到 = 不挂载"，
-/// 这些部署会一夜之间失去全部内置模块（工具集 / 技能 / 管理面…）。所以
-/// 缺省即挂载，配置只能**显式**改变某个内置模块的顺序或启用状态。
-///
-/// 计划为空（无 `modules.toml`）→ 目录顺序原样返回，与改造前完全一致。
-/// 可选模块：未出现在配置中时保持禁用；显式 `enabled = true` 才挂载。
-///
-/// Web Panel 监听外部端口，编译进 Core 不应等于默认开放服务。这个默认
-/// 只影响挂载计划，不改变 `ModuleManifest` 或全局 ToggleModule 语义。
-pub const DEFAULT_DISABLED_MODULE_IDS: [&str; 0] = [];
-
 /// 按模块**自己声明的** provides / requires 做稳定拓扑排序。
 ///
 /// ## 为什么需要它
@@ -406,19 +386,26 @@ pub fn order_by_service_dependencies(
     (ordered, diagnostics)
 }
 
+/// 把「内置目录顺序」与「配置给出的挂载计划」解析成**实际挂载序列**。
+///
+/// 语义（保守优先，任何配置都不会"顺手关掉一堆东西"）：
+///
+/// 1. 计划里出现的 id **按计划顺序**排在前面，启用状态取计划值；
+/// 2. 计划里出现、目录里没有的 id → 诊断（配置写错了），不挂载；
+/// 3. 目录里有、计划里**没提到**的 id → 追加在末尾、默认启用。
+///
+/// 第 3 条是关键：`modules.toml` 长期只用来登记**子进程**模块（实例模块
+/// 等），绝大多数部署里它一个内置 id 都不提。若"计划未提到 = 不挂载"，
+/// 这些部署会一夜之间失去全部内置模块（工具集 / 技能 / 管理面…）。所以
+/// 缺省即挂载，配置只能**显式**改变某个内置模块的顺序或启用状态。
+///
+/// 计划为空（无 `modules.toml`）→ 目录顺序原样返回，与改造前完全一致。
+/// 外部模块的默认策略由组合根作为显式步骤传入，宿主不维护第二份名单。
 pub fn resolve_mount_order(
     catalog_ids: &[String],
     plan: &[MountStep],
 ) -> (Vec<MountStep>, Vec<String>) {
     let mut diagnostics = Vec::new();
-    // 在补默认启用条目前派生默认关闭计划：可选模块显式出现与否决定行为。
-    let plan: Vec<MountStep> = DEFAULT_DISABLED_MODULE_IDS
-        .iter()
-        .filter(|id| catalog_ids.iter().any(|known| known == **id))
-        .filter(|id| !plan.iter().any(|step| step.id == **id))
-        .map(|id| MountStep::new((*id).to_string(), false))
-        .chain(plan.iter().cloned())
-        .collect();
     let mut ordered: Vec<MountStep> = Vec::with_capacity(catalog_ids.len());
     let mut seen: Vec<String> = Vec::new();
     for step in plan {
