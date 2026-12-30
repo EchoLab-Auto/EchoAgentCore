@@ -139,22 +139,23 @@ pub fn module(version: &str) -> Arc<dyn echo_module::Module> {
 
             // 3) 真实运行态：**同步**探一次。
             //
-            // 为什么不能等下面的异步任务：`ProxyState::running` 是个缓存，而
+            // 为什么不能等下面的异步任务：`ProxyState::live` 是个缓存，而
             // 组合根在建 agent 时会问一次 `url()` 把地址注入 `AgentConfig`。
-            // 异步自动启动任务不保证在那之前跑完——于是 Core 重启后 `running`
-            // 仍是 `false`，注入进去的是 `None`，登录与 provider 都退化成直连。
+            // 异步自动启动任务不保证在那之前跑完——于是 Core 重启后 运行快照
+            // 仍为空，注入进去的是 `None`，登录与 provider 都退化成直连。
             // 实测症状：面板里代理明明 active/running、出口 loc=US，ChatGPT
             // 登录却报 403 地区拒绝。
             //
-            // 只阻塞一次 `systemctl show`（正常几十毫秒，上限 10 秒），且只在
-            // 配了订阅时才付这个代价——不配订阅的部署不会因此变慢。
+            // mount 可能在 Tokio 内；阻塞 HTTP 客户端必须在运行时外创建和销毁。
             if settings.has_subscription() {
-                let initial = supervisor::state(&settings);
-                state.set_running(initial.is_running());
-                if initial.is_running() {
+                let initial = state.clone();
+                if std::thread::spawn(move || initial.poll()).join().is_err() {
+                    tracing::warn!(module = MODULE_ID, "代理初始探测失败");
+                }
+                if let Some(url) = state.proxy_url() {
                     tracing::info!(
                         module = MODULE_ID,
-                        url = %settings.proxy_url(),
+                        %url,
                         "代理已在运行（复用现有实例）"
                     );
                 }
@@ -171,21 +172,9 @@ pub fn module(version: &str) -> Arc<dyn echo_module::Module> {
                 tokio::spawn(async move {
                     let worker = Arc::clone(&boot);
                     let result = tokio::task::spawn_blocking(move || {
-                        // 已经在跑（上一轮 Core 退出时代理没死）就不要重启：
-                        // 重启会让正在飞的请求失败，而代理本来就在正常工作。
-                        let settings = worker.settings();
-                        let existing = supervisor::state(&settings);
-                        if existing.is_running() {
-                            worker.set_running(true);
-                            return Ok::<&'static str, String>("已被 systemd 拉起，复用现有实例");
-                        }
-                        start_proxy(&worker)?;
-                        let _ = supervisor::wait_provider(
-                            &settings,
-                            config::GROUP,
-                            Duration::from_secs(45),
-                        );
-                        Ok("已自动启动")
+                        ensure_started(&worker).map(|started| {
+                            if started { "已自动启动" } else { "复用现有单元" }
+                        })
                     })
                     .await;
                     match result {
@@ -226,13 +215,15 @@ pub fn module(version: &str) -> Arc<dyn echo_module::Module> {
 // ---------------------------------------------------------------------------
 
 /// 按当前设置生成 mihomo 配置。返回写入的字节数。
-pub(crate) fn write_config(state: &Arc<service::ProxyState>) -> Result<usize, String> {
-    let settings = state.settings();
+fn write_config(
+    state: &Arc<service::ProxyState>,
+    settings: &settings::Settings,
+) -> Result<usize, String> {
     settings.validate()?;
     if !settings.has_subscription() {
         return Err("还没有填订阅地址（在「网络代理」里填机场给的 Clash 订阅链接）".into());
     }
-    let text = config::render(&settings);
+    let text = config::render(settings);
     let path = config_path(state.data_dir());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -253,7 +244,7 @@ pub(crate) fn write_config(state: &Arc<service::ProxyState>) -> Result<usize, St
 /// 启动过程中的阶段（给面板显示"卡在哪一步"）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartStep {
-    /// 按当前设置生成配置（配置不存在时）。
+    /// 按当前设置重新生成配置。
     WritingConfig,
     /// 拉起 systemd transient 单元。
     Spawning,
@@ -270,9 +261,15 @@ pub(crate) fn config_size(state: &Arc<service::ProxyState>) -> usize {
         .unwrap_or(0)
 }
 
-/// 启动代理（无进度回调的薄封装）。
-pub(crate) fn start_proxy(state: &Arc<service::ProxyState>) -> Result<(), String> {
-    start_proxy_with(state, &mut |_| {})
+/// 自动启动和自愈在锁内复查，不能因旧轮询结果重启已就绪的进程。
+pub(crate) fn ensure_started(state: &Arc<service::ProxyState>) -> Result<bool, String> {
+    let _guard = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+    let settings = state.settings();
+    if state.observe_locked(&settings).is_running() {
+        return Ok(false);
+    }
+    launch_locked(state, &settings, &mut |_| {})?;
+    Ok(true)
 }
 
 /// 启动代理（幂等：内部先 stop）。**阻塞**，调用方放在阻塞线程里跑。
@@ -283,38 +280,45 @@ pub(crate) fn start_proxy_with(
     state: &Arc<service::ProxyState>,
     on_step: &mut dyn FnMut(StartStep),
 ) -> Result<(), String> {
-    let settings = state.settings();
-    settings.validate()?;
-    if !settings.has_subscription() {
-        return Err("还没有填订阅地址".into());
-    }
-    // 配置不存在就先按当前设置生成一份，否则 mihomo 一启动就退出。
-    let path = config_path(state.data_dir());
-    if !path.exists() {
-        on_step(StartStep::WritingConfig);
-        write_config(state)?;
-    }
+    let _guard = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+    launch_locked(state, &state.settings(), on_step)
+}
+
+fn launch_locked(
+    state: &Arc<service::ProxyState>,
+    settings: &settings::Settings,
+    on_step: &mut dyn FnMut(StartStep),
+) -> Result<(), String> {
+    // 同一快照贯穿渲染、拉起和确认；并发保存只影响下一次启动。
+    state.publish(None);
+    on_step(StartStep::WritingConfig);
+    write_config(state, settings)?;
     on_step(StartStep::Spawning);
-    supervisor::start(&settings, state.data_dir())?;
+    supervisor::start(settings, state.data_dir())?;
     on_step(StartStep::WaitingController);
-    supervisor::wait_ready(&settings, Duration::from_secs(20))?;
-    // 控制口一通就算起来了：订阅成员是异步拉的，等不到也不该把"启动失败"
-    // 报给用户（代理已经在转发流量了）。
-    // 记下这次启动实际用的端口：之后设置里改 mixed_port 只是存盘，进程
-    // 还在旧端口上——`proxy_url()` 要按实际在听的那个给。
-    state.set_active_port(settings.mixed_port);
-    state.set_running(true);
+    supervisor::wait_ready(settings, Duration::from_secs(20))?;
+    state.publish(Some(supervisor::Ports {
+        mixed: settings.mixed_port,
+        controller: settings.controller_port,
+    }));
     on_step(StartStep::WaitingSubscription);
-    let _ = supervisor::wait_provider(&settings, config::GROUP, Duration::from_secs(45));
+    let _ = supervisor::wait_provider(settings, config::GROUP, Duration::from_secs(45));
+    // 等订阅期间单元可能退出或被 systemd 重拉；订阅为空不算失败，监听消失则算。
+    let unit = supervisor::state(settings);
+    if !supervisor::probe(&unit, settings.controller_port)
+        .is_some_and(|ports| ports.mixed == settings.mixed_port)
+    {
+        state.publish(None);
+        return Err("等待订阅后无法确认代理仍在监听目标端口".into());
+    }
     Ok(())
 }
 
 /// 停代理（幂等）。
 pub(crate) fn stop_proxy(state: &Arc<service::ProxyState>) -> Result<(), String> {
-    let settings = state.settings();
-    supervisor::stop(&settings)?;
-    state.set_running(false);
-    Ok(())
+    let _guard = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+    state.publish(None);
+    supervisor::stop(&state.settings())
 }
 
 /// 重新生成配置；若代理正在跑，重启它让新配置生效。
@@ -329,15 +333,17 @@ pub(crate) fn refresh_proxy_with(
     state: &Arc<service::ProxyState>,
     on_step: &mut dyn FnMut(StartStep),
 ) -> Result<bool, String> {
-    on_step(StartStep::WritingConfig);
-    write_config(state)?;
-    if !state.is_running() {
-        return Ok(false);
+    let _guard = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+    let settings = state.settings();
+    if supervisor::state(&settings).is_running() {
+        launch_locked(state, &settings, on_step)?;
+        Ok(true)
+    } else {
+        state.publish(None);
+        on_step(StartStep::WritingConfig);
+        write_config(state, &settings)?;
+        Ok(false)
     }
-    // mihomo 只在启动时读配置——改了文件不重启等于没改。
-    stop_proxy(state)?;
-    start_proxy_with(state, on_step)?;
-    Ok(true)
 }
 
 #[cfg(test)]

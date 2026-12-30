@@ -25,7 +25,6 @@
 //! 阻塞方法一律 `spawn_blocking`：命令泵是单线程事件循环，一个 60 秒的下载
 //! 卡在那里会让整个面板的其它请求一起挂住。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -192,15 +191,9 @@ fn now_ms() -> u64 {
 pub struct ProxyState {
     data_dir: std::path::PathBuf,
     settings: RwLock<settings_mod::Settings>,
-    /// 代理是否处于运行态。`ProxyUrlSource::url()` 要廉价，不能每次跑
-    /// `systemctl`，所以用这个原子量缓存——由 start/stop/status 维护。
-    running: AtomicBool,
-    /// 正在运行的代理**实际**监听的端口（`0` = 未知）。
-    ///
-    /// 端口在启动时写进 mihomo 的配置文件；运行中改设置里的 `mixed_port`
-    /// 只是存盘，进程不会换端口。`proxy_url()` 要给这个实际在听的端口，
-    /// 不是设置里的新值——否则 provider 连一个没人监听的端口，全通道失败。
-    active_port: AtomicU32,
+    /// 同一快照发布两个已确认端口；读模型 URL 不需要等待 systemd 或网络。
+    live: RwLock<Option<supervisor::Ports>>,
+    pub(crate) lifecycle: Mutex<()>,
     /// 最近一次挑节点的结果（面板展示用）。
     last_pick: RwLock<Option<picker::PickOutcome>>,
     /// 最近一次失败原因（面板展示用；成功后清空）。
@@ -216,8 +209,8 @@ impl ProxyState {
         Arc::new(Self {
             data_dir,
             settings: RwLock::new(settings),
-            running: AtomicBool::new(false),
-            active_port: AtomicU32::new(0),
+            live: RwLock::new(None),
+            lifecycle: Mutex::new(()),
             last_pick: RwLock::new(None),
             last_error: RwLock::new(None),
             task: RwLock::new(TaskSnapshot::idle()),
@@ -247,28 +240,70 @@ impl ProxyState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
     }
 
-    pub fn set_running(&self, running: bool) {
-        self.running.store(running, Ordering::Relaxed);
-        if !running {
-            self.active_port.store(0, Ordering::Relaxed);
-        }
+    pub(crate) fn publish(&self, ports: Option<supervisor::Ports>) {
+        *self.live.write().unwrap_or_else(|e| e.into_inner()) = ports;
+    }
+
+    fn ports(&self) -> Option<supervisor::Ports> {
+        *self.live.read().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+        self.ports().is_some()
     }
 
-    /// 记下这次启动实际用的端口（见 [`Self::active_port`]）。
-    pub fn set_active_port(&self, port: u16) {
-        self.active_port.store(u32::from(port), Ordering::Relaxed);
-    }
-
-    /// 正在运行的代理实际监听的端口；未知 = None。
     pub fn active_port(&self) -> Option<u16> {
-        match self.active_port.load(Ordering::Relaxed) {
-            0 => None,
-            port => Some(port as u16),
-        }
+        self.ports().map(|ports| ports.mixed)
+    }
+
+    pub(crate) fn live_settings(&self) -> Result<settings_mod::Settings, String> {
+        let ports = self.ports().ok_or("尚未确认代理监听端口")?;
+        let mut settings = self.settings();
+        settings.mixed_port = ports.mixed;
+        settings.controller_port = ports.controller;
+        Ok(settings)
+    }
+
+    /// 与启停互斥，避免较早的 show 结果覆盖重启后的端口。启动期间仍允许查询进度。
+    pub(crate) fn poll(&self) -> supervisor::UnitState {
+        let Ok(_guard) = self.lifecycle.try_lock() else {
+            return supervisor::state(&self.settings());
+        };
+        self.observe_locked(&self.settings())
+    }
+
+    pub(crate) fn observe_locked(
+        &self,
+        settings: &settings_mod::Settings,
+    ) -> supervisor::UnitState {
+        let unit = supervisor::state(settings);
+        let controller = std::fs::read_to_string(super::config_path(self.data_dir()))
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    line.strip_prefix("external-controller: 127.0.0.1:")?
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+            });
+        let mut seen = Vec::new();
+        let ports = [
+            self.ports().map(|p| p.controller),
+            controller,
+            Some(settings.controller_port),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|port| {
+            if seen.contains(&port) {
+                return None;
+            }
+            seen.push(port);
+            supervisor::probe(&unit, port)
+        });
+        self.publish(ports);
+        unit
     }
 
     pub(crate) fn set_error(&self, error: Option<String>) {
@@ -287,17 +322,10 @@ impl ProxyState {
 
     /// 当前代理 URL（未运行 → None，让下游回落环境变量）。
     ///
-    /// 用**实际监听**的端口（[`Self::active_port`]），不是设置里刚改完
-    /// 还没生效的新值；未知时（例如状态来自 status() 轮询而不是本进程
-    /// 启动）才回落到设置值。
+    /// 只用实际监听的端口（[`Self::active_port`]），
+    /// 未确认时不回退到保存值。
     pub fn proxy_url(&self) -> Option<String> {
-        if !self.is_running() {
-            return None;
-        }
-        let port = self
-            .active_port()
-            .unwrap_or_else(|| self.settings().mixed_port);
-        Some(format!("http://127.0.0.1:{port}"))
+        self.active_port().map(|port| format!("http://127.0.0.1:{port}"))
     }
 }
 
@@ -495,25 +523,20 @@ impl ProxyService {
 
     fn status(&self) -> Result<Value, String> {
         let settings = self.state.settings();
-        let unit = supervisor::state(&settings);
+        let unit = self.state.poll();
         let binary_path = settings.effective_binary_path(&self.state.data_dir);
         let binary_present = binary_path.exists();
-        // 运行中显示实际在听的端口（见 active_port）；未运行时显示设置里的。
-        let proxy_url = self
-            .state
-            .proxy_url()
-            .unwrap_or_else(|| settings.proxy_url());
 
         // 控制口可用时顺手读一下当前节点与成员数；读不到不是错误
         // （代理没起时这两个字段就是"未知"）。
-        let (current_node, member_count) = if unit.is_running() {
-            let client = reqwest::blocking::Client::builder()
+        let (current_node, member_count) = if let Ok(live) = self.state.live_settings() {
+            let client = reqwest::blocking::Client::builder().no_proxy()
                 .timeout(Duration::from_secs(3))
                 .build()
                 .ok();
             match client {
                 Some(client) => {
-                    let base = format!("http://127.0.0.1:{}", settings.controller_port);
+                    let base = format!("http://127.0.0.1:{}", live.controller_port);
                     let url = format!("{base}/proxies/{}", urlencode(super::config::GROUP));
                     match client.get(&url).send().and_then(|r| r.text()) {
                         Ok(text) => {
@@ -539,7 +562,6 @@ impl ProxyService {
             (String::new(), 0)
         };
 
-        self.state.set_running(unit.is_running());
         let last_pick = self
             .state
             .last_pick
@@ -570,7 +592,8 @@ impl ProxyService {
             },
             // 后台任务进度（所有长操作都经这里查询，见 [`TaskSnapshot`]）。
             "task": self.state.task_snapshot(),
-            "proxy_url": proxy_url,
+            "proxy_url": self.state.proxy_url(),
+            "configured_proxy_url": settings.proxy_url(),
             "group": super::config::GROUP,
             "member_count": member_count,
             "current_node": current_node,
@@ -692,7 +715,7 @@ impl PanelService for ProxyService {
                 if !self.state.is_running() {
                     return Err("代理没在运行，先启动它".into());
                 }
-                let settings = self.state.settings();
+                let settings = self.state.live_settings()?;
                 let group = payload
                     .get("group")
                     .and_then(|value| value.as_str())
@@ -742,7 +765,7 @@ impl PanelService for ProxyService {
                 let state = self.state.clone();
                 let chosen = name.clone();
                 let outcome = blocking(state.clone(), move |_| {
-                    let settings = state.settings();
+                    let settings = state.live_settings()?;
                     let (loc, ip) = picker::select_node(&settings, &group, &chosen)?;
                     state.set_error(None);
                     Ok(json!({
@@ -803,7 +826,7 @@ impl PanelService for ProxyService {
                 }
                 let state = self.state.clone();
                 tokio::task::spawn_blocking(move || {
-                    let outcome = run_start(&state, restart);
+                    let outcome = run_start(&state);
                     match outcome {
                         Ok(()) => state.finish_task_ok(
                             if restart { "已重启" } else { "已启动" },
@@ -823,10 +846,7 @@ impl PanelService for ProxyService {
             }
             "proxy.probe" => {
                 blocking(self.state.clone(), |state| {
-                    let settings = state.settings();
-                    if !state.is_running() {
-                        return Err("代理没在运行".into());
-                    }
+                    let settings = state.live_settings()?;
                     let (loc, ip) = picker::probe_once(&settings)?;
                     Ok(json!({ "loc": loc, "ip": ip }))
                 })
@@ -853,10 +873,7 @@ const METHODS: &[&str] = &[
 ];
 
 /// 后台"启动 / 重启"的实体（跑在阻塞线程里）。
-fn run_start(state: &Arc<ProxyState>, restart: bool) -> Result<(), String> {
-    if restart {
-        super::stop_proxy(state)?;
-    }
+fn run_start(state: &Arc<ProxyState>) -> Result<(), String> {
     super::start_proxy_with(state, &mut |step| {
         let (id, label) = match step {
             super::StartStep::WritingConfig => ("write-config", "生成配置"),
@@ -890,6 +907,7 @@ fn run_refresh(state: &Arc<ProxyState>) -> Result<Value, String> {
     let settings = state.settings();
     let mut pick_summary = None;
     if settings.pick_after_refresh && restarted {
+        let settings = state.live_settings()?;
         match picker::pick_with_progress(
             &settings,
             config::GROUP,
@@ -931,7 +949,7 @@ fn run_refresh(state: &Arc<ProxyState>) -> Result<Value, String> {
 
 /// 后台"挑节点"的实体。
 fn run_pick(state: &Arc<ProxyState>) -> Result<Value, String> {
-    let settings = state.settings();
+    let settings = state.live_settings()?;
     match picker::pick_with_progress(
         &settings,
         config::GROUP,
@@ -1197,11 +1215,7 @@ mod tests {
     fn url_source_is_none_when_not_running() {
         let state = state();
         assert_eq!(echo_defs::proxy::ProxyUrlSource::url(&*state), None);
-        state.set_running(true);
-        assert_eq!(
-            echo_defs::proxy::ProxyUrlSource::url(&*state).as_deref(),
-            Some("http://127.0.0.1:17897")
-        );
+        assert_eq!(state.active_port(), None);
     }
 
     /// 运行中改端口：`proxy_url()` 给的是**实际在听**的端口，不是刚存盘的新值。
@@ -1209,8 +1223,7 @@ mod tests {
     #[test]
     fn proxy_url_uses_the_port_the_proxy_was_started_with() {
         let state = state();
-        state.set_running(true);
-        state.set_active_port(17897);
+        state.publish(Some(supervisor::Ports { mixed: 17897, controller: 19097 }));
         // 设置里改成新端口（只是存盘——进程不会换端口）。
         let mut settings = state.settings();
         settings.mixed_port = 27897;
@@ -1221,7 +1234,7 @@ mod tests {
             "运行中必须给实际监听的旧端口"
         );
         // 停止后回落 None（下游走环境变量）。
-        state.set_running(false);
+        state.publish(None);
         assert_eq!(echo_defs::proxy::ProxyUrlSource::url(&*state), None);
     }
 
@@ -1253,5 +1266,131 @@ mod tests {
         let service = ProxyService::new(state);
         let error = service.invoke("proxy.start", Value::Null).await.unwrap_err();
         assert!(error.contains("订阅"), "{error}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod lifecycle_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    fn listen() -> TcpListener {
+        TcpListener::bind("127.0.0.1:0").unwrap()
+    }
+
+    fn port(socket: &TcpListener) -> u16 {
+        socket.local_addr().unwrap().port()
+    }
+
+    // 只在测试进程内监听回环随机端口。模拟 /configs 与订阅组接口。
+    fn controller(mixed: u16) -> (u16, Arc<AtomicU16>) {
+        let socket = listen();
+        let address = port(&socket);
+        let reported = Arc::new(AtomicU16::new(mixed));
+        let value = Arc::downgrade(&reported);
+        socket.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            while value.strong_count() != 0 {
+                let Ok((mut stream, _)) = socket.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut buf = [0; 1024];
+                let _ = stream.read(&mut buf);
+                let Some(current) = value.upgrade() else {
+                    break;
+                };
+                let body = format!(
+                    r#"{{"mixed-port":{},"all":["fake"]}}"#,
+                    current.load(Ordering::Relaxed)
+                );
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (address, reported)
+    }
+
+    #[test]
+    fn adopt_poll_save_restart_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "proxy-lifecycle-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let old = listen();
+        let new = listen();
+        let (old_controller, old_report) = controller(port(&old));
+        let (new_controller, new_report) = controller(port(&new));
+        let mut settings = settings_mod::Settings {
+            mixed_port: port(&old),
+            controller_port: old_controller,
+            subscription_url: "https://example.invalid/sub".into(),
+            binary_path: dir.join("fake").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let path = crate::config_path(&dir);
+        std::fs::write(&path, crate::config::render(&settings)).unwrap();
+        settings.mixed_port = port(&new);
+        settings.controller_port = new_controller;
+        settings_mod::save(&dir, &settings).unwrap();
+        let state = ProxyState::new(dir.clone(), settings_mod::load(&dir).unwrap());
+        let service = ProxyService::new(state.clone());
+        supervisor::FAKE_PID.set(std::process::id());
+        assert!(!crate::ensure_started(&state).unwrap());
+        let status = service.status().unwrap();
+        assert_eq!(
+            status["proxy_url"],
+            format!("http://127.0.0.1:{}", port(&old))
+        );
+        assert_eq!(status["configured_proxy_url"], settings.proxy_url());
+        assert_eq!(
+            state.live_settings().unwrap().controller_port,
+            old_controller
+        );
+        assert_eq!(old_report.load(Ordering::Relaxed), port(&old));
+
+        let fake = settings.effective_binary_path(&dir);
+        std::fs::write(&fake, b"test placeholder").unwrap();
+        crate::start_proxy_with(&state, &mut |step| {
+            if step == crate::StartStep::WaitingController {
+                state.poll();
+                assert_eq!(state.proxy_url(), None, "轮询不得提前发布");
+            }
+        })
+        .unwrap();
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        assert!(yaml.contains(&format!("mixed-port: {}\n", port(&new))));
+        assert!(yaml.contains(&format!(
+            "external-controller: 127.0.0.1:{new_controller}\n"
+        )));
+        assert_eq!(state.proxy_url(), Some(settings.proxy_url()));
+        drop(new);
+        assert!(
+            service.status().unwrap()["proxy_url"].is_null(),
+            "控制口报出端口但未监听"
+        );
+        let new = TcpListener::bind(("127.0.0.1", settings.mixed_port)).unwrap();
+        new_report.store(0, Ordering::Relaxed);
+        assert!(service.status().unwrap()["proxy_url"].is_null());
+        assert_eq!(state.proxy_url(), None);
+        new_report.store(port(&new), Ordering::Relaxed);
+        state.poll();
+        assert_eq!(state.active_port(), Some(port(&new)));
+        std::fs::remove_file(fake).unwrap();
+        assert!(run_start(&state).is_err());
+        assert_eq!(state.proxy_url(), None);
+        supervisor::FAKE_PID.set(0);
+        assert!(service.status().unwrap()["proxy_url"].is_null());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

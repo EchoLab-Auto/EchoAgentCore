@@ -130,6 +130,29 @@ fn systemd_run(args: &[&str]) -> Result<String, String> {
     run("systemd-run", args, Duration::from_secs(30))
 }
 
+// 单测绝不调用宿主 systemd；每个测试线程可独立模拟单元状态。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAKE_PID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn run(program: &str, args: &[&str], _: Duration) -> Result<String, String> {
+    if program == "systemd-run" {
+        FAKE_PID.set(std::process::id());
+        return Ok(String::new());
+    }
+    if args.contains(&"stop") {
+        FAKE_PID.set(0);
+        return Ok(String::new());
+    }
+    match FAKE_PID.get() {
+        0 => Err("unit not loaded".into()),
+        pid => Ok(format!("ActiveState=active\nMainPID={pid}")),
+    }
+}
+
+#[cfg(not(test))]
 fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut child = std::process::Command::new(program)
         .args(args)
@@ -241,7 +264,17 @@ fn is_bus_error(error: &str) -> bool {
 ///
 /// 调用方负责在阻塞线程里跑它——里面既有下载又有等端口。
 pub fn start(settings: &Settings, data_dir: &Path) -> Result<(), String> {
+    #[cfg(not(test))]
     let binary = super::binary::locate(settings, data_dir)?;
+    // 测试不执行任何代理文件（临时目录也可能 noexec）。
+    #[cfg(test)]
+    let binary = {
+        let path = settings.effective_binary_path(data_dir);
+        if !path.is_file() {
+            return Err("mihomo 测试占位文件不存在".into());
+        }
+        path
+    };
     let config_path = super::config_path(data_dir);
     if !config_path.exists() {
         return Err(format!(
@@ -286,33 +319,77 @@ pub fn start(settings: &Settings, data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 等控制口可用（起进程之后）。
-///
-/// 判据是 `/version` 能回 200：端口在监听不等于配置已加载完（mihomo 先监听
-/// 再拉 provider），而"配置加载完"才是 provider 能用的前提。
-pub fn wait_ready(settings: &Settings, timeout: Duration) -> Result<(), String> {
-    let url = format!(
-        "http://127.0.0.1:{}/version",
-        settings.controller_port
-    );
+/// 只接受该 systemd 主进程拥有的本地监听。/proc/<pid>/net/tcp 是整个
+/// 网络命名空间的表，必须再用 fd 的 socket inode 过滤，不能只看端口。
+fn listeners(pid: u32) -> Option<std::collections::HashSet<u16>> {
+    use std::{collections::HashSet, fs};
+    let sockets: HashSet<_> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .collect();
+    let table = fs::read_to_string(format!("/proc/{pid}/net/tcp")).ok()?;
+    let mut ports = HashSet::new();
+    for line in table.lines().skip(1) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() < 10 || fields[3] != "0A" {
+            continue;
+        }
+        let (ip, port) = fields[1].split_once(':')?;
+        if matches!(ip, "0100007F" | "00000000")
+            && sockets.contains(Path::new(&format!("socket:[{}]", fields[9])))
+        {
+            ports.insert(u16::from_str_radix(port, 16).ok()?);
+        }
+    }
+    Some(ports)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ports {
+    pub mixed: u16,
+    pub controller: u16,
+}
+
+/// 配置文件只用于定位控制口；已加载的 mixed-port 要问运行中的 mihomo。
+pub(crate) fn probe(unit: &UnitState, controller: u16) -> Option<Ports> {
+    if !unit.is_running() || unit.main_pid == 0 {
+        return None;
+    }
+    let ports = listeners(unit.main_pid)?;
+    if !ports.contains(&controller) {
+        return None;
+    }
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(3))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
         .build()
-        .map_err(|error| format!("构造 HTTP 客户端失败：{error}"))?;
+        .ok()?;
+    let response = client
+        .get(format!("http://127.0.0.1:{controller}/configs"))
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let config: serde_json::Value = serde_json::from_str(&response.text().ok()?).ok()?;
+    let mixed = u16::try_from(config.get("mixed-port")?.as_u64()?).ok()?;
+    (mixed != controller && ports.contains(&mixed)).then_some(Ports { mixed, controller })
+}
+
+pub fn wait_ready(settings: &Settings, timeout: Duration) -> Result<(), String> {
     let started = Instant::now();
-    let mut last = String::from("未发起请求");
     while started.elapsed() < timeout {
-        match client.get(&url).send() {
-            Ok(response) if response.status().is_success() => return Ok(()),
-            Ok(response) => last = format!("HTTP {}", response.status()),
-            Err(error) => last = error.to_string(),
+        if probe(&state(settings), settings.controller_port)
+            .is_some_and(|ports| ports.mixed == settings.mixed_port)
+        {
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(400));
     }
     Err(format!(
-        "等待控制口 {} 就绪超时（{}s）：{last}",
-        settings.controller_port,
-        timeout.as_secs()
+        "无法确认控制口 {} 和代理端口 {} 已就绪",
+        settings.controller_port, settings.mixed_port
     ))
 }
 
@@ -326,6 +403,7 @@ pub fn wait_provider(settings: &Settings, group: &str, timeout: Duration) -> Res
         urlencode(group)
     );
     let client = reqwest::blocking::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|error| format!("构造 HTTP 客户端失败：{error}"))?;

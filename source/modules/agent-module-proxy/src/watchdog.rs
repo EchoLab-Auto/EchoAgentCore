@@ -131,19 +131,17 @@ pub fn check_once(state: &Arc<ProxyState>, consecutive: u32) -> (Verdict, u32) {
     //
     // 这是确定性事实，不需要连续确认：单元不在跑就是"代理没在工作"，
     // 此刻任何 OpenAI 请求都会失败。直接重启。
-    let unit = supervisor::state(&settings);
-    if !unit.is_running() {
-        state.set_running(false);
-        let outcome = super::start_proxy(state);
-        return match outcome {
-            Ok(()) => (Verdict::Restarted, 0),
-            Err(error) => {
-                state.set_error(Some(error.clone()));
-                (Verdict::Failed(error), 0)
-            }
-        };
+    match super::ensure_started(state) {
+        Ok(true) => return (Verdict::Restarted, 0),
+        Ok(false) => {}
+        Err(error) => {
+            state.set_error(Some(error.clone()));
+            return (Verdict::Failed(error), 0);
+        }
     }
-    state.set_running(true);
+    let Ok(settings) = state.live_settings() else {
+        return (Verdict::Failed("无法确认代理实际端口".into()), 0);
+    };
 
     // ── 2. 代理组有成员吗 ──
     //
@@ -188,7 +186,9 @@ pub fn check_once(state: &Arc<ProxyState>, consecutive: u32) -> (Verdict, u32) {
 
 /// 重新挑节点并把结论折进 `Verdict`。
 fn repick(state: &Arc<ProxyState>, reason: &str) -> (Verdict, u32) {
-    let settings = state.settings();
+    let Ok(settings) = state.live_settings() else {
+        return (Verdict::Failed("无法确认代理实际端口".into()), 0);
+    };
     match picker::pick(&settings, config::GROUP, picker::default_budget()) {
         Ok(outcome) => {
             let node = outcome.node.clone();
@@ -303,7 +303,7 @@ mod tests {
             unit_name: "echo-agent-proxy-watchdog-test-nonexistent".into(),
             ..Default::default()
         };
-        ProxyState::new(std::env::temp_dir().join("echo-proxy-watchdog"), settings)
+        ProxyState::new(std::env::temp_dir().join(format!("echo-proxy-watchdog-{}", std::process::id())), settings)
     }
 
     /// 关掉自愈时不做任何事——不能因为"没开"就去动用户手动停掉的代理。
@@ -331,7 +331,9 @@ mod tests {
     #[test]
     fn stopped_unit_is_actionable_without_confirmation() {
         let state = state(true, true);
+        std::fs::create_dir(state.data_dir()).unwrap();
         let (verdict, next) = check_once(&state, 0);
+        std::fs::remove_dir_all(state.data_dir()).unwrap();
         assert_eq!(next, 0, "确定性事实不该累积失败计数");
         match verdict {
             // 没有真实二进制 → 启动失败是预期结果；关键是不停在 Tolerating。
