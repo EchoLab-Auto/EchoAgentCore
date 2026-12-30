@@ -180,14 +180,42 @@ struct ShellSession {
     stdin: tokio::sync::Mutex<ChildStdin>,
     /// stdout/stderr 两路读取任务汇入的输出通道；exec 从通道取行至哨兵。
     rx: tokio::sync::Mutex<mpsc::Receiver<OutputLine>>,
-    /// 串行执行锁：一次只跑一条命令。
-    exec_lock: tokio::sync::Mutex<()>,
-    /// 上一条**超时**命令的哨兵（`__E_SHELL_DONE_<sid>_<uuid>__`）。
-    ///
-    /// 超时只是"不再读"，命令还在跑：它随后的输出行与那一行哨兵仍会从
-    /// `rx` 里出来。下一次 exec 必须先把它消化掉，否则上一条命令的迟到
-    /// 输出会被算进下一次命令的结果（超时残留串味）。
-    stale_marker: std::sync::Mutex<Option<String>>,
+    /// 串行执行锁同时保护两路的超时边界。
+    exec_lock: tokio::sync::Mutex<LateOutput>,
+}
+
+/// 同一管道 FIFO，但两路 reader 可以任意交错。连续超时时每路只需
+/// 等最新一次未消费的结束标记：越过它就必然也越过了更早的命令。
+#[derive(Default)]
+struct LateOutput {
+    stdout: Option<String>,
+    stderr: Option<String>,
+}
+
+impl LateOutput {
+    fn record_timeout(&mut self, marker: &str, seen_out: bool, seen_err: bool) {
+        self.stdout = (!seen_out).then(|| marker.to_owned());
+        self.stderr = (!seen_err).then(|| marker.to_owned());
+    }
+
+    fn discard(&mut self, line: &OutputLine, current: &str) -> bool {
+        let pending = match line.stream {
+            StreamKind::Stdout => &mut self.stdout,
+            StreamKind::Stderr => &mut self.stderr,
+        };
+        let Some(old) = pending.as_deref() else {
+            return false;
+        };
+        if line.text.ends_with(old) {
+            // 未换行的旧尾巴和哨兵同属旧命令，整行丢弃。
+            *pending = None;
+        } else if line.text.ends_with(current) {
+            // 旧哨兵因重定向缺失时，本路新哨兵也能证明已越界。
+            *pending = None;
+            return false;
+        }
+        true
+    }
 }
 
 impl ShellSession {
@@ -328,8 +356,7 @@ impl ShellManager {
             pgid,
             stdin: tokio::sync::Mutex::new(stdin),
             rx: tokio::sync::Mutex::new(rx),
-            exec_lock: tokio::sync::Mutex::new(()),
-            stale_marker: std::sync::Mutex::new(None),
+            exec_lock: tokio::sync::Mutex::new(LateOutput::default()),
         });
         self.sessions
             .lock()
@@ -448,7 +475,7 @@ impl ShellManager {
             .get(session_id)
             .cloned()
             .ok_or_else(|| format!("shell session not found: {session_id}"))?;
-        let _guard = session.exec_lock.lock().await;
+        let mut late = session.exec_lock.lock().await;
         // 检查进程是否还活着
         {
             let mut child = session.child.lock().await;
@@ -500,13 +527,6 @@ impl ShellManager {
         // 读取任务调度稍慢而滞后；stderr 被移出会话管道则窗口静默到期收尾），
         // 期间仍有新行到达则顺延，总宽限封顶 SENTINEL_GRACE_CAP_MS。
         let sentinel_prefix = format!("__E_SHELL_DONE_{session_id}_");
-        // 上一条**超时**命令的残留：它的输出行与哨兵还在通道里。丢弃一切
-        // 直到看见它那一行哨兵——否则上一条命令的迟到输出会被算进本次结果。
-        let mut awaiting_stale = session
-            .stale_marker
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut timed_out = false;
         let mut seen_out = false;
@@ -547,12 +567,7 @@ impl ShellManager {
                     // 通道关闭：两路读取任务都已结束（进程侧管道全关）。
                     Ok(None) => break,
                     Ok(Some(line)) => {
-                        // 上一条超时命令的残留：连同未换行的尾巴一并丢弃，
-                        // 直到看见它那一行哨兵（之后才是本命令的输出）。
-                        if let Some(stale) = awaiting_stale.as_deref() {
-                            if line.text.contains(stale) {
-                                awaiting_stale = None;
-                            }
+                        if late.discard(&line, &marker) {
                             continue;
                         }
                         // 本命令 / 过期哨兵行：其前的残余文本（命令末尾未换行时
@@ -625,12 +640,7 @@ impl ShellManager {
             return Err(we);
         }
         if timed_out {
-            // 命令可能还在跑：记住它的哨兵，下一次 exec 先把它消化掉
-            // （否则迟到输出会被算进下一条命令）。
-            *session
-                .stale_marker
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(marker.clone());
+            late.record_timeout(&marker, seen_out, seen_err);
         }
         // 去掉尾部哨兵行（如被读入）
         if let Some(pos) = output.rfind(&marker) {
@@ -1049,6 +1059,118 @@ mod tests {
             "超时命令的迟到输出不得混入下一条命令: {out2:?}"
         );
         mgr.stop(&sid, &quiet_emit()).await.expect("stop");
+    }
+
+    #[test]
+    fn timeout_boundaries_are_independent_in_both_orders() {
+        use StreamKind::*;
+        for (fast, slow) in [(Stdout, Stderr), (Stderr, Stdout)] {
+            let mut late = LateOutput::default();
+            late.record_timeout("old1", false, false);
+            late.record_timeout("old2", false, false);
+            let mut drop_line = |stream, text: &str| {
+                late.discard(
+                    &OutputLine {
+                        stream,
+                        text: text.into(),
+                    },
+                    "new",
+                )
+            };
+            assert!(drop_line(fast, "old1"));
+            assert!(drop_line(fast, "late"));
+            assert!(drop_line(fast, "tail-old2"));
+            assert!(!drop_line(fast, "fresh"));
+            assert!(drop_line(slow, "late"));
+            assert!(!drop_line(fast, "tail-new"));
+            assert!(drop_line(slow, "tail-old2"));
+            assert!(!drop_line(slow, "fresh"));
+        }
+    }
+
+    #[test]
+    fn timeout_after_one_marker_keeps_that_stream_open() {
+        use StreamKind::*;
+        for (seen, pending) in [(Stdout, Stderr), (Stderr, Stdout)] {
+            let mut late = LateOutput::default();
+            late.record_timeout("old", matches!(seen, Stdout), matches!(seen, Stderr));
+            let line = |stream, text: &str| OutputLine {
+                stream,
+                text: text.into(),
+            };
+            assert!(!late.discard(&line(seen, "fresh"), "new"));
+            assert!(late.discard(&line(pending, "late"), "new"));
+            assert!(late.discard(&line(pending, "tail-old"), "new"));
+            assert!(!late.discard(&line(pending, "fresh"), "new"));
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_timeouts_keep_fresh_tails_and_events_on_both_streams() {
+        let mgr = ShellManager::new();
+        let sid = start_session(&mgr).await;
+        let a = mgr
+            .exec(
+                &sid,
+                "sleep 2.5; printf oldA; printf oldE >&2",
+                Some(1),
+                &quiet_emit(),
+            )
+            .await;
+        let b = mgr
+            .exec(
+                &sid,
+                "echo oldB; echo oldD >&2; printf oldC; printf oldF >&2",
+                Some(1),
+                &quiet_emit(),
+            )
+            .await;
+        let events = Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = events.clone();
+        let emit = shell_emit_for(move |event| {
+            if let ShellEvent::Output { chunk, .. } = event {
+                sink.lock().unwrap().push_str(&chunk);
+            }
+        });
+        let c = mgr
+            .exec(
+                &sid,
+                "echo first; echo second >&2; printf fresh; printf error >&2",
+                Some(10),
+                &emit,
+            )
+            .await;
+        mgr.stop(&sid, &quiet_emit()).await.unwrap();
+        assert!(a.unwrap().2 && b.unwrap().2);
+        let (output, ok, _) = c.unwrap();
+        assert!(ok);
+        assert_eq!(&output, &*events.lock().unwrap());
+        let mut lines: Vec<_> = output.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            ["[stderr] error", "[stderr] second", "first", "fresh"]
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_collects_background_output_after_completed_command() {
+        let mgr = ShellManager::new();
+        let sid = start_session(&mgr).await;
+        let launch = mgr
+            .exec(
+                &sid,
+                "(sleep 0.2; echo bg; echo diagnostic >&2) &",
+                Some(5),
+                &quiet_emit(),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let poll = mgr.exec(&sid, "wait", Some(5), &quiet_emit()).await;
+        mgr.stop(&sid, &quiet_emit()).await.unwrap();
+        assert!(launch.unwrap().1);
+        let output = poll.unwrap().0;
+        assert!(output.contains("bg\n") && output.contains("[stderr] diagnostic\n"));
     }
 
     /// stderr 大突发（500 行）不丢尾：双哨兵收齐语义保证尾部 stderr
