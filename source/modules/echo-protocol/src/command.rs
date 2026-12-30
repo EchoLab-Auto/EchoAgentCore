@@ -299,18 +299,17 @@ pub enum BackendCommand {
         #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
         session_id: Option<String>,
     },
-    /// 压缩指定会话的历史：旧事件替换为摘要（保留最近 keep_recent 条）。
-    /// `session_id` 必填；缺失时服务端拒绝，避免误压该人格的全部会话。
-    CompactHistory {
+    /// Only reduce the current session's working set. Do not rewrite events.
+    /// Accept old panels on input only. Old Core versions must never confuse a
+    /// new panel's non-destructive request with a destructive LLM summary.
+    #[serde(alias = "CompactHistory")]
+    TrimContext {
         #[serde(default)]
         #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
         team_id: Option<String>,
         #[serde(default)]
         #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
         session_id: Option<String>,
-        #[serde(default)]
-        #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
-        keep_recent: Option<usize>,
     },
     /// Request the list of all mounted modules.
     /// Responds with `BackendEvent::ModulesList`.
@@ -961,7 +960,7 @@ impl BackendCommand {
             Self::SaveSkill { .. } => "SaveSkill",
             Self::DeleteSkill { .. } => "DeleteSkill",
             Self::ArchiveHistory { .. } => "ArchiveHistory",
-            Self::CompactHistory { .. } => "CompactHistory",
+            Self::TrimContext { .. } => "TrimContext",
             Self::RequestModulesList { .. } => "RequestModulesList",
             Self::RequestTeamsList { .. } => "RequestTeamsList",
             Self::ToggleTeam { .. } => "ToggleTeam",
@@ -1159,6 +1158,25 @@ mod tests {
             };
             assert_eq!(&tag, cmd.kind_name(), "kind_name 与 serde tag 分叉");
         }
+    }
+
+    #[test]
+    fn legacy_compact_only_decodes_to_non_destructive_trim() {
+        let cmd: BackendCommand = serde_json::from_value(serde_json::json!({"CompactHistory":{
+            "team_id":"p", "session_id":"s", "keep_recent":1
+        }}))
+        .unwrap();
+        assert_eq!(cmd.kind_name(), "TrimContext");
+        assert_eq!(
+            cmd.payload_value(),
+            serde_json::json!({"team_id":"p", "session_id":"s"})
+        );
+        assert_eq!(
+            serde_json::to_value(cmd).unwrap(),
+            serde_json::json!({"TrimContext":{
+                "team_id":"p", "session_id":"s"
+            }})
+        );
     }
 
     /// `payload_value()` 剥掉外层 tag：模块拿到的就是命令自己的字段。

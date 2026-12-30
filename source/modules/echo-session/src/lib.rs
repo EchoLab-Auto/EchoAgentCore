@@ -9,8 +9,8 @@
 //! - Anything that reaches a model request must be reconstructable from the
 //!   log; [`derive_messages`] is the only projection, and trimming happens
 //!   there (projection time), never destructively on the log.
-//! - Compaction is an explicit event: a summary replaces the events it
-//!   covers, so the log stays append-only and replayable.
+//! - Legacy [`CompactionEvent`] records remain readable. Context selection
+//!   does not replace log entries with summaries.
 //! - [`SessionHeader`] carries fork/resume metadata (parent, seed length,
 //!   origin, delegation depth) so replay can distinguish inherited history
 //!   from child work.
@@ -21,7 +21,8 @@
 //! |---|---|
 //! | [`event`] | `SessionEvent` and per-kind payload structs |
 //! | [`log`] | the append-only in-memory [`EventLog`] (locking + log semantics) |
-//! | [`derive`] | `derive_messages` projection + compaction |
+//! | [`derive`] | `derive_messages` projection, including legacy summaries |
+//! | [`compaction`] | archive fingerprint and progress phases |
 //! | [`header`] | `SessionHeader` fork/resume metadata |
 //! | [`legacy`] | migration from the pre-event-sourced `echo-sessions.json` v4 format |
 
@@ -36,10 +37,7 @@ pub mod log;
 pub mod session_key;
 pub mod window;
 
-pub use compaction::{
-    CompactGroup, CompactPreview, CompactionApplied, CompactionPhase, CompactionPrefix,
-    CompactionProgress, CompactionSummary,
-};
+pub use compaction::{CompactionPhase, CompactionPrefix};
 pub use derive::{derive_messages, project_messages};
 pub use event::{
     AssistantMessage, CompactionEvent, ReasoningEvent, SessionEvent, ToolCallEvent,

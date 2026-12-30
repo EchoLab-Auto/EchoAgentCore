@@ -6283,91 +6283,106 @@ async fn clear_history_without_session_id_is_rejected_fail_closed() {
     );
 }
 
-/// 2026-10 scope audit: session-scoped operation receipts use `Notice`
-/// (session + ok), not `Error` — `Error{session_id}` freezes that session's
-/// streaming rows in the panel, and compaction is a background maintenance
-/// operation.
+/// A manual trim must work without a persistence path or model call. Holding
+/// an in-flight turn's queue guard cannot turn this into a cancel or deadlock.
 #[tokio::test]
-async fn compact_result_is_a_session_scoped_notice() {
-    let provider = Arc::new(MockProvider {
-        calls: Arc::new(AtomicUsize::new(0)),
-        reply: "【当前目标】x".into(),
-    });
-    let agent = Arc::new(test_agent(provider));
+async fn manual_trim_is_scoped_non_destructive_and_survives_the_next_turn() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let agent = Arc::new(test_agent(Arc::new(MockProvider {
+        calls: calls.clone(),
+        reply: "done".into(),
+    })));
     agent.set_team_id(Some("t".into()));
-    // PR1：归档失败即中止压缩——能成功压缩的宿主必须先有持久化路径。
-    let dir = std::env::temp_dir().join(format!(
-        "echo-compact-notice-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    agent.set_session_persist_path(dir.join("sessions.json"));
     let (bridge, handle) = crate::create_bridge();
     agent.attach(Arc::new(handle));
-
-    // `keep_recent` is clamped to [10, 500], so the log must exceed 10 events.
-    let session = "sA";
-    agent.trunk.import_session_events(
-        session,
-        (0..20)
-            .map(|i| {
-                echo_session::SessionEvent::UserMessage(echo_session::event::UserMessage {
-                    session: Some(session.into()),
-                    content: format!("m{i}"),
-                    timestamp: i,
-                    message_sequence: None,
-                    source: None,
-                    images: vec![],
-                    files: vec![],
+    let session = agent
+        .trunk
+        .get_or_create(&SessionKey::local_tui(), "test".into(), None);
+    let sid = &session.id;
+    for id in [sid.as_str(), "other"] {
+        agent.trunk.import_session_events(
+            id,
+            (0..20)
+                .map(|i| {
+                    echo_session::SessionEvent::UserMessage(echo_session::UserMessage {
+                        session: Some(id.into()),
+                        content: format!("m{i}"),
+                        timestamp: i,
+                        message_sequence: None,
+                        source: None,
+                        images: vec![],
+                        files: vec![],
+                    })
                 })
-            })
-            .collect(),
-    );
-
-    apply_session_command(
-        &agent,
-        BackendCommand::CompactHistory {
-            team_id: Some("t".into()),
-            session_id: Some(session.into()),
-            keep_recent: Some(2),
-        },
+                .collect(),
+        );
+    }
+    let before = agent.trunk.event_log();
+    let sibling = agent.trunk.snapshot_for("other").await;
+    let guard = session.turn_queue.lock().await;
+    let active = agent.try_register_inbound_turn(sid, 42).unwrap();
+    let legacy: BackendCommand = serde_json::from_value(serde_json::json!({"CompactHistory":{
+        "team_id":"t","session_id":sid,"keep_recent":500
+    }}))
+    .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        apply_session_command(&agent, legacy),
     )
-    .await;
-
-    let mut notices = Vec::new();
-    let mut errors = Vec::new();
+    .await
+    .unwrap();
+    assert!(!active.cancel.is_cancelled());
+    agent.finish_inbound_turn(&active.id);
+    drop(guard);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(agent.trunk.event_log(), before);
+    assert_eq!(agent.trunk.snapshot_for("other").await, sibling);
+    let trimmed = agent.trunk.snapshot_for(sid).await;
+    assert!((3..20).contains(&trimmed.len()));
+    assert_eq!(trimmed.last().unwrap().content, "m19");
+    let mut receipt = false;
+    let mut snapshot = false;
     while let Ok(event) = bridge.event_rx.lock().await.try_recv() {
         match event {
             BackendEvent::Notice {
+                team_id,
                 session_id,
                 ok,
                 message,
+            } => {
+                assert!(ok && message.contains("已精简"));
+                assert_eq!(team_id.as_deref(), Some("t"));
+                assert_eq!(session_id.as_ref(), Some(sid));
+                receipt = true;
+            }
+            BackendEvent::ContextSnapshot {
+                messages,
+                session_id,
                 ..
-            } => notices.push((session_id, ok, message)),
-            BackendEvent::Error { message, .. } => errors.push(message),
+            } => {
+                assert_eq!(messages.len(), trimmed.len());
+                assert_eq!(session_id.as_ref(), Some(sid));
+                snapshot = true;
+            }
+            BackendEvent::Error { .. }
+            | BackendEvent::CompactionProgress { .. }
+            | BackendEvent::TrunkTimeline { .. } => panic!("unexpected event: {event:?}"),
             _ => {}
         }
     }
-    assert!(
-        errors.is_empty(),
-        "the result must not go through Error (the panel treats it as a session failure): {errors:?}"
-    );
-    let (session_id, ok, _message) = notices
-        .iter()
-        .find(|(_, _, message)| message.contains("已压缩"))
-        .cloned()
-        .unwrap_or_else(|| panic!("compaction result must be a Notice: {notices:?}"));
-    assert_eq!(
-        session_id.as_deref(),
-        Some(session),
-        "receipt must carry the session"
-    );
-    assert!(ok, "successful receipt has ok=true");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(receipt && snapshot);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let runner = agent.turn_runner().await;
+    let _listener = runner.bus().observe::<crate::AgentRequest, _>(move |e| {
+        *captured.lock().unwrap() = e.request.messages.clone();
+    });
+    agent.process_message(&session, "new turn").await.unwrap();
+    let sent = seen.lock().unwrap();
+    assert_eq!(sent.len(), trimmed.len() + 2);
+    assert_eq!(&sent[1..sent.len() - 1], trimmed.as_slice());
+    assert_eq!(sent.last().unwrap().content, "new turn");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 /// 2026-10 scope audit: a compaction without `session_id` is refused instead of
@@ -6402,10 +6417,9 @@ async fn compact_without_session_id_is_rejected_fail_closed() {
 
     apply_session_command(
         &agent,
-        BackendCommand::CompactHistory {
+        BackendCommand::TrimContext {
             team_id: Some("t".into()),
             session_id: None,
-            keep_recent: Some(2),
         },
     )
     .await;

@@ -129,7 +129,7 @@ impl Agent {
         let system_prompt = crate::agent::prompt::join_prompt_blocks(&blocks);
         // `/context` 视图：保存最近一次提示词块（按会话记录，多会话互不覆盖）。
         self.prompt.remember(&session_id, blocks);
-        let history = history_snapshot.unwrap_or_else(|| session.history.lock().clone());
+        let history = history_snapshot.unwrap_or_else(|| self.trunk.context_source(&session_id));
         // 工具 schema：注册表是唯一真源。编排工具
         // （spawn_subagent）同样由注册表提供（组合根装配时注册），这里不得
         // 再追加同名定义——重复工具名会让 API 拒绝整个请求
@@ -167,7 +167,6 @@ impl Agent {
             }
             (
                 crate::context::RequestPolicy {
-                    mode: cfg.context.budget_mode,
                     route,
                     model: model.clone(),
                     limits,
@@ -178,7 +177,6 @@ impl Agent {
                 cfg.effective_max_tokens(),
             )
         };
-        let enforce = policy.enforcing();
 
         // 推理回调（引用式，生命周期 = run 调用作用域）。
         let reasoning_cb = |sid: String, text: String| {
@@ -280,8 +278,7 @@ impl Agent {
             disposers
         };
 
-        // 动态 chat 出口（2026-10 巡检）：每 step 解析**当前** provider 与
-        // 预算（persona API 切换即时生效）；参数转 owned、future 仅借 self。
+        // 模型、出口、输出预算在本轮内一起绑定；下一轮再解析路由。
         //
         // 流式接线（2026-10）：主对话 turn 经 `chat_stream` + 增量转发
         // （`AgentContentDelta` / `AgentReasoningDelta`，~40ms 合并批）；
@@ -290,18 +287,14 @@ impl Agent {
         let stream_emitter = self.emit_handle();
         let stream_session = session_id.clone();
         let stream_branch = branch_id.to_string();
-        let chat_executor: crate::ChatExecutor<'_> = &|mut request: ChatRequest| {
+        let chat_executor: crate::ChatExecutor<'_> = &|request: ChatRequest| {
             let this = self;
             let emitter = stream_emitter.clone();
             let sid = stream_session.clone();
             let bid = stream_branch.clone();
             let provider = std::sync::Arc::clone(&turn_provider);
             Box::pin(async move {
-                // In enforce mode the final check already reserved this exact
-                // output budget. Never overwrite it after admission.
-                if !enforce {
-                    request.max_tokens = this.model.config.read().await.effective_max_tokens();
-                }
+                // The admission check reserved the exact output budget for this step.
                 if !this.model.config.read().await.stream_output {
                     return provider.chat(&request).await;
                 }

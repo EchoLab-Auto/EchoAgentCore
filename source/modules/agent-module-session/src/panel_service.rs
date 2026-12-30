@@ -152,11 +152,10 @@ mod tests {
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
             Box::pin(async {})
         }
-        fn compact<'a>(
+        fn trim_context<'a>(
             &'a self,
             _team_id: Option<String>,
             _session_id: &'a str,
-            _keep_recent: usize,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>,
         > {

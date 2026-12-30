@@ -15,7 +15,6 @@
 pub use echo_defs::node::NodeIdentity;
 
 // 原通用循环驱动与模块装配：现在与 Agent 业务同 crate 发布。
-pub mod compaction;
 pub mod context;
 pub mod loop_event;
 pub mod loop_module;

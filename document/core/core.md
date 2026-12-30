@@ -32,7 +32,8 @@ Core 由两支组成：
 
 | 段 | 内容 |
 |---|---|
-| `[agent]` | provider/model 与 api profile 池、`memory_limit_tokens`（trunk 记忆预算）与 `context_window_tokens`（模型窗口，预算按 ×0.8 封顶）、`max_tokens`、`stream_output`、`tool_timeout_secs`、`skills_dir`（+ 只读附加层 `skills_dirs`） |
+| `[agent]` | provider/model 与 api profile 池、`memory_limit_tokens`（trunk 记忆预算）与 `context_window_tokens`（配置为正值时，历史预算按窗口的 80% 封顶，最低 200 tokens）、`max_tokens`、`stream_output`、`tool_timeout_secs`、`skills_dir`（+ 只读附加层 `skills_dirs`） |
+| `[agent.context]` | 主循环每步强制检查预算；`routes` 配置路由额度，`tool_result_folding` 默认开启，仅折叠符合条件的结果。`budget_mode` 仅用于兼容读取旧配置。见[会话记忆](./memory.md) |
 | `[agent.teams.*]` | 各人格定义与能力白名单（`enabled_skills` / `enabled_tools` / `enabled_modules`），可覆盖记忆预算与 `api_profile` |
 | `[core]` | management WS 地址与访问令牌 |
 | `[instances.<platform>]` | 该平台的模块实例配置（任意平台名均可，宿主按名解析）。**端口分配与门控/名单不在这里**——它们归模块的实例 state 文件（`<配置目录>/<platform>-<实例>.toml`），Core 只透传（`platform` 段是透传表，宿主只读 `enabled` / `command_prefix` / `server.access_token` / `instances` / `module`） |

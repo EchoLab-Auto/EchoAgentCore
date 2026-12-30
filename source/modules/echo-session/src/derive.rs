@@ -1,7 +1,7 @@
-//! Projection from the event log to model-facing messages, plus compaction.
+//! Projection from the event log to model-facing messages, including legacy summary records.
 
+use crate::window::WindowCursor;
 use echo_defs::message::ChatMessage;
-use echo_defs::token::{estimate_history_tokens, estimate_message_tokens};
 
 use crate::event::{
     assistant_message, tool_result_message, user_message, CompactionEvent, SessionEvent,
@@ -110,29 +110,19 @@ fn flush_tool_calls(
     });
 }
 
-/// Derive the model-facing context under a token budget.
-///
-/// Trimming happens here, at projection time, never on the log itself. The
-/// projection is split at message boundaries so a single oversized message is
-/// truncated in place (the same behaviour as the pre-event-sourced trunk).
-///
-/// The last step repairs tool-call pairing on the projected copy: the durable
-/// log can legitimately end mid-pair (a tool that is cancelled, times out, or
-/// is killed mid-execution records its `ToolCall` event but its `ToolResult`
-/// never lands), and trimming or a compaction boundary can cut between a
-/// tool_use message and its result. Providers reject both shapes (Anthropic:
-/// HTTP 400 "tool_use ids were found without tool_result blocks"), so dangling
-/// calls gain a synthetic error result and orphan results are dropped.
-///
-/// **调用方负责先按会话过滤**：多会话上下文的 hot path 从事件日志取该会话
-/// 的切片（`EventLog::events_for_session`）再传进来，省掉全量克隆与过滤。
-/// `Compaction.replaced_count` 按**传入集合的条数**生效，传全量日志会切错
-/// 前缀——所以传进来的必须就是"某一会话"的事件（与 `compact_preview` 的
-/// 分组口径一致）。
+/// Project a single session and repair interrupted calls before selecting whole groups.
+/// The active input is never truncated: the final request check rejects oversized minima.
 pub fn derive_messages(log: &[SessionEvent], token_budget: usize) -> Vec<ChatMessage> {
+    let mut messages = repaired_messages(log);
+    WindowCursor::default().select(&mut messages, token_budget);
+    messages
+}
+
+/// The caller supplies events for one session, so historical compaction counts
+/// cannot hide a different session's messages. Media remains referenced here.
+pub fn repaired_messages(log: &[SessionEvent]) -> Vec<ChatMessage> {
     let mut messages = project_messages(log);
     merge_consecutive_assistant_messages(&mut messages);
-    trim_to_budget(&mut messages, token_budget);
     repair_tool_pairing(&mut messages);
     messages
 }
@@ -222,48 +212,6 @@ fn merge_consecutive_assistant_messages(messages: &mut Vec<ChatMessage>) {
         }
     }
     *messages = merged;
-}
-
-/// Trim a projected message list to the token budget, oldest first.
-///
-/// Non-destructive with respect to the log: it only mutates the projected
-/// copy. Keeps at least the newest message (truncating it in place if needed).
-///
-/// # 为什么"一次裁到低水位"而不是"超一条丢一条"（2026-11 缓存修复）
-///
-/// 旧实现每次只丢最老的一条。对**钱包**的伤害不在裁剪本身，而在它让
-/// **每一步的请求前缀都不同**：prompt cache（Anthropic 的 `cache_control`
-/// 断点、OpenAI/DeepSeek 的前缀缓存）以"从请求开头开始的公共前缀"计费，
-/// 前缀一变就整段按未命中重算。于是历史一旦触到预算，那之后每个 step
-/// 都是 100% 未命中——这才是"每步全量重发"最贵的形态。
-///
-/// 现在改成阶梯裁剪：触发时一次裁到 `budget` 的 60%，之后几十步都只在尾部
-/// 追加、前缀逐字节不变（缓存全命中），直到再次涨破 100% 才裁下一次。
-/// 代价是偶尔多丢 40% 的预算余量，换来的是整段期间 0.1× 的缓存价——
-/// 净省。
-pub fn trim_to_budget(messages: &mut Vec<ChatMessage>, token_budget: usize) {
-    let total = estimate_history_tokens(messages);
-    if total > token_budget {
-        // 低水位：阶梯裁剪的目标。裁到 60% 而不是刚好等于 budget，
-        // 是为了让下一次裁剪尽可能晚发生（每次裁剪都打断缓存前缀）。
-        let low_water = token_budget.saturating_mul(3) / 5;
-        let mut remaining = total;
-        let mut head = 0usize;
-        while messages.len() - head > 1 && remaining > low_water {
-            remaining = remaining.saturating_sub(estimate_message_tokens(&messages[head]));
-            head += 1;
-        }
-        if head > 0 {
-            messages.drain(..head);
-        }
-    }
-    // 单条就超预算时仍就地截断：阶梯裁剪只按条数丢整条，管不了
-    // "最后一条自己就装不下"的情形（例如一次贴了超长文档）。
-    if let Some(last) = messages.last_mut() {
-        if estimate_message_tokens(last) > token_budget {
-            echo_defs::token::truncate_message_to_tokens(last, token_budget);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -582,81 +530,21 @@ mod tests {
         assert!(!messages[0].content.contains("[历史摘要] [历史摘要]"));
     }
 
-    /// 超预算的单条消息必须就地截断，且带上截断标记（不能静默丢内容）。
     #[test]
-    fn trim_truncates_an_oversized_newest_message() {
-        // 600 CJK chars ≈ 600 tokens, budget 100 → must be truncated.
-        let mut messages = vec![ChatMessage::user("x".repeat(600))];
-        trim_to_budget(&mut messages, 100);
-        assert_eq!(messages.len(), 1);
-        let tokens = echo_defs::token::estimate_message_tokens(&messages[0]);
-        assert!(
-            tokens <= 100,
-            "truncated message must fit the budget, got {tokens} tokens"
-        );
-        assert!(
-            messages[0].content.contains("内容过长已截断"),
-            "truncation marker expected"
-        );
-    }
-
-    /// 预算充裕时一条都不砍（trim 只在超预算时生效）。
-    #[test]
-    fn trim_leaves_short_histories_untouched() {
-        let mut messages = vec![ChatMessage::user("你好"), ChatMessage::assistant("好的")];
-        trim_to_budget(&mut messages, 100);
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].content, "你好");
-    }
-
-    /// 截断必须保住结构化输入标记的头部（`message_sequence` 在那里）——
-    /// 丢失它会让面板的输入顺序判读失效。
-    #[test]
-    fn trim_keeps_the_structured_input_header() {
-        let hook = r#"<qq_message_hook>
-{"channel":{"type":"private"},"message_sequence":42,"content":"请分析这份超长文档"}</qq_message_hook>"#;
-        let mut messages = vec![ChatMessage::user(hook)];
-        trim_to_budget(&mut messages, 60);
-        let remaining = &messages[0].content;
-        assert!(remaining.starts_with("<qq_message_hook>"));
-        assert!(remaining.contains("\"message_sequence\":42"));
-    }
-
-    /// 阶梯裁剪：一旦超预算就一次裁到低水位（60%），而不是"超一条丢一条"。
-    ///
-    /// 这条性质是 prompt cache 能命中**整个 turn 期间**的前提：裁剪后到下次
-    /// 涨破预算之间，请求前缀逐字节不变（只在尾部追加）。若退回逐条裁剪，
-    /// 前缀每步都变，缓存命中率归零。
-    #[test]
-    fn trim_cuts_down_to_low_water_instead_of_one_by_one() {
-        // 20 条 × 100 token ≈ 2000 token 的历史，预算 500。
-        let mut messages: Vec<ChatMessage> = (0..20)
-            .map(|i| ChatMessage::user(format!("消息{i}：{}", "x".repeat(100))))
-            .collect();
-        let before = messages.len();
-        trim_to_budget(&mut messages, 500);
-
-        let after = echo_defs::token::estimate_history_tokens(&messages);
-        assert!(after <= 500, "must fit the budget, got {after}");
-        // 关键：不是"刚好卡在 500"，而是一次性裁到低水位（≤ 60% × 500 = 300）。
-        assert!(
-            after <= 300,
-            "ladder trim must cut to the low water mark (≤300), got {after}"
-        );
-        // 至少保留最新若干条（不能一次全丢）。
-        assert!(!messages.is_empty());
-        assert!(messages.len() < before, "must have trimmed something");
-        // 保留的必须是最新的尾部，顺序不变。
-        assert!(messages.last().unwrap().content.starts_with("消息19"));
-    }
-
-    #[test]
-    fn derive_trims_oldest_first() {
-        // 600 CJK chars ≈ 600 tokens per message; budget 100 keeps the last.
-        let log = vec![user(&"x".repeat(600)), assistant("最终回复")];
+    fn protected_input_and_reply_never_get_split_or_truncated() {
+        let body = format!("<qq_message_hook>{{\"message_sequence\":42,\"content\":\"{}末尾条件\"}}</qq_message_hook>", "长".repeat(600));
+        let log = vec![
+            user("旧轮次"),
+            assistant("旧回复"),
+            user(&body),
+            assistant("新回复"),
+        ];
         let messages = derive_messages(&log, 100);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].content, "最终回复");
+        assert_eq!(
+            messages,
+            vec![ChatMessage::user(body), ChatMessage::assistant("新回复")]
+        );
+        assert_eq!(derive_messages(&log, 5000).len(), 4);
     }
 
     /// Runtime invariant: every projected message is reconstructable from the

@@ -1,7 +1,7 @@
 //! # agent-module-session — 会话子系统模块（解耦计划 S6）
 //!
 //! 事件溯源 trunk 的**实现归属**：append-only 事件日志、按会话投影、持久化、
-//! 归档轮转、压缩编排与显示历史回填。
+//! 归档轮转、工作窗口精简与显示历史回填。
 //!
 //! ## 为什么它现在是模块而不是宿主的 `session/` 模块
 //!
@@ -278,11 +278,10 @@ mod tests {
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
             Box::pin(async {})
         }
-        fn compact<'a>(
+        fn trim_context<'a>(
             &'a self,
             _team_id: Option<String>,
             _session_id: &'a str,
-            _keep_recent: usize,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
         {
             Box::pin(async { Ok(String::new()) })

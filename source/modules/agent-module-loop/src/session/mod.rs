@@ -14,7 +14,7 @@
 //! | 关注点 | 现在在哪 |
 //! |---|---|
 //! | 事件词汇（`SessionEvent` / `EventLog` / 投影） | `echo-session`（机制层） |
-//! | trunk 实例、持久化、归档、压缩编排、历史回填 | `agent-module-session`（本转发目标的模块） |
+//! | trunk 实例、持久化、归档、工作窗口精简、历史回填 | `agent-module-session`（本转发目标的模块） |
 //! | 谁在什么时机用 trunk | `echo-agent`（宿主，即本文件） |
 
 pub use agent_module_session::store::*;

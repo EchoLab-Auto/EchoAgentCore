@@ -4,7 +4,6 @@ mod api_admin;
 pub(crate) mod boundary;
 pub mod builder;
 mod commands;
-mod compact;
 mod gating;
 pub(crate) mod groups;
 mod inbound;
@@ -771,7 +770,7 @@ impl Agent {
     /// 建一个 provider：**带上实时代理来源**。
     ///
     /// 所有宿主侧的 provider 构建都必须走这里（`rebuild_provider` / 会话
-    /// profile 覆盖 / persona 应用 / 压缩备用出口 / 探活）。直接用
+    /// profile 覆盖 / persona 应用 / 探活）。直接用
     /// `llm::create_provider(&cfg)` 会退回"只认快照"，也就是冷启动那条
     /// 403 路径（见 [`crate::llm::create_provider_with_lookup`]）。
     pub(crate) fn build_provider(

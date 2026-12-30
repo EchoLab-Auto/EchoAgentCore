@@ -90,7 +90,7 @@ impl Agent {
             | BackendCommand::RequestContext { team_id, .. }
             | BackendCommand::ClearHistory { team_id, .. }
             | BackendCommand::ArchiveHistory { team_id, .. }
-            | BackendCommand::CompactHistory { team_id, .. }
+            | BackendCommand::TrimContext { team_id, .. }
             | BackendCommand::RequestWorkspaceSessions { team_id }
             | BackendCommand::SaveWorkspaceSession { team_id, .. }
             | BackendCommand::DeleteWorkspaceSession { team_id, .. }
@@ -118,7 +118,7 @@ impl Agent {
                 | BackendCommand::RequestContext { .. }
                 | BackendCommand::ClearHistory { .. }
                 | BackendCommand::ArchiveHistory { .. }
-                | BackendCommand::CompactHistory { .. }
+                | BackendCommand::TrimContext { .. }
                 | BackendCommand::RequestWorkspaceSessions { .. }
                 | BackendCommand::SaveWorkspaceSession { .. }
                 | BackendCommand::DeleteWorkspaceSession { .. }
@@ -543,7 +543,7 @@ impl Agent {
             // 与事件日志。这里只是"模块未启用"的兜底。
             //
             // **写操作不在本域**：ClearHistory / ArchiveHistory /
-            // CompactHistory / CancelRequestedWork / SendMessage 动的是会话
+            // TrimContext / CancelRequestedWork / SendMessage 动的是会话
             // 真源与 turn 驱动（宿主骨架），仍由下面的分支处理。
             BackendCommand::RequestState
             | BackendCommand::RequestContext { .. }
@@ -556,19 +556,19 @@ impl Agent {
                         .into(),
                 });
             }
-            // ── 会话写命令（清理 / 归档 / 压缩）已迁进 `agent-module-session` ──
+            // ── 会话写命令（清理 / 归档 / 精简上下文）已迁进 `agent-module-session` ──
             //
             // 校验（session_id 缺失 = 拒绝）、fail-closed 文案、归档进度事件、
             // 清理后重发真实剩余时间线、回执——全在模块的 `commands` 域。宿主
-            // 只留"只有它做得了"的四件事（人格解析 / 压缩 / 快照 / 覆盖表），
+            // 只留"只有它做得了"的四件事（人格解析 / 工具权限 / 快照 / 覆盖表），
             // 见 `AgentSessionCommandHost`。这里只剩"模块未启用"的兜底。
             BackendCommand::ClearHistory { .. }
             | BackendCommand::ArchiveHistory { .. }
-            | BackendCommand::CompactHistory { .. } => {
+            | BackendCommand::TrimContext { .. } => {
                 self.emit(BackendEvent::Error {
                     session_id: None,
                     message:
-                        "会话写命令（清理/归档/压缩）由 echo-agent.session 模块处理，但该模块未启用"
+                        "会话写命令（清理/归档/精简上下文）由 echo-agent.session 模块处理，但该模块未启用"
                             .into(),
                 });
             }

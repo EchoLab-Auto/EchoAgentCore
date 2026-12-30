@@ -164,8 +164,7 @@ impl Agent {
                     session: Some(session.id.clone()),
                 },
             ));
-        let snapshot = session.history.lock().clone();
-        Ok(snapshot)
+        Ok(self.trunk.context_source(&session.id))
     }
 
     /// Acquire this session's serial turn slot.
@@ -231,8 +230,6 @@ impl Agent {
                 return None;
             }
         };
-        let enforce = self.model.config.read().await.context.budget_mode
-            == crate::context::BudgetMode::Enforce;
         let _turn = session.turn_lock.lock().await;
         // **turn_lock 后复查（PR3）**：排队期间可能被取消；拿到 `turn_lock`
         // 之后如果直接 append，事件日志里会留下一条"已取消但没人回复"的
@@ -254,12 +251,7 @@ impl Agent {
                     session: Some(session.id.clone()),
                 },
             ));
-        // Never run the new planner on the *already truncated* legacy view.
-        let snapshot = if enforce {
-            self.trunk.context_source(&session.id)
-        } else {
-            session.history.lock().clone()
-        };
+        let snapshot = self.trunk.context_source(&session.id);
         Some((registration, snapshot, slot))
     }
 

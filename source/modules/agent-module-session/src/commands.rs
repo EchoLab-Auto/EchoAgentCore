@@ -1,4 +1,4 @@
-//! 会话写命令域：`ClearHistory` / `ArchiveHistory` / `CompactHistory`。
+//! 会话写命令域：`ClearHistory` / `ArchiveHistory` / `TrimContext`。
 //!
 //! ## 为什么这三条归会话模块（2026-11 S6 补口）
 //!
@@ -7,13 +7,13 @@
 //! 之后这个理由不成立了：真源就是本模块的 `TrunkStore`，
 //! `clear_session` / `archive_session` 都是它的方法。
 //!
-//! 现在宿主只保留**三件只有它做得了的事**（[`SessionCommandHost`]）：
+//! 现在宿主只保留**宿主专属能力**（[`SessionCommandHost`]）：
 //!
 //! | 宿主提供 | 为什么只有它能做 |
 //! |---|---|
 //! | `resolve_trunk(team)` | 人格注册表在宿主（`AgentManager`），模块不认识它 |
 //! | `emit_context_snapshot` | 快照要算 token 预算、走上下文块装配 |
-//! | `compact` | 压缩策略在 `agent-module-loop`、provider 在宿主——模块不能依赖模块 |
+//! | `trim_context` | 宿主知道目标人格是否允许取回工具原文 |
 //! | `forget_session_provider` | 会话级 API 覆盖表在 `Agent.model` |
 //!
 //! 其余（校验 session_id、fail-closed 文案、清理后重发时间线、进度事件、
@@ -22,7 +22,7 @@
 //! ## 一条不变量
 //!
 //! **`session_id` 缺失 = 拒绝执行**（不是降级成"整个 persona"）。面板的按钮
-//! 承诺的是"清理/归档/压缩**当前会话**"，旧客户端不带 session 时若退化，会
+//! 承诺的是"清理/归档/精简**当前会话**"，旧客户端不带 session 时若退化，会
 //! 一次抹掉该人格下所有会话（2026-10 用户报障）。
 
 use std::sync::Arc;
@@ -34,7 +34,7 @@ use echo_session::CompactionPhase;
 use crate::store::TrunkStore;
 
 /// 本模块处理的命令名。
-pub const COMMANDS: [&str; 3] = ["ClearHistory", "ArchiveHistory", "CompactHistory"];
+pub const COMMANDS: [&str; 3] = ["ClearHistory", "ArchiveHistory", "TrimContext"];
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
@@ -77,12 +77,11 @@ pub trait SessionCommandHost: Send + Sync {
     /// 发该会话的上下文快照（要算 token，宿主独占）。
     fn emit_context_snapshot<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()>;
 
-    /// 压缩单个会话（要 LLM provider + 压缩策略模块）。
-    fn compact<'a>(
+    /// 只精简当前会话的内存窗口；不取消 turn，不发出模型请求。
+    fn trim_context<'a>(
         &'a self,
         team_id: Option<String>,
         session_id: &'a str,
-        keep_recent: usize,
     ) -> BoxFuture<'a, Result<String, String>>;
 
     /// 会话列表快照（面板服务的 `list`，2026-11）。
@@ -118,7 +117,7 @@ struct Target {
 impl Target {
     /// 解析目标并**确保它的会话数据已加载**（2026-11 懒加载）。
     ///
-    /// 会话写命令（清理 / 归档 / 压缩）全都要读改事件日志：未加载时动手改的
+    /// 清理、归档和精简都需要完整事件。未加载时动手改的
     /// 只是一份空内存，而落盘又被"文件已存在且没读过"的守卫挡住——命令会
     /// 报成功却什么都没发生。所以三个命令统一走这里。
     ///
@@ -166,6 +165,13 @@ impl SessionCommandHandler {
         name: &str,
         payload: serde_json::Value,
     ) -> Option<Result<serde_json::Value, String>> {
+        // Typed commands are normalized by serde; accept the old name from
+        // direct callers as well, without a second handler or legacy policy.
+        let name = if name == "CompactHistory" {
+            "TrimContext"
+        } else {
+            name
+        };
         if !COMMANDS.contains(&name) {
             return None;
         }
@@ -286,40 +292,35 @@ impl SessionCommandHandler {
                 }
                 Ok(())
             }
-            BackendCommand::CompactHistory {
+            BackendCommand::TrimContext {
                 team_id,
                 session_id,
-                keep_recent,
             } => {
-                let session = require_session(session_id, "压缩")?;
-                // 与旧实现同一区间：默认保留 40 条，硬边界 10..=500。
-                let keep = keep_recent.unwrap_or(40).clamp(10, 500);
-                // 压缩同样是**会话写操作**：目标必须先加载。加载失败时
-                // 错误可见、不进入压缩（压空内存 / 写不出去都会"报成功却
-                // 什么都没发生"）。team 解析也在这里做（失败回 `team 不存在`）。
+                let session = require_session(session_id, "精简上下文")?;
                 let target = match Target::resolve_loaded(&self.host, team_id.clone()).await {
                     Ok(target) => target,
-                    Err(message) => {
-                        self.host.emit(BackendEvent::Error {
-                            session_id: Some(session.clone()),
-                            message: format!("会话历史不可用，已拒绝压缩：{message}"),
+                    Err(reason) => {
+                        self.host.emit(BackendEvent::Notice {
+                            team_id,
+                            session_id: Some(session),
+                            ok: false,
+                            message: format!("未精简上下文：{reason}"),
                         });
                         return Ok(());
                     }
                 };
-                // 压缩要 provider + 策略模块 → 委托宿主（见模块注释的表）。
-                let result = target.host.compact(team_id, &session, keep).await;
-                match result {
-                    Ok(message) => {
-                        self.after_write(&target, &session, message).await;
-                    }
-                    Err(message) => {
-                        self.host.emit(BackendEvent::Error {
-                            session_id: Some(session),
-                            message,
-                        });
-                    }
+                let result = target.host.trim_context(team_id, &session).await;
+                // The transcript and session metadata did not change. Replaying
+                // them here can disrupt a different conversation's live stream.
+                if result.is_ok() {
+                    target.host.emit_context_snapshot(&session).await;
                 }
+                target.host.emit(BackendEvent::Notice {
+                    team_id: target.team_id,
+                    session_id: Some(session),
+                    ok: result.is_ok(),
+                    message: result.unwrap_or_else(|reason| format!("未精简上下文：{reason}")),
+                });
                 Ok(())
             }
             other => Err(format!(
@@ -352,12 +353,14 @@ impl SessionCommandHandler {
         // 当前窗口的上下文面板因此不刷新（2026-10 作用域普查）。
         target.host.emit_context_snapshot(session).await;
         // 2026-12 修：会话元信息（last_active / last_message）也要重发——
-        // 清理/归档/压缩改的正是这块，此前一条 `SessionUpdated` 都不发，
+        // 清理/归档改的正是这块，此前一条 `SessionUpdated` 都不发，
         // 侧栏的「最后一句」与排序停在旧值，只能刷新。数据走宿主的会话
         // 快照（与 `sessions.list` 同源）。
         if let Ok(list) = target.host.sessions_snapshot(target.team_id.clone()).await {
             if let Some(info) = list.into_iter().find(|info| info.id == session) {
-                target.host.emit(BackendEvent::SessionUpdated { session: info });
+                target
+                    .host
+                    .emit(BackendEvent::SessionUpdated { session: info });
             }
         }
         target.host.emit(BackendEvent::Notice {
@@ -423,8 +426,8 @@ mod tests {
         events: Mutex<Vec<BackendEvent>>,
         cleared_sessions: Mutex<Vec<String>>,
         snapshots: Mutex<Vec<String>>,
-        compact_calls: Mutex<Vec<(Option<String>, String, usize)>>,
-        compact_result: Mutex<Option<Result<String, String>>>,
+        trim_calls: Mutex<Vec<(Option<String>, String)>>,
+        trim_result: Mutex<Option<Result<String, String>>>,
         trunk: Arc<TrunkStore>,
         quiesce_error: Option<String>,
     }
@@ -435,8 +438,8 @@ mod tests {
                 events: Mutex::new(Vec::new()),
                 cleared_sessions: Mutex::new(Vec::new()),
                 snapshots: Mutex::new(Vec::new()),
-                compact_calls: Mutex::new(Vec::new()),
-                compact_result: Mutex::new(None),
+                trim_calls: Mutex::new(Vec::new()),
+                trim_result: Mutex::new(None),
                 trunk: Arc::new(TrunkStore::new(1000)),
                 quiesce_error: None,
             }
@@ -494,18 +497,17 @@ mod tests {
             self.snapshots.lock().unwrap().push(session_id.to_string());
             Box::pin(async {})
         }
-        fn compact<'a>(
+        fn trim_context<'a>(
             &'a self,
             team_id: Option<String>,
             session_id: &'a str,
-            keep_recent: usize,
         ) -> BoxFuture<'a, Result<String, String>> {
-            self.compact_calls
+            self.trim_calls
                 .lock()
                 .unwrap()
-                .push((team_id, session_id.to_string(), keep_recent));
+                .push((team_id, session_id.to_string()));
             let result = self
-                .compact_result
+                .trim_result
                 .lock()
                 .unwrap()
                 .clone()
@@ -655,30 +657,32 @@ mod tests {
         );
     }
 
-    /// 压缩保留区间与旧实现一致：默认 40，夹在 10..=500。
     #[tokio::test]
-    async fn compact_clamps_keep_recent_like_before() {
+    async fn trim_and_legacy_command_only_refresh_the_selected_window() {
         let (handler, host) = handler();
-        for (given, want) in [
-            (serde_json::Value::Null, 40usize),
-            (serde_json::json!(3), 10),
-            (serde_json::json!(999), 500),
-        ] {
+        for name in ["TrimContext", "CompactHistory"] {
             handler
                 .handle(
-                    "CompactHistory",
+                    name,
                     serde_json::json!({
-                        "team_id": null,
-                        "session_id": "s1",
-                        "keep_recent": given,
+                        "team_id":"self", "session_id":"s1", "keep_recent":999
                     }),
                 )
                 .await
                 .unwrap()
                 .unwrap();
-            let calls = host.compact_calls.lock().unwrap();
-            assert_eq!(calls.last().unwrap().2, want);
         }
+        assert_eq!(
+            *host.trim_calls.lock().unwrap(),
+            vec![(Some("self".into()), "s1".into()); 2]
+        );
+        assert_eq!(*host.snapshots.lock().unwrap(), ["s1", "s1"]);
+        assert!(host.cleared_sessions.lock().unwrap().is_empty());
+        let events = host.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events
+            .iter()
+            .all(|e| matches!(e, BackendEvent::Notice { ok: true, .. })));
     }
 
     #[tokio::test]
@@ -780,14 +784,14 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// 压缩失败 = 一条 Error 事件，不发时间线/回执。
+    /// 失败也不发会打断流式显示的 Error。
     #[tokio::test]
-    async fn compact_failure_emits_only_an_error() {
+    async fn trim_failure_emits_only_a_negative_notice() {
         let (handler, host) = handler();
-        *host.compact_result.lock().unwrap() = Some(Err("历史不足".into()));
+        *host.trim_result.lock().unwrap() = Some(Err("历史不足".into()));
         handler
             .handle(
-                "CompactHistory",
+                "TrimContext",
                 serde_json::json!({ "team_id": null, "session_id": "s1", "keep_recent": 40 }),
             )
             .await
@@ -795,6 +799,6 @@ mod tests {
             .unwrap();
         let events = host.events.lock().unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
-        assert!(matches!(events[0], BackendEvent::Error { .. }));
+        assert!(matches!(events[0], BackendEvent::Notice { ok: false, .. }));
     }
 }

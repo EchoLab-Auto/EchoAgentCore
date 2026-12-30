@@ -290,7 +290,7 @@ impl TurnRunner {
             };
             // Keep the compact working copy, but never persist a waterfall
             // listener's request-only edits into the next step.
-            if let Some(policy) = extras.policy.filter(|p| p.enforcing()) {
+            if let Some(policy) = extras.policy {
                 policy
                     .prepare(session_id, &mut outgoing, step_index == 0)
                     .map_err(LoopError::Model)?;

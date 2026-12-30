@@ -209,6 +209,10 @@ ports = { reverse_ws = 3131, onebot_http = 3000, webui = 6099 }
 
 会话（消息历史）的持久化由 `TrunkStore` 管理，与上述配置持久化是独立子系统——格式、保存触发与加载恢复机制见 [会话记忆](./memory.md)。文件层面：每 persona 独立 `~/.config/echo-agent-core/echo-sessions-{id}.json`（严禁合并）——旧默认专用的 `echo-sessions.json` 仅当存在 `default` 人格时于首次启动自动改名迁移，配置里没有 `default` 时旧文件保持原样不动；v5 及更旧格式加载时自动迁移（无归属事件按 hook 内容归因：QQ 私聊/群/backend 推导 + 粘滞继承 + 兜底本地会话，下次保存写回 v6；v1-v4 旧格式先经事件化迁移再归因）。
 
+**预算配置与窗口状态分开**：`core.toml` 的 `[agent.context]` 可配置按路由的输入、输出和共享窗口限制。主循环默认每步强制检查预算；旧 `budget_mode` 只为读取旧配置保留，不能切回关闭或仅观测模式。`tool_result_folding` 默认开启，仅对可回读且符合条件的结果尝试折叠，关闭折叠不关闭预算。示例见[会话记忆](./memory.md)「主循环请求预算」。
+
+手动和自动精简的工作窗口状态、工具结果引用只在进程内有效，不写入会话文件。精简不改写事件，也不产生摘要或 `precompact` 快照。已有 `Compaction` 摘要和旧归档格式永久兼容可读；显式归档仍将整份人格快照写入会话文件旁的 `archives/`，按原规则轮转，只清空指定会话。
+
 工作区会话（`echo-agent.workspace` 模块）独立持久化于
 `~/.config/echo-agent-core/echo-workspaces-{id}.json`（每 persona 一份；
 `{active, active_conversation, sessions[]}` 文档，任何变更即时原子写回）——与配置 TOML、会话
@@ -228,7 +232,7 @@ ports = { reverse_ws = 3131, onebot_http = 3000, webui = 6099 }
 - **记录来源**：① 余额——周期任务 `[agent].balance_snapshot_secs`（默认 600s /
   10 分钟；0 = 关闭；下限 30s，启动即采首条）+ 手动「查余额」成功；② 用量——
   **计量 provider 装饰器**（`llm::wrap_metering`，与脱敏装饰器同一装配点，
-  覆盖 turn 循环（agent-module-loop）/ 等待回复 / 压缩 / 子代理的全部 LLM 出口，
+  覆盖 turn 循环（agent-module-loop）/ 等待回复 / 子代理的 LLM 出口，
   记录成功后 `usage`）。
 - **归属命名**：`name` 与 `QueryApiBalance` 同命名空间——空 = 顶层默认配置，
   否则 profile 名（provider 构建时快照 `active_api` / persona 引用名；模型名取

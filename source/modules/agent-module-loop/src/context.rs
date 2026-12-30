@@ -1,28 +1,42 @@
 //! Per-request, deterministic budget policy for the main tool loop. No provider
 //! calls or changes to the durable conversation are made by this module.
 use crate::TrunkStore;
-use echo_defs::message::{ChatMessage, ChatRequest, ChatRole, DEFAULT_MAX_TOKENS};
-use echo_defs::token::{estimate_tokens, request_breakdown};
+use echo_defs::message::{ChatRequest, DEFAULT_MAX_TOKENS};
+use echo_defs::token::request_breakdown;
 use echo_session::window::WindowCursor;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum BudgetMode {
-    Off,
-    #[default]
-    Observe,
-    Enforce,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContextConfig {
-    pub budget_mode: BudgetMode,
+    // A read-only compatibility key. No runtime path can disable budgeting.
+    #[serde(
+        rename = "budget_mode",
+        skip_serializing,
+        deserialize_with = "legacy_mode"
+    )]
+    legacy_mode: (),
     pub tool_result_folding: bool,
     /// Exact `profile:model` keys (or `provider:model` without a profile).
     pub routes: BTreeMap<String, RouteLimits>,
+}
+
+fn legacy_mode<'de, D: serde::Deserializer<'de>>(de: D) -> Result<(), D::Error> {
+    match String::deserialize(de)?.as_str() {
+        "off" | "observe" | "enforce" => Ok(()),
+        _ => Err(serde::de::Error::custom("invalid legacy budget_mode")),
+    }
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            legacy_mode: (),
+            tool_result_folding: true,
+            routes: BTreeMap::new(),
+        }
+    }
 }
 
 impl ContextConfig {
@@ -78,7 +92,6 @@ impl RouteLimits {
 /// A turn-bound snapshot. The optional store enables history cursors and
 /// authentic tool result refs. Standalone runners still enforce the same cap.
 pub struct RequestPolicy<'a> {
-    pub mode: BudgetMode,
     pub route: String,
     pub model: String,
     pub limits: RouteLimits,
@@ -88,10 +101,6 @@ pub struct RequestPolicy<'a> {
 }
 
 impl RequestPolicy<'_> {
-    pub fn enforcing(&self) -> bool {
-        self.mode == BudgetMode::Enforce
-    }
-
     /// `initial` is true only for the complete, pre-trim admission snapshot.
     /// Subsequent requests already start at that cursor. Never apply it twice.
     pub fn prepare(
@@ -100,9 +109,6 @@ impl RequestPolicy<'_> {
         req: &mut ChatRequest,
         initial: bool,
     ) -> Result<(), String> {
-        if !self.enforcing() {
-            return Ok(());
-        }
         let budget = self.limits.allowance(req.max_tokens);
         if req.model != self.model {
             return Err("context_route_changed: 请求模型与本轮预算不一致".into());
@@ -113,26 +119,19 @@ impl RequestPolicy<'_> {
         let available = budget.input.map_or(self.history_limit, |n| {
             n.saturating_sub(fixed).min(self.history_limit)
         });
-        if self.folding
+        let may_fold = self.folding
             && req
                 .tools
                 .iter()
                 .flatten()
-                .any(|tool| tool.name == "read_tool_result")
-        {
-            if let Some(store) = self.store {
-                let cap = (budget.input.unwrap_or(self.history_limit) / 10)
-                    .min(4096)
-                    .min(available / 2);
-                fold_results(store, session, &mut req.messages, cap);
-            }
-        }
-        if let Some(store) = self.store.filter(|_| initial) {
+                .any(|tool| tool.name == "read_tool_result");
+        if let Some(store) = self.store {
+            let folding = may_fold.then_some(budget.input.unwrap_or(self.history_limit));
             store.select_context(
                 session,
-                &self.route,
-                self.history_limit,
+                initial.then_some(self.route.as_str()),
                 available,
+                folding,
                 &mut req.messages,
             );
         } else {
@@ -155,15 +154,7 @@ impl RequestPolicy<'_> {
     /// Never select a second suffix here. A listener can append a user-role
     /// notice; treating that as a turn boundary could evict the actual input.
     pub fn validate(&self, req: &mut ChatRequest) -> Result<(), String> {
-        if self.mode == BudgetMode::Off {
-            return Ok(());
-        }
         let budget = self.limits.allowance(req.max_tokens);
-        if !self.enforcing() {
-            // No repeated scan of long messages if debug telemetry is disabled.
-            tracing::debug!(model=%req.model, estimated=?request_breakdown(req), proposed_input_limit=?budget.input, output=?req.max_tokens, safety=budget.safety, "context budget observation");
-            return Ok(());
-        }
         if req.model != self.model {
             return Err("context_route_changed: 请求模型与本轮预算不一致".into());
         }
@@ -179,83 +170,5 @@ impl RequestPolicy<'_> {
         }
         tracing::debug!(model=%req.model, estimated=?after,input_limit=?budget.input, output=?budget.output, safety=budget.safety,"context budget applied");
         Ok(())
-    }
-}
-
-/// Dedup requires the same operation, arguments and exact returned bytes.
-/// Lookup is by logged occurrence, never by trusting a model-provided file path.
-fn fold_results(store: &TrunkStore, session: &str, messages: &mut [ChatMessage], cap: usize) {
-    if cap < 128 {
-        return;
-    }
-    let mut names = HashMap::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut candidates = Vec::new();
-    let mut duplicates = std::collections::HashSet::new();
-    for (i, m) in messages.iter().enumerate() {
-        if m.role != ChatRole::Tool {
-            names.clear();
-            for call in m.tool_calls.iter().flatten() {
-                names.insert(
-                    call.id.as_str(),
-                    (call.name.as_str(), call.arguments.as_str()),
-                );
-            }
-            continue;
-        }
-        let Some((name, args)) = m.tool_call_id.as_deref().and_then(|id| names.remove(id)) else {
-            continue;
-        };
-        if !m.images.is_empty()
-            || m.content.len() < 128
-            || matches!(name, "read_session" | "read_tool_result" | "list_sessions")
-        {
-            continue;
-        }
-        let duplicate = !seen.insert((name, args, m.content.as_str()));
-        if duplicate {
-            duplicates.insert(i);
-        }
-        if duplicate || estimate_tokens(&m.content) > cap {
-            candidates.push((i, m));
-        }
-    }
-    let refs = store.result_references(session, &candidates);
-    for (index, reference) in refs {
-        let text = &mut messages[index].content;
-        let kind = if duplicates.contains(&index) {
-            "重复结果"
-        } else {
-            "结果过长"
-        };
-        let marker = format!(
-            "\n[{kind}，原文 {} 字符，read_tool_result(ref=\"{reference}\")]\n",
-            text.chars().count()
-        );
-        // Preserve file headers / line numbers and trailing errors, exit codes
-        // and test summaries. Budget per character is a conservative upper bound.
-        let room = cap.saturating_sub(estimate_tokens(&marker) + 2);
-        let content = if duplicates.contains(&index) {
-            let status = if text.starts_with("error:") {
-                "error:"
-            } else {
-                ""
-            };
-            format!("{status}{marker}")
-        } else {
-            let head: String = text.chars().take(room / 2).collect();
-            let tail: String = text
-                .chars()
-                .rev()
-                .take(room / 2)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            format!("{head}{marker}{tail}")
-        };
-        if estimate_tokens(&content) < estimate_tokens(text) {
-            *text = content;
-        }
     }
 }

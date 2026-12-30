@@ -142,7 +142,7 @@ impl Default for TeamMember {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentConfig {
-    /// Per-request policy; observations do not change outbound messages.
+    /// Mandatory request budgeting; per-route limits and optional result folding.
     #[serde(
         default,
         skip_serializing_if = "crate::context::ContextConfig::is_default"

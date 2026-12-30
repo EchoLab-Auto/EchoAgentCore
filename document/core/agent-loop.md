@@ -60,7 +60,8 @@ Agent 循环只有**一个驱动**：agent-module-loop `TurnRunner`（turn/step 
   LLM await 会让其他会话的 turn 在 `skills.lock()` 上干等（闸门只串行化本会话，
   进程内各会话的 turn 是并发的）
 - 循环迭代（`max_tool_iterations`，随附配置缺省 1024；`AgentConfig::default` 代码缺省为 5）：发 LLM 请求 → 有工具调用则逐个执行并回填结果 → 直至产出最终回复或达上限
-- 输出预算：`[agent].max_tokens`（0 = 无上限，后端回退 `DEFAULT_MAX_TOKENS = 128K` 实用上限）；响应被 `max_tokens` 掐断（finish_reason = length/max_tokens）时自动续跑（最多 4 次，提示"继续上次输出"喂回模型；半截工具调用丢弃后重发完整调用）
+- 请求预算：主循环每一步（含续写）先选取工作窗口，再对 `AgentRequest` 钩子处理后的请求做最终校验。精简只作用于请求用的消息，不改写会话日志，也不发起摘要调用。受保护内容仍超预算时以 `context_overflow` 拒发，见[会话记忆](./memory.md)「主循环请求预算」。
+- 输出预算：`[agent].max_tokens` 为 0 表示未显式指定，并非无限输出；若配置了共享窗口，按窗口预留输出，路由的 `output` 也可限制输出；响应被 `max_tokens` 掐断（finish_reason = length/max_tokens）时自动续跑（最多 4 次，提示"继续上次输出"喂回模型；半截工具调用丢弃后重发完整调用）
 - 达上限未完成时报错收尾；工具的超时/失败不中断 loop（见 [工具系统](../modules/tools.md)）
 
 ## agent-module-loop：可替换的默认驱动（TurnRunner）

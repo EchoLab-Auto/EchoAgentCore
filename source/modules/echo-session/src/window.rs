@@ -14,6 +14,21 @@ pub struct WindowCursor {
 /// Returns the remaining non-system cost; callers must reject an unfit minimum.
 impl WindowCursor {
     pub fn select(&mut self, messages: &mut Vec<ChatMessage>, limit: usize) -> usize {
+        self.select_inner(messages, limit, false)
+    }
+
+    /// Reclaim space now instead of waiting for overflow. The same grouping,
+    /// protected minimum and low-water rule apply to both paths.
+    pub fn trim_now(&mut self, messages: &mut Vec<ChatMessage>, limit: usize) -> usize {
+        self.select_inner(messages, limit, true)
+    }
+
+    fn select_inner(
+        &mut self,
+        messages: &mut Vec<ChatMessage>,
+        limit: usize,
+        manual: bool,
+    ) -> usize {
         let mut starts: Vec<_> = messages
             .iter()
             .enumerate()
@@ -29,9 +44,9 @@ impl WindowCursor {
                 starts.insert(0, first);
             }
         }
-        let Some(&current) = starts.last() else {
+        if starts.is_empty() {
             return 0;
-        };
+        }
         let mut costs = Vec::with_capacity(messages.len() + 1);
         costs.push(0usize);
         for m in messages.iter() {
@@ -46,65 +61,43 @@ impl WindowCursor {
         if self.turns > last {
             *self = Self::default();
         }
-        // Old tool-group offsets apply only while the same user turn is active.
-        // Once another user arrives, the former oversized turn is history.
-        if self.steps > 0 && self.turns < last {
-            self.turns += 1;
-            self.steps = 0;
-        }
-        let mut remaining = costs[messages.len()] - costs[starts[self.turns]];
-        let low = limit.saturating_mul(3) / 5;
-        if remaining > limit {
-            while self.turns < last && remaining > low {
-                let next = remaining - (costs[starts[self.turns + 1]] - costs[starts[self.turns]]);
-                // Do not sacrifice the two most recent complete turns just to
-                // reach a soft watermark when we already fit.
-                if remaining <= limit && last - self.turns <= 2 {
-                    break;
-                }
-                self.turns += 1;
-                remaining = next;
-            }
-        }
-        let head = starts[self.turns];
         let mut kept = vec![true; messages.len()];
-        if self.turns == last {
-            let mut groups = Vec::new();
-            for (idx, msg) in messages.iter().enumerate().skip(current) {
-                let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) else {
-                    continue;
-                };
-                if msg.role != ChatRole::Assistant {
-                    continue;
-                }
-                let end = idx + 1 + calls.len();
-                // Fail closed for missing, extra or duplicate replies. This path
-                // never manufactures a result or strips a still pending call.
-                let Some(replies) = messages.get(idx + 1..end) else {
-                    continue;
-                };
-                if messages.get(end).is_some_and(|m| m.role == ChatRole::Tool) {
-                    continue;
-                }
-                let mut ids: std::collections::HashSet<&str> =
-                    calls.iter().map(|c| c.id.as_str()).collect();
-                if ids.len() == calls.len()
-                    && replies.iter().all(|m| {
-                        m.role == ChatRole::Tool
-                            && m.tool_call_id.as_deref().is_some_and(|id| ids.remove(id))
-                    })
-                {
-                    groups.push(idx..end);
-                }
-            }
-            let removable = groups.len().saturating_sub(1);
-            self.steps = self.steps.min(removable);
+        let mut head = starts[self.turns];
+        let mut remaining = costs[messages.len()] - costs[head];
+        // Replay the intra-turn cut *before* comparing against the budget.
+        // Otherwise a new message resurrects discarded tool costs and the
+        // previous question and final answer are evicted unnecessarily.
+        let mut groups = Vec::new();
+        if self.steps > 0 || self.turns == last {
+            let end_turn = starts
+                .get(self.turns + 1)
+                .copied()
+                .unwrap_or(messages.len());
+            groups = completed_groups(messages, head, end_turn);
+            self.steps = self.steps.min(groups.len());
             for g in groups.iter().take(self.steps) {
                 remaining -= costs[g.end] - costs[g.start];
                 kept[g.clone()].fill(false);
             }
-            if remaining > limit {
-                for g in groups.iter().take(removable).skip(self.steps) {
+        }
+        let low = if manual { remaining.min(limit) } else { limit }.saturating_mul(3) / 5;
+        if remaining > limit || manual {
+            while self.turns < last && remaining > low {
+                // Preserve two recent completed turns when possible, even on
+                // a manual trim; this threshold is not a hard event count.
+                if remaining <= limit && last - self.turns <= 2 {
+                    break;
+                }
+                self.turns += 1;
+                self.steps = 0;
+                head = starts[self.turns];
+                remaining = costs[messages.len()] - costs[head];
+                if self.turns == last {
+                    groups = completed_groups(messages, head, messages.len());
+                }
+            }
+            if self.turns == last && (remaining > limit || (manual && remaining > low)) {
+                for g in groups.iter().skip(self.steps) {
                     remaining -= costs[g.end] - costs[g.start];
                     kept[g.clone()].fill(false);
                     self.steps += 1;
@@ -122,6 +115,45 @@ impl WindowCursor {
         });
         remaining
     }
+}
+
+/// Only complete assistant + reply groups can be suppressed. Always retain
+/// the latest group and do not cross a user boundary when matching IDs.
+fn completed_groups(
+    messages: &[ChatMessage],
+    head: usize,
+    end_turn: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut groups = Vec::new();
+    for (idx, msg) in messages.iter().enumerate().take(end_turn).skip(head) {
+        let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        if msg.role != ChatRole::Assistant {
+            continue;
+        }
+        let end = idx + 1 + calls.len();
+        // Fail closed for missing, extra or duplicate replies. This path
+        // never manufactures a result or strips a still pending call.
+        let Some(replies) = messages[..end_turn].get(idx + 1..end) else {
+            continue;
+        };
+        if messages.get(end).is_some_and(|m| m.role == ChatRole::Tool) {
+            continue;
+        }
+        let mut ids: std::collections::HashSet<&str> =
+            calls.iter().map(|c| c.id.as_str()).collect();
+        if ids.len() == calls.len()
+            && replies.iter().all(|m| {
+                m.role == ChatRole::Tool
+                    && m.tool_call_id.as_deref().is_some_and(|id| ids.remove(id))
+            })
+        {
+            groups.push(idx..end);
+        }
+    }
+    groups.pop();
+    groups
 }
 
 #[cfg(test)]
@@ -176,9 +208,7 @@ mod tests {
         assert_eq!(selected[3].tool_call_id.as_deref(), Some("3_1"));
         log.push(ChatMessage::user("next"));
         cursor.select(&mut log, 450);
-        assert_eq!(
-            log,
-            vec![ChatMessage::system("rules"), ChatMessage::user("next")]
-        );
+        assert_eq!(log.last().unwrap().content, "next");
+        assert_eq!(&log[..log.len() - 1], selected.as_slice());
     }
 }

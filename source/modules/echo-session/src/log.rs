@@ -7,9 +7,8 @@ use crate::event::SessionEvent;
 
 /// An append-only, per-session event log.
 ///
-/// Events are only appended; compaction is expressed as a
-/// [`SessionEvent::Compaction`] event (a summary replacing a prefix), never
-/// by mutating or deleting earlier events. The log is the single source of
+/// The working window never rewrites events. Legacy [`SessionEvent::Compaction`]
+/// records remain readable. The log is the single source of
 /// truth — the model context is derived from it, never stored alongside it.
 ///
 /// 本类型不碰文件系统：落盘是 `agent-module-session` 的 `store::persist`
@@ -117,7 +116,7 @@ impl EventLog {
             .clear();
     }
 
-    /// 原子整体替换（单次取锁）——压缩落地等「读-改-写」场景的
+    /// 原子整体替换（单次取锁）——「读-改-写」场景的
     /// 正确姿势：调用方先按当前 `log()` 计算新日志，再一次性替换。
     /// 此前 `clear()` + `extend()` 分两次取锁，中间窗口里并发读者
     /// 会看到空日志（2026-10 压缩巡检 🔴）。

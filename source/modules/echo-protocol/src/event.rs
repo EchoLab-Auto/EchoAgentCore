@@ -703,16 +703,7 @@ pub enum BackendEvent {
         #[serde(default)]
         success: bool,
     },
-    /// 压缩 / 归档的**进度**（`CompactHistory` / `ArchiveHistory` 执行期间）。
-    ///
-    /// 为什么要有独立事件：压缩会逐会话调 LLM 生成摘要，可能持续数分钟。
-    /// 此前 Core 只在开始与结束各发一句话（还借用 `Error` 事件），中间几分钟
-    /// 面板没有任何反馈 —— 用户无法区分"正在跑"与"卡死"，唯一能做的就是
-    /// 刷新重来，而重来会撞上 `compact_lock`（看起来像毫无反应）。
-    ///
-    /// 走线固定：`preview → archive → summarize(逐组递增) → apply → done`
-    /// （失败时最后一步是 `failed`，`message` 带原因）。面板据 `phase`
-    /// 决定进度条形态：`total == 0` 画不确定条，否则按 `done/total` 画。
+    /// 独立归档的进度。保留原事件名；工作上下文精简仅刷新快照并发 Notice。
     CompactionProgress {
         /// 归属 team（persona）。多上游面板据此把进度归到对应 agent。
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -722,7 +713,7 @@ pub enum BackendEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
         session_id: Option<String>,
-        /// 阶段：`preview` / `archive` / `summarize` / `apply` / `done` / `failed`。
+        /// 阶段：`archive` / `done` / `failed`。
         phase: String,
         /// 已完成步数。
         #[serde(default)]

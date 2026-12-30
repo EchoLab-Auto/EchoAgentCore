@@ -111,7 +111,7 @@ async fn bound_command_keeps_one_generation_across_registry_replacement() {
     assert!(representative.model.session_providers.contains_key(sid));
     // Snapshot and compression on the same handle must not re-resolve either.
     bound.emit_context_snapshot(sid).await;
-    assert!(bound.compact(Some("b".into()), sid, 40).await.is_err());
+    assert!(bound.trim_context(Some("b".into()), sid).await.is_err());
     assert_eq!(registry.calls.load(Ordering::SeqCst), 1);
     drop(guard);
     old.finish_inbound_turn(&old_turn.id);

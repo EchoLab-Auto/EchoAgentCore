@@ -484,26 +484,6 @@ pub(crate) struct PersistTestHooks {
     pub(crate) before_load_commit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
 }
 
-/// 只有一个在途压缩。登记原始代次，不随其他会话的清空刷新。
-struct ActivePreview {
-    session: String,
-    epoch: u64,
-}
-
-/// 串行锁贯穿压缩；阶段锁只在单会话归档成功后暂时让给异会话清理。
-pub struct CompactGuard<'a> {
-    store: &'a TrunkStore,
-    phase: tokio::sync::Mutex<Option<tokio::sync::MutexGuard<'a, ()>>>,
-    _serial: tokio::sync::MutexGuard<'a, ()>,
-}
-
-impl Drop for CompactGuard<'_> {
-    fn drop(&mut self) {
-        // 取消或失败也先撤销凭据，再释放串行锁。
-        self.store.active_preview.lock().take();
-    }
-}
-
 pub struct TrunkStore {
     archive_cache: Arc<archives::ArchiveCache>,
     /// Owning team id (None = default). Set once by the Agent.
@@ -516,14 +496,11 @@ pub struct TrunkStore {
     /// 事实来源，这里只是它的按会话投影（见 `reproject_session`）。
     session_histories: Arc<DashMap<String, Arc<parking_lot::Mutex<Vec<ChatMessage>>>>>,
     trunk_turn_lock: Arc<tokio::sync::Mutex<()>>,
-    // 锁序：串行 → 阶段 → commit_barrier → active_preview（不跨 await）。
-    compact_gate: Arc<tokio::sync::Mutex<()>>,
-    compact_phase: Arc<tokio::sync::Mutex<()>>,
-    active_preview: Arc<parking_lot::Mutex<Option<ActivePreview>>>,
-    /// 落盘互斥（2026-10 审计）：周期保存与各 save_now（清空 / 压缩 /
-    /// 归档后）共用 `{path}.tmp`——并发写时旧快照可能**后** rename，
-    /// 覆盖较新状态（重启后"压缩丢失 / 清空复活"）。所有写盘路径经此
-    /// 串行：序列化在锁内完成，后到的写者一定写出 ≥ 前者的状态。
+    /// 同一份历史的全量与单会话清理、归档共用此锁，克隆之间也互斥。
+    /// 先取此锁，再进入同步的 `commit_barrier` 临界区，退出后再落盘。
+    destructive_gate: Arc<tokio::sync::Mutex<()>>,
+    /// 周期保存与清理、归档后的立即保存共用 `{path}.tmp`，必须串行。
+    /// 序列化在锁内完成，防止较旧的快照后 rename 覆盖较新的状态。
     save_lock: Arc<tokio::sync::Mutex<()>>,
     /// 文件指纹基线（2026-11 第二轮，取代 `path_save_lock` 全局注册表）：
     /// 加载成功 / 上次成功落盘时磁盘文件的身份。写盘前后各比对一次，
@@ -537,10 +514,8 @@ pub struct TrunkStore {
     /// **不跨 await**；它保证隔离解析出来的历史不会与加载期间的新写入
     /// 交错成"新事件在前、旧事件在后"。
     commit_barrier: Arc<parking_lot::RwLock<()>>,
-    /// 历史内容代次（2026-11 第二轮补充）：`clear_history` / `clear_session`
-    /// / `apply_compaction` 在 `commit_barrier` 写锁内推进它。加载在**解析
-    /// 之前**捕获代次，提交时在写锁内比对——期间发生的清空/压缩不会被
-    /// "安装文件历史"覆盖。
+    /// 清理（含归档后的清理）在 `commit_barrier` 写锁内推进历史内容代次。
+    /// 加载在解析前捕获代次，提交时在写锁内比对，避免恢复已清空的历史。
     ///
     /// 为什么单靠 `commit_barrier` 不够：清空之后 store 恰好是**空的**，
     /// 加载提交的空 store 检查会通过，于是文件的旧历史会把刚清掉的内容
@@ -628,9 +603,7 @@ impl Clone for TrunkStore {
             context_indexes: Arc::clone(&self.context_indexes),
             session_histories: Arc::clone(&self.session_histories),
             trunk_turn_lock: Arc::clone(&self.trunk_turn_lock),
-            compact_gate: Arc::clone(&self.compact_gate),
-            compact_phase: Arc::clone(&self.compact_phase),
-            active_preview: Arc::clone(&self.active_preview),
+            destructive_gate: Arc::clone(&self.destructive_gate),
             archive_cache: Arc::clone(&self.archive_cache),
             save_lock: Arc::clone(&self.save_lock),
             persist_origin: Arc::clone(&self.persist_origin),
@@ -691,12 +664,6 @@ const PERSIST_VERSION: u32 = 6;
 /// Upper bound on persisted display timeline entries.
 const TRUNK_TIMELINE_MAX: usize = 1024;
 
-/// 压缩的四种词汇（计划 / 摘要 / 落地结果）**定义在 `echo-session`**
-/// （全模块化 S3）：它们是"事件日志将被压缩"这件事的契约——日志自己算出
-/// 预览、调用方填回摘要、落地结果回给调用方。压缩**策略**（怎么渲染
-/// transcript、怎么分层裁剪、怎么让 LLM 出摘要）因此能独立于宿主。
-pub use echo_session::{CompactGroup, CompactPreview, CompactionApplied, CompactionSummary};
-
 /// 时间线探针的采样快照（见 [`TrunkStore::probe_timeline`]）。
 #[derive(Debug, Clone, Copy)]
 struct TimelineProbeSample {
@@ -748,26 +715,6 @@ fn short_timeline_session(session_id: &str) -> String {
         .unwrap_or(session_id);
     short.chars().take(24).collect()
 }
-/// Group events by owning session, preserving first-appearance order
-/// (unattributed legacy events form their own group, in place).
-fn group_events_by_session(
-    events: &[echo_session::SessionEvent],
-) -> Vec<(Option<String>, Vec<echo_session::SessionEvent>)> {
-    let mut order: Vec<Option<String>> = Vec::new();
-    let mut groups: std::collections::HashMap<Option<String>, Vec<echo_session::SessionEvent>> =
-        std::collections::HashMap::new();
-    for event in events {
-        let key = event.session().map(str::to_string);
-        if !groups.contains_key(&key) {
-            order.push(key.clone());
-        }
-        groups.entry(key).or_default().push(event.clone());
-    }
-    order
-        .into_iter()
-        .filter_map(|key| groups.remove(&key).map(|group| (key, group)))
-        .collect()
-}
 
 impl TrunkStore {
     /// Create a store owning the single global conversation trunk.
@@ -788,9 +735,7 @@ impl TrunkStore {
             session_histories: Arc::new(DashMap::new()),
             history_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             trunk_turn_lock: Arc::new(tokio::sync::Mutex::new(())),
-            compact_gate: Arc::new(tokio::sync::Mutex::new(())),
-            compact_phase: Arc::new(tokio::sync::Mutex::new(())),
-            active_preview: Arc::new(parking_lot::Mutex::new(None)),
+            destructive_gate: Arc::new(tokio::sync::Mutex::new(())),
             archive_cache: Arc::new(archives::ArchiveCache::new(budget)),
             save_lock: Arc::new(tokio::sync::Mutex::new(())),
             persist_origin: Arc::new(std::sync::Mutex::new(PersistOrigin::Unbaselined)),
@@ -899,30 +844,6 @@ impl TrunkStore {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// 压缩编排互斥锁（见字段注释）。`compact_history` 全程持有。
-    ///
-    /// **全量**语义（与所有单会话操作互斥）；单会话用
-    /// [`Self::compact_lock_scoped`]。
-    pub async fn compact_lock(&self) -> CompactGuard<'_> {
-        self.compact_lock_scoped(None).await
-    }
-
-    /// 在预览前登记；若预览前已有替换，凭据只会失效，不会移到新代次。
-    pub async fn compact_lock_scoped(&self, session_id: Option<&str>) -> CompactGuard<'_> {
-        let serial = self.compact_gate.lock().await;
-        let phase = self.compact_phase.lock().await;
-        let _read = self.commit_barrier.read();
-        *self.active_preview.lock() = session_id.map(|id| ActivePreview {
-            session: id.to_owned(),
-            epoch: self.history_epoch(),
-        });
-        CompactGuard {
-            store: self,
-            phase: tokio::sync::Mutex::new(Some(phase)),
-            _serial: serial,
-        }
-    }
-
     /// 当前脏代次（写盘前快照用）。
     pub(crate) fn dirty_generation(&self) -> u64 {
         self.dirty_gen.load(std::sync::atomic::Ordering::Acquire)
@@ -935,18 +856,13 @@ impl TrunkStore {
     }
 
     /// 推进历史内容代次。**调用方必须持有 `commit_barrier` 写锁**：代次
-    /// 推进与"清空/压缩"必须在同一个对加载提交可见的临界区里，否则
+    /// 推进与清空必须在同一个对加载提交可见的临界区里，否则
     /// "先推进代次、后改内容"的窗口里加载提交会看到新代次却读到旧内容。
     fn bump_history_epoch(&self, cleared_session: Option<&str>) -> u64 {
         if let Some(session) = cleared_session {
             self.context_indexes.remove(session);
         } else {
             self.context_indexes.clear();
-        }
-        // 默认全失效：只有精确过滤另一会话的 retain 能证明目标前缀未被替换。
-        let mut active = self.active_preview.lock();
-        if !matches!((&*active, cleared_session), (Some(plan), Some(id)) if plan.session != id) {
-            active.take();
         }
         self.history_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -1178,16 +1094,13 @@ impl TrunkStore {
         self.memory_limit_tokens.load(Ordering::Relaxed)
     }
 
-    /// 热更 token 预算（2026-10 上下文审计 🔴 修复）：SaveTeam 保存运行中
-    /// persona 时同步——此前预算只在 `TrunkStore::new` 取一次，配置变更要
-    /// 重启 agent 才生效。收窄立即重投影裁剪生效；放宽在下一条事件或
-    /// 压缩后的重投影自然生效（已被裁掉的旧事件不可恢复——与重启语义一致）。
+    /// Changing the budget invalidates cursors, not live result references.
     pub fn set_memory_limit_tokens(&self, tokens: usize) {
+        let _commit_guard = self.commit_barrier.write();
         let old = self.memory_limit_tokens.swap(tokens, Ordering::Relaxed);
         if old != tokens {
             tracing::info!(old, new = tokens, "memory_limit_tokens hot-updated");
-            // 全量快照到投影安装之间不能插入清空、压缩或追加。
-            let _commit_guard = self.commit_barrier.write();
+            self.reset_windows();
             self.reproject_all();
         }
     }
@@ -1263,7 +1176,7 @@ impl TrunkStore {
                 self.install_projection(id, &events);
             }
             None => {
-                // 全量路径（加载 / 压缩 / 未归因事件）：全量日志取一次，
+                // 全量路径（加载 / 预算变更 / 未归因事件）：全量日志取一次，
                 // 各会话在内存里切分，不重复取锁。
                 let log = self.event_log.log();
                 let ids: Vec<String> = self
@@ -1290,29 +1203,18 @@ impl TrunkStore {
 
     /// 从**已按会话过滤**的事件集投影并写入句柄。
     fn install_projection(&self, session_id: &str, events: &[echo_session::SessionEvent]) {
-        // 先在锁外完成投影。
-        let mut projected = echo_session::derive::derive_messages(
-            events,
-            self.memory_limit_tokens.load(Ordering::Relaxed),
-        );
-        // 媒体引用 → data URI：事件日志/时间线里只存 `/media/<id>`（轻量），
-        // 发往 LLM 的 `ChatMessage` 在这一步（唯一的投影出口）还原图片。
-        echo_defs::media_store::inline_media_refs_in_messages(&mut projected);
+        let projected = self.project_window(session_id, events);
         let Some(entry) = self.session_histories.get(session_id) else {
             return;
         };
         let handle = Arc::clone(entry.value());
         drop(entry);
-        // 2026-10 上下文审计 🟡 修复：此前 `try_lock` 竞争失败即静默跳过，
-        // 压缩后的 `reproject_all` 若撞上读锁（`process_message` 正持有快照），
-        // 该会话投影会停留在压缩前、直到下一条事件或重启才自愈。history 锁
-        // 已改为 `parking_lot::Mutex`（临界区均为纯内存克隆/赋值、无跨 await
-        // 持锁），同步阻塞取锁保证投影收敛。
+        // The existing handle is shared with session views; never skip a busy reader.
         let mut guard = handle.lock();
         *guard = projected;
     }
 
-    /// 全量重投影（加载/压缩后调用）。
+    /// 全量重投影（加载或预算变化后调用）。
     fn reproject_all(&self) {
         let log = self.event_log.log();
         let ids: Vec<String> = self

@@ -1730,7 +1730,7 @@ fn evict_idle_drops_stale_identity_but_keeps_context() {
     assert!(store.history_for(&key.to_session_id()).is_some());
 }
 
-// ── 压缩计划 / 归档快照 / 落地（2026-09 LLM 摘要改造）──
+// ── 旧档读取、归档快照与清理 ────────────────────────────────────────
 
 fn ev_user(session: &str, content: &str) -> echo_session::SessionEvent {
     echo_session::SessionEvent::UserMessage(echo_session::event::UserMessage {
@@ -1758,93 +1758,30 @@ fn seq_user(session: &str, content: &str, sequence: u64) -> echo_session::Sessio
     })
 }
 
-fn assistant_reply(session: &str, content: &str) -> echo_session::SessionEvent {
-    echo_session::SessionEvent::AssistantMessage(echo_session::event::AssistantMessage {
-        session: Some(session.into()),
-        timestamp: 1700000001,
-        content: content.into(),
-        reasoning_content: None,
-        tool_calls: vec![],
-    })
-}
-
-fn ev_tool(session: &str, id: &str) -> echo_session::SessionEvent {
-    echo_session::SessionEvent::ToolCall(echo_session::event::ToolCallEvent {
-        id: id.into(),
-        name: "bash".into(),
-        arguments: "{}".into(),
-        session: Some(session.into()),
-        started_at_ms: None,
-    })
-}
-
+/// 用旧档的实际 JSON 形状验证读取，不依赖生成摘要的写入接口。
 #[tokio::test]
-async fn compact_preview_groups_by_session_and_counts() {
-    let store = TrunkStore::new(100_000);
-    // 会话 A：5 条（将被压前 3 条），会话 B：1 条（不动）。
-    let a = store.ensure_workspace_channel("proj", "Proj");
-    let a_id = a.id.clone();
-    let b_id = "local:tui::local_user".to_string();
-    for i in 0..5 {
-        store.append_event(ev_user(&a_id, &format!("a{i}")));
-        if i < 3 {
-            store.append_event(ev_tool(&a_id, &format!("c{i}")));
-        }
-    }
-    store.append_event(ev_user(&b_id, "b0"));
-
-    // keep=3 → A 组 8 条事件压 5 留 3；B 组只有 1 条不动。
-    let preview = store.compact_preview(3).expect("preview");
-    assert_eq!(preview.groups.len(), 1, "only session A compacts");
-    assert_eq!(preview.total_events, 9);
-    let g = &preview.groups[0];
-    assert_eq!(g.session.as_deref(), Some(a_id.as_str()));
-    assert_eq!(g.replaced_count, 5);
-    assert_eq!(g.users, 3, "a0,a1,a2 are the first three user messages");
-    assert_eq!(g.tools, 2);
-
-    // keep=10 → 两组都不足（A=8, B=1 ≤ 11）→ 无需压缩。
-    assert!(store.compact_preview(10).is_err());
-}
-
-#[tokio::test]
-async fn compact_preview_rejects_short_log() {
-    let store = TrunkStore::new(1000);
-    store.append_event(ev_user("local:tui::local_user", "唯一一条"));
-    let err = store.compact_preview(40).unwrap_err();
-    assert!(err.contains("历史不足"), "got: {err}");
-}
-
-#[tokio::test]
-async fn apply_compaction_installs_body_summary_and_archive_path() {
-    let path = temp_sessions_path("apply-compact");
-    let _ = std::fs::remove_file(&path);
+async fn legacy_compaction_replays_body_tail_and_archive_path() {
+    let dir = ArchiveScratch::new("legacy-summary");
+    let path = dir.path().join("sessions.json");
+    let sid = "local:tui::local_user";
+    let legacy = serde_json::json!({
+        "kind": "compaction",
+        "session": sid,
+        "replaced_count": 4,
+        "summary": "用户先问了 m0、m1，随后推进到 m2、m3。",
+        "archive": "/tmp/archives/x-precompact.json"
+    });
+    write_json_file(
+        &path,
+        &v6_document(vec![
+            legacy.clone(),
+            event_json(&ev_user(sid, "m4")),
+            event_json(&ev_user(sid, "m5")),
+        ]),
+    );
     let store = TrunkStore::new(100_000);
     store.set_persist_path(&path);
-    let sid = "local:tui::local_user";
-    for i in 0..6 {
-        store.append_event(ev_user(sid, &format!("m{i}")));
-    }
-    store.save_now().await;
-
-    let preview = store.compact_preview(2).expect("preview");
-    assert_eq!(preview.total_replaced, 4);
-    let group = preview
-        .groups
-        .iter()
-        .find(|group| group.session.as_deref() == Some(sid))
-        .expect("preview group for the session");
-    let summaries = vec![CompactionSummary::from_group(
-        group,
-        "用户先问了 m0、m1，随后推进到 m2、m3。",
-    )];
-    let applied = store
-        .apply_compaction(2, &summaries, Some("/tmp/archives/x-precompact.json"))
-        .await
-        .expect("apply");
-    assert_eq!(applied.total_replaced, 4);
-    assert_eq!(applied.groups, 1);
-
+    store.ensure_loaded_or_err().await.unwrap();
     // 事件日志：Compaction（正文无前缀 + 归档路径）+ 尾部 2 条。
     let events = store.event_log();
     assert_eq!(events.len(), 3, "1 compaction + 2 kept");
@@ -1876,317 +1813,13 @@ async fn apply_compaction_installs_body_summary_and_archive_path() {
     assert!(history[1].content.contains("m4"));
     assert!(history[2].content.contains("m5"));
 
-    // 立即持久化：磁盘文件里能找到归档路径。
-    let disk = std::fs::read_to_string(&path).unwrap();
-    assert!(disk.contains("x-precompact.json"));
-    assert!(disk.contains("m0") || disk.contains("replaced_count"));
-    let _ = std::fs::remove_file(&path);
-}
-
-#[tokio::test]
-async fn apply_compaction_keeps_groups_without_a_summary() {
-    let store = TrunkStore::new(100_000);
-    let a_id = store.ensure_workspace_channel("proj", "Proj").id.clone();
-    let b_id = "local:tui::local_user".to_string();
-    for i in 0..6 {
-        store.append_event(ev_user(&a_id, &format!("a{i}")));
-    }
-    for i in 0..6 {
-        store.append_event(ev_user(&b_id, &format!("b{i}")));
-    }
-    let preview = store.compact_preview(2).expect("preview");
-    assert_eq!(preview.groups.len(), 2);
-
-    // 只为 A 组准备摘要：B 组必须原样保留（不能换出无摘要的 Compaction）。
-    let a_group = preview
-        .groups
-        .iter()
-        .find(|group| group.session.as_deref() == Some(a_id.as_str()))
-        .expect("preview group for session A");
-    let summaries = vec![CompactionSummary::from_group(a_group, "A 组摘要")];
-    let applied = store
-        .apply_compaction(2, &summaries, None)
-        .await
-        .expect("apply");
-    assert_eq!(applied.groups, 1, "only the summarized group compacts");
-    assert_eq!(applied.total_replaced, 4);
-
-    let events = store.event_log();
-    let compactions = events
-        .iter()
-        .filter(|e| matches!(e, echo_session::SessionEvent::Compaction(_)))
-        .count();
-    assert_eq!(compactions, 1);
-    // B 组全部 6 条仍在。
-    let b_left = events
-        .iter()
-        .filter(|e| e.session() == Some(b_id.as_str()))
-        .count();
-    assert_eq!(b_left, 6);
-}
-
-/// **前缀校验（PR2 回归）**：预览后若前缀被改写（同数替换、历史导入等
-/// 路径），旧摘要描述的内容与实际将被替换的事件错配——必须拒绝该组，
-/// 日志原样保留。
-#[tokio::test]
-async fn apply_compaction_rejects_stale_prefix_summary() {
-    let store = TrunkStore::new(1000);
-    let sid = "local:tui::local_user";
-    for i in 0..4 {
-        store.append_event(seq_user(sid, &format!("m{i}"), i + 1));
-    }
-    let preview = store.compact_preview(1).expect("preview");
-    assert_eq!(preview.total_replaced, 3, "压缩前 3 条，保留 m3");
-
-    // 伪造一份前缀指纹与当前前缀不一致的摘要（= 预览后前缀被改写的形状）。
-    let mut summary = CompactionSummary::from_group(&preview.groups[0], "m0/m1/m2 的旧摘要");
-    summary.expected_prefix = echo_session::CompactionPrefix::of(&[ev_user(sid, "别的历史")]);
-
-    let result = store.apply_compaction(1, &[summary], None).await;
-    assert!(
-        result.is_err(),
-        "前缀指纹不一致时，旧摘要必须被拒绝（否则摘要与内容错配）"
-    );
-    let events = store.event_log();
-    assert_eq!(events.len(), 4, "日志必须原样保留");
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, echo_session::SessionEvent::Compaction(_))),
-        "被拒绝的组不能写入 Compaction 事件"
-    );
-}
-
-/// 预览之后的新事件只会 **append**（前缀不变）——摘要仍然有效，压缩正常
-/// 落地，新事件留在保留尾。
-#[tokio::test]
-async fn apply_compaction_allows_append_after_preview() {
-    let store = TrunkStore::new(1000);
-    let sid = "local:tui::local_user";
-    for i in 0..4 {
-        store.append_event(seq_user(sid, &format!("m{i}"), i + 1));
-    }
-    let preview = store.compact_preview(1).expect("preview");
-    assert_eq!(preview.total_replaced, 3);
-    // 预览后追加一条回答（保留尾变长，前缀 [m0,m1,m2] 不变）。
-    store.append_event(assistant_reply(sid, "保留尾的回答"));
-
-    let summaries = vec![CompactionSummary::from_group(
-        &preview.groups[0],
-        "前三条摘要",
-    )];
-    let applied = store
-        .apply_compaction(1, &summaries, None)
-        .await
-        .expect("追加不改变前缀");
-    assert_eq!(applied.total_replaced, 3);
-
-    let events = store.event_log();
-    assert_eq!(events.len(), 3, "Compaction + m3 + 追加的回答");
-    let texts: Vec<String> = events
-        .iter()
-        .filter_map(|event| match event {
-            echo_session::SessionEvent::AssistantMessage(m) => Some(m.content.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        texts,
-        vec!["保留尾的回答".to_string()],
-        "追加的事件留在保留尾"
-    );
-}
-
-/// **重复计划拒绝（PR2 回归）**：同一会话在一次落地里出现两条摘要时，
-/// 谁优先无法判定；不能「先到先得」部分落地，必须整份计划拒绝。
-#[tokio::test]
-async fn apply_compaction_rejects_duplicate_plans_for_one_session() {
-    let store = TrunkStore::new(1000);
-    let sid = "local:tui::local_user";
-    for i in 0..4 {
-        store.append_event(seq_user(sid, &format!("m{i}"), i + 1));
-    }
-    let preview = store.compact_preview(1).expect("preview");
-    let summaries = vec![
-        CompactionSummary::from_group(&preview.groups[0], "第一份摘要"),
-        CompactionSummary::from_group(&preview.groups[0], "第二份摘要"),
-    ];
-    let result = store.apply_compaction(1, &summaries, None).await;
-    assert!(result.is_err(), "重复计划必须拒绝");
-    assert_eq!(store.event_log().len(), 4, "拒绝时日志不动");
-    assert!(!store
-        .event_log()
-        .iter()
-        .any(|e| matches!(e, echo_session::SessionEvent::Compaction(_))));
-}
-
-/// **组级隔离（PR2）**：A 组的摘要前缀过期（指纹对不上）→ 只跳过 A（原事件
-/// 全留），B 组照常落地。不能因为一个组过期就让整次压缩失败/回滚。
-#[tokio::test]
-async fn apply_compaction_keeps_failed_group_and_applies_others() {
-    let store = TrunkStore::new(100_000);
-    let a_id = store.ensure_workspace_channel("proj", "Proj").id.clone();
-    let b_id = "local:tui::local_user".to_string();
-    for i in 0..4 {
-        store.append_event(seq_user(&a_id, &format!("a{i}"), i + 1));
-    }
-    for i in 0..4 {
-        store.append_event(seq_user(&b_id, &format!("b{i}"), i + 10));
-    }
-    let preview = store.compact_preview(1).expect("preview");
-    assert_eq!(preview.groups.len(), 2);
-    let a_group = preview
-        .groups
-        .iter()
-        .find(|group| group.session.as_deref() == Some(a_id.as_str()))
-        .expect("preview group A");
-    let b_group = preview
-        .groups
-        .iter()
-        .find(|group| group.session.as_deref() == Some(b_id.as_str()))
-        .expect("preview group B");
-
-    // 伪造 A 的过期前缀（模拟"预览后前缀被改写"）：A 的这块摘要必须被拒绝。
-    let mut summary_a = CompactionSummary::from_group(a_group, "A 组旧摘要");
-    summary_a.expected_prefix =
-        echo_session::CompactionPrefix::of(&[ev_user(&a_id, "别处的历史")]);
-
-    let summaries = vec![summary_a, CompactionSummary::from_group(b_group, "B 组摘要")];
-    let applied = store
-        .apply_compaction(1, &summaries, None)
-        .await
-        .expect("B 组校验通过，整次落地不应失败");
-    assert_eq!(applied.groups, 1, "只有 B 组落地");
-    assert_eq!(applied.total_replaced, 3);
-
-    let events = store.event_log();
-    let compactions: Vec<&echo_session::CompactionEvent> = events
-        .iter()
-        .filter_map(|event| match event {
-            echo_session::SessionEvent::Compaction(c) => Some(c),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(compactions.len(), 1);
-    assert_eq!(
-        compactions[0].session.as_deref(),
-        Some(b_id.as_str()),
-        "落地的是 B 组"
-    );
-    // A 组 4 条原事件全部原样保留。
-    let a_left = events
-        .iter()
-        .filter(|event| event.session() == Some(a_id.as_str()))
-        .count();
-    assert_eq!(a_left, 4, "失败的 A 组必须原样保留");
-}
-
-/// **重复计划（跨调用）**：同一份计划落地两次，第二次必须被拒绝且日志、
-/// 代次都不动（幂等失败，不是二次压缩）。
-#[tokio::test]
-async fn apply_compaction_rejects_replaying_the_same_plan() {
-    let store = TrunkStore::new(1000);
-    let sid = "local:tui::local_user";
-    for i in 0..4 {
-        store.append_event(seq_user(sid, &format!("m{i}"), i + 1));
-    }
-    let preview = store.compact_preview(1).expect("preview");
-    let summaries = vec![CompactionSummary::from_group(&preview.groups[0], "摘要")];
-    let first = store
-        .apply_compaction(1, &summaries, None)
-        .await
-        .expect("首次落地");
-    assert_eq!(first.groups, 1);
-    let after_first = store.event_log();
-    let epoch_after_first = store.history_epoch();
-
-    let replay = store.apply_compaction(1, &summaries, None).await;
-    assert!(replay.is_err(), "重复计划必须拒绝");
-    assert_eq!(store.event_log(), after_first, "拒绝的重复计划不改日志");
-    assert_eq!(
-        store.history_epoch(),
-        epoch_after_first,
-        "拒绝的重复计划不推进代次"
-    );
-}
-
-/// **历史代次不可省略（PR2）**：清空后用逐字节相同的事件重建前缀，指纹
-/// 会与旧摘要相同——只有 `history_epoch` 能识破"这段历史其实已经换过
-/// 一轮"。没有代次校验时这里会静默用旧摘要覆盖新历史。
-#[tokio::test]
-async fn expired_plan_rejected_even_when_prefix_bytes_are_recreated() {
-    let store = TrunkStore::new(1000);
-    let sid = "local:tui::local_user";
-    let feed = |store: &TrunkStore| {
-        for i in 0..4 {
-            store.append_event(seq_user(sid, &format!("m{i}"), i + 1));
-        }
-    };
-    feed(&store);
-    let preview = store.compact_preview(1).expect("preview");
-    let summaries = vec![CompactionSummary::from_group(&preview.groups[0], "旧摘要")];
-
-    store.clear_session(sid).await.unwrap();
-    feed(&store);
-    assert_eq!(store.event_log().len(), 4, "前缀已逐字节重建");
-
-    let err = store
-        .apply_compaction(1, &summaries, None)
-        .await
-        .expect_err("跨越清空的计划必须拒绝");
-    assert!(
-        err.contains("代次") || err.contains("过期"),
-        "错误应说明计划过期：{err}"
-    );
-    assert_eq!(store.event_log().len(), 4, "拒绝时日志不动");
-    assert!(!store
-        .event_log()
-        .iter()
-        .any(|e| matches!(e, echo_session::SessionEvent::Compaction(_))));
-}
-
-/// 摘要指向的组在预览后整个消失（会话被清空/删除）：按过期计划拒绝，
-/// 不能 panic、不能凭空写入 Compaction。
-#[tokio::test]
-async fn apply_compaction_rejects_summary_for_vanished_group() {
-    let store = TrunkStore::new(1000);
-    let sid = "local:tui::local_user";
-    for i in 0..4 {
-        store.append_event(seq_user(sid, &format!("m{i}"), i + 1));
-    }
-    let preview = store.compact_preview(1).expect("preview");
-    let summaries = vec![CompactionSummary::from_group(&preview.groups[0], "摘要")];
-    store.clear_session(sid).await.unwrap();
-    assert!(store.event_log().is_empty());
-
-    let err = store
-        .apply_compaction(1, &summaries, None)
-        .await
-        .expect_err("组已消失，计划必须过期");
-    assert!(err.contains("不在日志中") || err.contains("过期"), "{err}");
-    assert!(store.event_log().is_empty(), "拒绝时日志保持为空");
-}
-
-/// 预览把**当前代次**盖在每一组上：落地据此判断计划是否跨越了清空/压缩。
-#[tokio::test]
-async fn compact_preview_stamps_groups_with_the_current_history_epoch() {
-    let store = TrunkStore::new(100_000);
-    let a_id = store.ensure_workspace_channel("proj", "Proj").id.clone();
-    let b_id = "local:tui::local_user".to_string();
-    for i in 0..4 {
-        store.append_event(seq_user(&a_id, &format!("a{i}"), i + 1));
-        store.append_event(seq_user(&b_id, &format!("b{i}"), i + 10));
-    }
-    let epoch = store.history_epoch();
-    let preview = store.compact_preview(1).expect("preview");
-    assert_eq!(preview.groups.len(), 2);
-    assert!(
-        preview
-            .groups
-            .iter()
-            .all(|group| group.history_epoch == epoch),
-        "每组都必须携带预览时的代次"
-    );
+    // 后续正常追加和保存应原样保留旧事件（包括归档链接），不生成新摘要。
+    store.append_event(ev_user(sid, "m6"));
+    store.save_now_checked().await.unwrap();
+    let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(disk["events"][0], legacy);
+    assert_eq!(disk["events"].as_array().unwrap().len(), 4);
+    assert_eq!(disk["events"][3], event_json(&ev_user(sid, "m6")));
 }
 
 #[test]
@@ -2912,71 +2545,6 @@ fn prune_archives_orders_by_filename_timestamp_not_mtime() {
 }
 
 #[tokio::test]
-async fn apply_compaction_keeps_events_arriving_after_preview() {
-    let path = temp_sessions_path("compact-drift");
-    let _ = std::fs::remove_file(&path);
-    let store = TrunkStore::new(100_000);
-    store.set_persist_path(&path);
-    let sid = "local:tui::local_user";
-    // 预览口径：10 条事件，keep_recent=3 → 压缩前 7 条
-    for i in 0..10 {
-        store.append_event(ev_user(sid, &format!("消息 {i}")));
-    }
-    let preview = store.compact_preview(3).expect("preview");
-    assert_eq!(preview.total_replaced, 7);
-    // 摘要生成窗口内新到 2 条（漂移）——旧实现会把它们挤出保留尾
-    store.append_event(ev_user(sid, "窗口期新消息 A"));
-    store.append_event(ev_user(sid, "窗口期新消息 B"));
-
-    let summaries = vec![echo_session::CompactionSummary::from_group(
-        &preview.groups[0],
-        "[历史摘要] 前 7 条的摘要",
-    )];
-    let applied = store
-        .apply_compaction(3, &summaries, None)
-        .await
-        .expect("apply");
-
-    let events = store.event_log.log();
-    // 修复后的切片语义：替换 = **预览切片**（前 7 条），窗口期新到的
-    // A/B 与旧保留尾（消息 7/8/9）全部留在保留尾——不再有"按应用时点
-    // len-keep 重算"把旧尾最老 a 条挤进无摘要前缀的静默丢档。
-    let compaction = events
-        .iter()
-        .find_map(|e| match e {
-            echo_session::SessionEvent::Compaction(c) => Some(c),
-            _ => None,
-        })
-        .expect("compaction event");
-    assert_eq!(
-        compaction.replaced_count, 7,
-        "replaced slice must be the preview count, not runtime drift"
-    );
-    let texts: Vec<String> = events
-        .iter()
-        .filter_map(|e| match e {
-            echo_session::SessionEvent::UserMessage(m) => Some(m.content.clone()),
-            _ => None,
-        })
-        .collect();
-    for expected in [
-        "消息 7",
-        "消息 8",
-        "消息 9",
-        "窗口期新消息 A",
-        "窗口期新消息 B",
-    ] {
-        assert!(
-            texts.iter().any(|t| t.contains(expected)),
-            "{expected} must survive: {texts:?}"
-        );
-    }
-    assert_eq!(texts.len(), 5, "5 kept user messages: {texts:?}");
-    assert_eq!(applied.total_replaced, 7);
-    let _ = std::fs::remove_file(&path);
-}
-
-#[tokio::test]
 async fn archive_history_uses_memory_snapshot_not_stale_disk_file() {
     // 2026-10 审计回归：归档源必须是**内存快照**——磁盘最多落后
     // 30s 保存周期，窗口内新到的事件此前"未归档即被清"（归档与
@@ -3058,138 +2626,78 @@ async fn archive_session_clears_only_the_target_session() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// 清理的内存操作已完成、保存仍在排队时，其他清理不能越过它。
 #[tokio::test]
-async fn compact_history_is_serialized_by_compact_lock() {
-    use std::sync::Arc;
-    let store = Arc::new(TrunkStore::new(1000));
-    let guard1 = store.compact_lock().await;
-    // 全局锁持有期间，另一个全局锁 / 任何单会话锁都必须等。
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), store.compact_lock())
-            .await
-            .is_err(),
-        "compact_lock must be exclusive while held"
-    );
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            store.compact_lock_scoped(Some("sess-a")),
-        )
-        .await
-        .is_err(),
-        "全局锁持有期间，单会话锁也要等"
-    );
-    drop(guard1);
-    let _guard2 = store.compact_lock().await;
-}
-
-/// 会话范围只约束事件选择，不能拆开共享历史的编排锁。
-#[tokio::test]
-async fn compact_lock_serializes_shared_history() {
+async fn global_clear_serializes_scoped_clears_until_save() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
     let store = TrunkStore::new(1000);
-    let guard_a = store.compact_lock_scoped(Some("sess-a")).await;
-    assert!(tokio::time::timeout(
-        std::time::Duration::from_millis(50),
-        store.compact_lock_scoped(Some("sess-b")),
-    )
-    .await
-    .is_err());
-    // 同一会话的第二个锁必须等。
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            store.compact_lock_scoped(Some("sess-a")),
-        )
-        .await
-        .is_err(),
-        "same session must be exclusive"
-    );
-    drop(guard_a);
-    // 会话锁持有期间，全局锁（全量清理/压缩）必须等。
-    let guard_c = store.compact_lock_scoped(Some("sess-c")).await;
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), store.compact_lock())
-            .await
-            .is_err(),
-        "global lock waits for session-scoped holders"
-    );
-    drop(guard_c);
-    let _global = store.compact_lock().await;
+    let other = store.clone();
+    store.append_event(ev_user("a", "original"));
+    let save = store.save_lock.lock().await;
+    let mut global = Box::pin(store.clear_history());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(global.as_mut().poll(&mut cx).is_pending());
+    assert!(store.event_log().is_empty());
+    store.append_event(ev_user("a", "late"));
+    let mut scoped = Box::pin(other.clear_session("a"));
+    assert!(scoped.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(store.event_log(), vec![ev_user("a", "late")]);
+    drop(save);
+    global.await.unwrap();
+    scoped.await.unwrap();
+    assert!(store.event_log().is_empty());
 }
 
-/// 真实会话文件离线体检（人工触发，不进 CI）：
-///
-/// ```text
-/// ECHO_COMPACTION_LIVE_FILE=~/.config/echo-agent-core/echo-sessions-EchoCode.json \
-///   cargo test -p echo-agent --lib live_compaction_on_real_session_file -- --ignored
-/// ```
-///
-/// 在**文件副本**上走完整链路（载入 → 预览 → 归档 → 应用），验证真实
-/// 数据的分组/统计与归档产物；绝不触碰原文件。
+/// 会话范围只约束事件选择，同一会话、另一会话或全量清理都须等待。
 #[tokio::test]
-#[ignore = "manual: needs a real session file via ECHO_COMPACTION_LIVE_FILE"]
-async fn live_compaction_on_real_session_file() {
-    let source = std::env::var("ECHO_COMPACTION_LIVE_FILE")
-        .expect("set ECHO_COMPACTION_LIVE_FILE to a sessions JSON file");
-    let dir = std::env::temp_dir().join(format!("echo-live-compact-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let copy = dir.join("sessions.json");
-    std::fs::copy(&source, &copy).expect("copy session file");
+async fn scoped_clear_serializes_shared_history() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let store = TrunkStore::new(1000);
+    store.append_event(ev_user("a", "original"));
+    store.append_event(ev_user("b", "keep"));
+    let save = store.save_lock.lock().await;
+    let mut first = Box::pin(store.clear_session("a"));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(store.events_for_session("a").is_empty());
+    store.append_event(ev_user("a", "late"));
+    let before = store.event_log();
+    for id in ["a", "b"] {
+        let mut next = Box::pin(store.clear_session(id));
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(store.event_log(), before);
+    }
+    let mut global = Box::pin(store.clear_history());
+    assert!(global.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(store.event_log(), before);
+    drop(save);
+    first.await.unwrap();
+    global.await.unwrap();
+    assert!(store.event_log().is_empty());
+}
 
+/// 在真实会话文件副本上验证加载 → 归档 → 回读，全程不修改原件。
+#[tokio::test]
+#[ignore = "manual: needs a real session file via ECHO_SESSION_LIVE_FILE"]
+async fn live_archive_on_real_session_file() {
+    let source = std::env::var("ECHO_SESSION_LIVE_FILE")
+        .expect("set ECHO_SESSION_LIVE_FILE to a sessions JSON file");
+    let dir = ArchiveScratch::new("live");
+    let copy = dir.path().join("sessions.json");
+    std::fs::copy(source, &copy).expect("copy session file");
     let store = TrunkStore::new(800_000);
     store.set_persist_path(&copy);
-    let restored = store.load_from_file().await;
-    assert!(restored > 0, "sessions restored");
-    let preview = store.compact_preview(40).expect("preview");
-    eprintln!(
-        "预览：共 {} 条事件 → 压缩 {} 条，{} 组",
-        preview.total_events,
-        preview.total_replaced,
-        preview.groups.len()
-    );
-    for group in &preview.groups {
-        eprintln!(
-            "  - {}: {} 条（{} 用户 / {} 工具调用）",
-            group.session.as_deref().unwrap_or("<legacy>"),
-            group.replaced_count,
-            group.users,
-            group.tools
-        );
-    }
-    let archive = store
-        .archive_snapshot("precompact-live")
-        .await
-        .expect("archive");
-    eprintln!("归档：{archive}");
-    assert!(std::path::Path::new(&archive).exists());
-
-    // 以规则回退文案落地（离线无 LLM；真实链路里这里是模型摘要）。
-    let summaries: Vec<CompactionSummary> = preview
-        .groups
-        .iter()
-        .map(|g| {
-            CompactionSummary::from_group(g, format!("[offline-体检] {} 条事件", g.replaced_count))
-        })
-        .collect();
-    let applied = store
-        .apply_compaction(40, &summaries, Some(&archive))
-        .await
-        .expect("apply");
-    eprintln!(
-        "已应用：{} 条 → {} 组（保留 {}）",
-        applied.total_replaced, applied.groups, applied.kept
-    );
-    // 每个受影响会话的投影第一条应是唯一前缀的摘要。
-    for group in &preview.groups {
-        let Some(sid) = &group.session else { continue };
-        let history = store.snapshot_for(sid).await;
-        assert!(
-            history[0].content.starts_with("[历史摘要] "),
-            "session {sid} projection should lead with the summary"
-        );
-        assert!(!history[0].content.contains("[历史摘要] [历史摘要]"));
-    }
-    let _ = std::fs::remove_dir_all(&dir);
+    store.ensure_loaded_or_err().await.unwrap();
+    let original = store.event_log();
+    assert!(!original.is_empty(), "events restored");
+    let archive = store.archive_history().await.expect("archive");
+    assert!(store.event_log().is_empty());
+    let restored = TrunkStore::new(800_000);
+    restored.set_persist_path(archive);
+    restored.ensure_loaded_or_err().await.unwrap();
+    assert_eq!(restored.event_log(), original);
 }
 
 #[tokio::test]
@@ -4194,9 +3702,8 @@ async fn explicit_recovery_refuses_existing_backup_path() {
 
 // ── 2026-11 第二轮补充：历史变更代次 vs 加载提交 ────────────────────────
 //
-// 验收边界：`clear_history` / `clear_session` / `apply_compaction` 与加载
-// 提交共用 `commit_barrier`，并推进 `history_epoch`。加载提交在写锁内
-// 比对代次——解析期间发生的清空/压缩不能被"安装文件历史"覆盖。
+// `clear_history` / `clear_session` 与加载提交共用 `commit_barrier`，清理时
+// 推进 `history_epoch`。加载提交在写锁内比对代次，避免恢复刚清掉的历史。
 //
 // 为什么单靠空 store 检查不够：清空之后 store 恰好是空的，空检查会放行，
 // 文件里的旧历史就会把刚清掉的内容装回来。
@@ -4250,10 +3757,9 @@ async fn clear_history_during_load_is_not_overwritten_by_file_history() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// 清空/压缩都要推进历史代次（加载提交的比对依据），且各自的工作都在
-/// `commit_barrier` 写锁内完成（同步、不跨 await）。
+/// 单会话和全量清空都要推进历史代次（加载提交的比对依据）。
 #[tokio::test]
-async fn clear_session_and_compaction_advance_history_epoch() {
+async fn scoped_and_global_clear_advance_history_epoch() {
     let store = TrunkStore::new(1000);
     store.get_or_create(&SessionKey::parse("qq:dm:1:1").unwrap(), "u".into(), None);
     for index in 0..4 {
@@ -4268,22 +3774,8 @@ async fn clear_session_and_compaction_advance_history_epoch() {
     assert!(store.event_log().is_empty());
 
     for index in 0..4 {
-        store.append_event(user_event("qq:dm:1:1", &format!("压缩前 {index}")));
+        store.append_event(user_event("qq:dm:1:1", &format!("新事件 {index}")));
     }
-    let before_compaction = store.history_epoch();
-    let preview = store.compact_preview(1).expect("preview");
-    assert_eq!(preview.groups[0].history_epoch, before_compaction);
-    let summary = CompactionSummary::from_group(&preview.groups[0], "前三条压缩成摘要");
-    let applied = store
-        .apply_compaction(1, &[summary], None)
-        .await
-        .expect("4 条事件、替换前 3 条应当可以压缩");
-    assert_eq!(applied.total_replaced, 3);
-    assert!(
-        store.history_epoch() > before_compaction,
-        "apply_compaction 必须推进 history_epoch"
-    );
-
     let before_clear_history = store.history_epoch();
     store.clear_history().await.unwrap();
     assert!(
@@ -4476,59 +3968,69 @@ async fn save_now_checked_reports_rename_failure_and_keeps_the_original() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn scoped_guard_rejects_identical_rebuild_even_after_sibling_clear() {
+/// 即使内容完全一致，快照后被清空重建的历史也不能再按旧快照清理。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_rejects_identical_rebuild_during_io() {
     for full in [false, true] {
-        let dir = ArchiveScratch::new("guard-rebuild");
+        let dir = ArchiveScratch::new("archive-rebuild");
         let store = TrunkStore::new(100_000);
         store.set_persist_path(dir.path().join("sessions.json"));
         let events: Vec<_> = (1..=5).map(|i| seq_user("a", "same", i)).collect();
         store.import_session_events("a", events.clone());
-        let guard = store.compact_lock_scoped(Some("a")).await;
-        let preview = store.compact_preview(2).unwrap();
-        let plan = CompactionSummary::from_group(&preview.groups[0], "stale");
-        let backup = guard.archive_before_summary().await.unwrap();
-        store.clear_session("b").await.unwrap();
-        // 模拟绕过编排锁的替换；仅指纹校验或沿用先前 B 清理的豁免都会误装。
+        let (entered, release) = install_archive_io_gate(&store, "archive-rebuild");
+        let writer = store.clone();
+        let task = tokio::spawn(async move { writer.archive_session("a").await });
+        wait_archive_io_gate(&entered);
+        // 模拟绕过编排锁的内存清理；重建后只有历史代次能识别此次变化。
         if full {
             store.clear_history_in_memory();
         } else {
             store.clear_session_in_memory("a");
         }
         store.import_session_events("a", events.clone());
-        assert!(guard.apply(2, &[plan], Some(&backup)).await.is_err());
+        release.send(()).unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.contains("历史代次已变化"), "{error}");
         assert_eq!(store.event_log(), events);
+        assert_eq!(archive_backup_files(dir.path()).len(), 1);
     }
 }
 
-#[tokio::test]
-async fn scoped_guard_excludes_sibling_before_archive_and_through_save() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_excludes_sibling_clear_through_save() {
     use std::future::Future;
     use std::task::{Context, Waker};
-    let dir = ArchiveScratch::new("guard-save");
+    let dir = ArchiveScratch::new("archive-save");
     let store = TrunkStore::new(100_000);
     store.set_persist_path(dir.path().join("sessions.json"));
-    for i in 1..=5 {
-        store.append_event(seq_user("a", "entry", i));
-    }
+    store.append_event(ev_user("a", "entry"));
     store.append_event(ev_user("b", "keep"));
-    let guard = store.compact_lock_scoped(Some("a")).await;
-    let preview = store.compact_preview(2).unwrap();
-    let plans = [CompactionSummary::from_group(&preview.groups[0], "summary")];
     let blocked = || {
         let mut clear = Box::pin(store.clear_session("b"));
-        assert!(clear.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        assert!(clear
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
         assert_eq!(store.events_for_session("b").len(), 1);
     };
-    blocked();
-    let backup = guard.archive_before_summary().await.unwrap();
+    let (entered, release) = install_archive_io_gate(&store, "archive-save");
+    let writer = store.clone();
     let save = store.save_lock.lock().await;
-    let mut apply = Box::pin(guard.apply(2, &plans, Some(&backup)));
-    assert!(apply.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-    assert_eq!(store.events_for_session("a").len(), 3);
+    let archive = tokio::spawn(async move { writer.archive_session("a").await });
+    wait_archive_io_gate(&entered);
+    blocked();
+    release.send(()).unwrap();
+    // 清理已提交到内存，但 save_lock 仍被测试持有。
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !store.events_for_session("a").is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("archive should commit before waiting for save");
     blocked();
     drop(save);
-    apply.await.unwrap();
-    drop(guard);
+    archive.await.unwrap().unwrap();
     store.clear_session("b").await.unwrap();
+    assert!(store.event_log().is_empty());
 }

@@ -1,6 +1,6 @@
 //! Safety regressions for destructive session operations; synthetic data only.
 use agent_module_session::TrunkStore;
-use echo_session::{CompactionSummary, SessionEvent, UserMessage};
+use echo_session::{SessionEvent, UserMessage};
 use std::future::Future;
 use std::path::PathBuf;
 use std::task::{Context, Poll, Waker};
@@ -37,20 +37,32 @@ fn user(text: &str) -> SessionEvent {
     })
 }
 
+// Hold only the filesystem lock, not a store lock. This stops the first
+// archive's blocking writer after it has captured its snapshot.
+fn hold_archive_io(dir: &Scratch) -> std::fs::File {
+    let file = std::fs::File::create(dir.0.join("archives.archive-lock")).unwrap();
+    file.lock().unwrap();
+    file
+}
+
 #[tokio::test]
-async fn archive_snapshot_waits_for_compaction_lock_before_reading_history() {
+async fn archive_waits_for_previous_archive_before_reading_history() {
     let dir = Scratch::new("archive-boundary");
     let store = TrunkStore::new(100_000);
     store.set_persist_path(dir.0.join("sessions.json"));
     store.append_event(user("before"));
-    let guard = store.compact_lock().await;
+    store.append_event(scoped("other", "first archive"));
+    let io = hold_archive_io(&dir);
+    let mut first = Box::pin(store.archive_session("other"));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
     let mut archive = Box::pin(store.archive_session("s"));
     // Old implementation wrote a snapshot here, then waited to clear: a new
     // event would be cleared without ever entering that snapshot.
-    let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(archive.as_mut().poll(&mut cx), Poll::Pending));
     store.append_event(user("arrived-while-waiting"));
-    drop(guard);
+    drop(io);
+    first.await.unwrap();
     let path = archive.await.unwrap();
     let snapshot = std::fs::read_to_string(path).unwrap();
     assert!(snapshot.contains("arrived-while-waiting"));
@@ -70,8 +82,8 @@ async fn archive_write_failure_keeps_all_events() {
 }
 
 #[tokio::test]
-async fn compaction_save_failure_returns_error_and_keeps_dirty_state() {
-    let dir = Scratch::new("compact-save");
+async fn clear_save_failure_returns_error_and_keeps_dirty_state() {
+    let dir = Scratch::new("clear-save");
     let store = TrunkStore::new(100_000);
     let path = dir.0.join("sessions.json");
     store.set_persist_path(&path);
@@ -80,10 +92,8 @@ async fn compaction_save_failure_returns_error_and_keeps_dirty_state() {
     }
     store.save_now_checked().await.unwrap();
     let original = std::fs::read(&path).unwrap();
-    let preview = store.compact_preview(2).unwrap();
-    let summaries = vec![CompactionSummary::from_group(&preview.groups[0], "summary")];
     std::fs::create_dir(dir.0.join("sessions.json.tmp")).unwrap();
-    let result = store.apply_compaction(2, &summaries, None).await;
+    let result = store.clear_history().await;
     assert!(
         result.is_err(),
         "memory-only commit must not be reported as durable success"
@@ -91,7 +101,7 @@ async fn compaction_save_failure_returns_error_and_keeps_dirty_state() {
     assert!(store.is_dirty());
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(
-        matches!(store.event_log().first(), Some(SessionEvent::Compaction(_))),
+        store.event_log().is_empty(),
         "do not roll back memory and overwrite concurrent events"
     );
 }
@@ -131,9 +141,9 @@ fn scoped(id: &str, text: &str) -> SessionEvent {
     SessionEvent::UserMessage(message)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clear_during_sibling_compaction_preserves_tail_projection_and_disk() {
-    let dir = Scratch::new("compact-clear");
+#[tokio::test]
+async fn clear_during_sibling_archive_preserves_tail_projection_and_disk() {
+    let dir = Scratch::new("archive-clear");
     let path = dir.0.join("sessions.json");
     let store = TrunkStore::new(100_000);
     store.set_persist_path(&path);
@@ -142,49 +152,24 @@ async fn clear_during_sibling_compaction_preserves_tail_projection_and_disk() {
             store.append_event(scoped(id, &format!("{id}-{i}")));
         }
     }
+    store.append_event(scoped("d", "archive this session"));
     let original = store.event_log();
-    let sibling = store.events_for_session("c");
-    let (ready, started) = tokio::sync::oneshot::channel();
-    let (resume, wait) = tokio::sync::oneshot::channel();
+    let mut a = store.events_for_session("a");
+    let mut c = store.events_for_session("c");
     let writer = store.clone();
-    let compact = tokio::spawn(async move {
-        // Follow the loop host's real lock/preview/archive/apply protocol; only
-        // the LLM round trip is replaced with a deterministic rendezvous.
-        let _guard = writer.compact_lock_scoped(Some("a")).await;
-        let preview = writer.compact_preview(2).unwrap();
-        let group = preview
-            .groups
-            .iter()
-            .find(|g| g.session.as_deref() == Some("a"))
-            .unwrap();
-        let backup = writer.archive_snapshot("precompact").await.unwrap();
-        ready.send(()).unwrap();
-        wait.await.unwrap();
-        let plan = CompactionSummary::from_group(group, "a-summary");
-        writer
-            .apply_compaction(2, &[plan], Some(&backup))
-            .await
-            .unwrap();
-        backup
-    });
-    started.await.unwrap();
-    let cleaner = store.clone();
-    let (queued, pending) = tokio::sync::oneshot::channel();
-    let clear = tokio::spawn(async move {
-        let mut clear = Box::pin(cleaner.clear_session("b"));
-        assert!(clear
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending());
-        queued.send(()).unwrap();
-        clear.await.unwrap();
-    });
-    pending.await.unwrap();
+    let io = hold_archive_io(&dir);
+    let mut archive = Box::pin(writer.archive_session("d"));
+    let mut clear = Box::pin(store.clear_session("b"));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(archive.as_mut().poll(&mut cx).is_pending());
+    assert!(clear.as_mut().poll(&mut cx).is_pending());
     assert_eq!(store.event_log(), original);
     store.append_event(scoped("a", "late"));
     store.append_event(scoped("c", "concurrent"));
-    resume.send(()).unwrap();
-    let backup = compact.await.unwrap();
+    a.push(scoped("a", "late"));
+    c.push(scoped("c", "concurrent"));
+    drop(io);
+    let backup = archive.await.unwrap();
     clear.await.unwrap();
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(backup).unwrap()).unwrap();
     assert_eq!(doc["events"], serde_json::to_value(original).unwrap());
@@ -195,15 +180,11 @@ async fn clear_during_sibling_compaction_preserves_tail_projection_and_disk() {
     for current in [&store, &restored] {
         assert!(current.events_for_session("b").is_empty());
         assert!(current.snapshot_for("b").await.is_empty());
-        let a = current.events_for_session("a");
-        assert!(matches!(&a[0], SessionEvent::Compaction(e) if e.summary == "a-summary"));
-        assert_eq!(
-            &a[1..],
-            &[scoped("a", "a-3"), scoped("a", "a-4"), scoped("a", "late")]
-        );
-        let mut expected = sibling.clone();
-        expected.push(scoped("c", "concurrent"));
-        assert_eq!(current.events_for_session("c"), expected);
+        assert!(current.events_for_session("d").is_empty());
+        assert!(current.snapshot_for("d").await.is_empty());
+        assert_eq!(current.events_for_session("a"), a);
+        assert_eq!(current.snapshot_for("a").await.len(), 6);
+        assert_eq!(current.events_for_session("c"), c);
         assert_eq!(current.snapshot_for("c").await.len(), 6);
     }
 }

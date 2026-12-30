@@ -427,7 +427,7 @@ impl TrunkStore {
         // 那一代"，加载期间的新 append 会留下更高代次，不会被打包清掉。
         let generation_at_start = self.dirty_generation();
         // 历史内容代次同样在**解析之前**捕获（2026-11 第二轮补充）：解析
-        // 期间若发生 clear_history / clear_session / apply_compaction，
+        // 期间若发生 clear_history / clear_session，
         // 提交时在 `commit_barrier` 写锁内看到代次不一致 → 拒绝安装这份
         // 文件历史，避免"刚清空又被加载装回来"。
         let epoch_at_start = self.history_epoch();
@@ -785,7 +785,7 @@ impl TrunkStore {
     /// the caller can skip the write instead of silently replacing the file
     /// with garbage.
     pub(super) fn serialize(&self) -> Option<String> {
-        // 与清理/归档/压缩提交互斥，避免保存跨越破坏性操作的混合快照。
+        // 与清理/归档提交互斥，避免保存跨越破坏性操作的混合快照。
         let _commit_guard = self.commit_barrier.read();
         self.serialize_under_commit_guard()
     }
@@ -836,15 +836,15 @@ impl TrunkStore {
             legacy_rewrite,
         } = parsed;
         let _commit_guard = self.commit_barrier.write();
-        // **历史代次比对**（2026-11 第二轮补充）：解析期间发生过清空/
-        // 压缩（它们在同一个写锁内推进代次并改内存），这份文件历史已经
+        // **历史代次比对**（2026-11 第二轮补充）：解析期间发生过清空或归档
+        // （它们在同一个写锁内推进代次并改内存），这份文件历史已经
         // 过时——绝不能把它装回来。空 store 检查挡不住清空（清空后恰好
         // 是空的），所以这步必须在空检查**之前**：错误原因更准确，也
         // 避免"空 store 通过、安装旧历史"。
         let epoch_now = self.history_epoch();
         if epoch_now != epoch_at_start {
             return Err(format!(
-                "历史代次已变化（加载期间发生了清空/压缩：{epoch_at_start} → {epoch_now}），拒绝安装过时文件历史"
+                "历史代次已变化（加载期间发生了清空或归档：{epoch_at_start} → {epoch_now}），拒绝安装过时文件历史"
             ));
         }
         let existing_events = self.event_log.with_events(|events| events.len());

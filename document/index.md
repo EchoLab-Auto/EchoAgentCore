@@ -35,7 +35,7 @@ EchoAgent 是运行在本机的 **Agent 核心服务 + Web 管理面板**框架�
 - [frame.md](./core/frame.md) — 框架（内核）：组合装配、服务定位、事件总线、模块宿主、进程结构
 - [agents.md](./core/agents.md) — 多 Agent 与会话：persona 装配、会话模型、工作区会话、能力隔离
 - [agent-loop.md](./core/agent-loop.md) — Agent 循环：单/并行模式、Turn 状态机与默认驱动 TurnRunner
-- [memory.md](./core/memory.md) — 会话记忆：事件溯源日志、可见性边界、投影与切片、压缩归档、显示时间线
+- [memory.md](./core/memory.md) — 会话记忆：事件溯源日志、可见性边界、投影与切片、工作窗口精简与归档、显示时间线
 - [multimodal.md](./core/multimodal.md) — 多模态输入：媒体库、模型侧还原、token 卫生
 - [config-persistence.md](./core/config-persistence.md) — 配置持久化：ConfigStore、门控/会话持久化、原子写入
 - [logging.md](./core/logging.md) — 日志与可观测性：出口与格式、打点约定、span 关联、轮转、级别热更新

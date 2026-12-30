@@ -1,6 +1,6 @@
 //! End-to-end scripted replay. No network, user data or disk history.
 use agent_module_loop::agent::session_query::SessionQueryRegistry;
-use agent_module_loop::context::{BudgetMode, RouteLimits};
+use agent_module_loop::context::RouteLimits;
 use agent_module_loop::{Agent, AgentConfig, SkillRegistry, ToolRegistry, TurnRunner};
 use agent_module_tools::session::ReadToolResult;
 use echo_context::{EventBus, WaterfallDecision};
@@ -71,15 +71,14 @@ impl LlmProvider for Replay {
         self.chat(r).await
     }
 }
-fn build(mode: BudgetMode, stream: bool, steps: usize) -> (Agent, Arc<Replay>, Arc<AtomicUsize>) {
+fn build(stream: bool, steps: usize) -> (Agent, Arc<Replay>, Arc<AtomicUsize>) {
     let mut config = AgentConfig {
         provider: "mock".into(),
         stream_output: stream,
         max_tool_iterations: steps + 4,
         ..Default::default()
     };
-    config.context.budget_mode = mode;
-    config.context.tool_result_folding = true;
+    assert!(config.context.tool_result_folding);
     config.context.routes.insert(
         "mock:test".into(),
         RouteLimits {
@@ -112,103 +111,96 @@ fn build(mode: BudgetMode, stream: bool, steps: usize) -> (Agent, Arc<Replay>, A
 #[tokio::test]
 async fn thirty_steps_and_continuation_are_bounded_and_do_not_reexecute() {
     for stream in [false, true] {
-        let mut totals = Vec::new();
-        for mode in [BudgetMode::Off, BudgetMode::Observe, BudgetMode::Enforce] {
-            let (agent, replay, calls) = build(mode, stream, 30);
-            let session = agent
-                .trunk
-                .get_or_create(&SessionKey::local_tui(), "user".into(), None);
-            assert_eq!(
-                agent
-                    .process_message(&session, "must keep this input")
-                    .await
-                    .unwrap(),
-                "done"
-            );
-            assert_eq!(calls.load(Ordering::SeqCst), 30);
-            let log = std::mem::take(&mut *replay.requests.lock().unwrap());
-            assert_eq!(log.len(), 32);
-            totals.push(log.iter().map(estimate_request_tokens).sum::<usize>());
-            for request in &log {
-                if mode == BudgetMode::Enforce {
-                    assert!(estimate_request_tokens(request) <= 8192 - 1024 - 512);
-                    assert_eq!(request.max_tokens, Some(1024));
+        let (agent, replay, calls) = build(stream, 30);
+        let session = agent
+            .trunk
+            .get_or_create(&SessionKey::local_tui(), "user".into(), None);
+        assert_eq!(
+            agent
+                .process_message(&session, "must keep this input")
+                .await
+                .unwrap(),
+            "done"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 30);
+        let log = std::mem::take(&mut *replay.requests.lock().unwrap());
+        assert_eq!(log.len(), 32);
+        let total = log.iter().map(estimate_request_tokens).sum::<usize>();
+        for request in &log {
+            assert!(estimate_request_tokens(request) <= 8192 - 1024 - 512);
+            assert_eq!(request.max_tokens, Some(1024));
+
+            assert!(request
+                .messages
+                .iter()
+                .any(|m| m.content == "must keep this input"));
+            let mut pending = std::collections::HashSet::new();
+            for m in &request.messages {
+                if m.role == ChatRole::Tool {
+                    assert!(pending.remove(m.tool_call_id.as_ref().unwrap()));
                 } else {
-                    assert_eq!(request.max_tokens, None);
-                }
-                assert!(request
-                    .messages
-                    .iter()
-                    .any(|m| m.content == "must keep this input"));
-                let mut pending = std::collections::HashSet::new();
-                for m in &request.messages {
-                    if m.role == ChatRole::Tool {
-                        assert!(pending.remove(m.tool_call_id.as_ref().unwrap()));
-                    } else {
-                        assert!(pending.is_empty());
-                        for call in m.tool_calls.iter().flatten() {
-                            pending.insert(&call.id);
-                        }
+                    assert!(pending.is_empty());
+                    for call in m.tool_calls.iter().flatten() {
+                        pending.insert(&call.id);
                     }
                 }
-                assert!(pending.is_empty());
             }
-            if mode == BudgetMode::Enforce {
-                let folded = &log[1].messages.last().unwrap().content;
-                assert!(folded.starts_with("headers") && folded.ends_with("exit code: 0"));
-                let reference = folded
-                    .split("ref=\"")
-                    .nth(1)
-                    .unwrap()
-                    .split('"')
-                    .next()
-                    .unwrap();
-                let cx = echo_defs::tool::ToolContext {
-                    team_id: Some("test".into()),
-                    session_id: session.id.clone(),
-                    ..Default::default()
-                };
-                let page = agent
-                    .tools
-                    .execute_rich_in(
-                        &cx,
-                        "read_tool_result",
-                        json!({"ref":reference,"offset":2000,"limit":20}),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    serde_json::from_str::<Value>(&page.text).unwrap()["text"],
-                    "甲".repeat(20)
-                );
-                // The next turn is reconstructed from raw events, not a copy
-                // of this turn. Neither repeated calls nor a reload of history
-                // may cause an unbounded request.
-                assert_eq!(
-                    agent
-                        .process_message(&session, "second turn")
-                        .await
-                        .unwrap(),
-                    "done"
-                );
-                let log = replay.requests.lock().unwrap();
-                assert!(log.iter().all(|r| estimate_request_tokens(r) <= 6656));
-                assert!(log[0]
-                    .messages
-                    .iter()
-                    .any(|m| m.content.contains("重复结果")));
-                assert_eq!(calls.load(Ordering::SeqCst), 60);
-            }
+            assert!(pending.is_empty());
         }
-        eprintln!("replay stream={stream}: input estimates off/observe/enforce {totals:?}");
-        assert_eq!(totals[0], totals[1]);
-        assert!(totals[2] * 10 < totals[0] * 7);
+
+        let folded = &log[1].messages.last().unwrap().content;
+        assert!(folded.starts_with("headers") && folded.ends_with("exit code: 0"));
+        let reference = folded
+            .split("ref=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let cx = echo_defs::tool::ToolContext {
+            team_id: Some("test".into()),
+            session_id: session.id.clone(),
+            ..Default::default()
+        };
+        let page = agent
+            .tools
+            .execute_rich_in(
+                &cx,
+                "read_tool_result",
+                json!({"ref":reference,"offset":2000,"limit":20}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&page.text).unwrap()["text"],
+            "甲".repeat(20)
+        );
+        // The next turn is reconstructed from raw events, not a copy
+        // of this turn. Neither repeated calls nor a reload of history
+        // may cause an unbounded request.
+        assert_eq!(
+            agent
+                .process_message(&session, "second turn")
+                .await
+                .unwrap(),
+            "done"
+        );
+        let log = replay.requests.lock().unwrap();
+        assert!(log.iter().all(|r| estimate_request_tokens(r) <= 6656));
+        assert!(log[0]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("重复结果")));
+        assert_eq!(calls.load(Ordering::SeqCst), 60);
+        // The unbounded script contributes at least 5000 * (1+...+30)
+        // tokens in repeated result bodies alone. No legacy runner is needed.
+        assert!(total * 10 < 5000 * 465 * 7);
     }
 }
 
 #[tokio::test]
 async fn refuses_oversized_input_without_sending_a_truncated_user_message() {
-    let (agent, replay, _) = build(BudgetMode::Enforce, false, 0);
+    let (agent, replay, _) = build(false, 0);
     agent.trunk.set_memory_limit_tokens(200);
     let session = agent
         .trunk
@@ -222,7 +214,7 @@ async fn refuses_oversized_input_without_sending_a_truncated_user_message() {
 
 #[tokio::test]
 async fn final_gate_catches_oversized_schema_after_waterfall() {
-    let (agent, replay, _) = build(BudgetMode::Enforce, true, 0);
+    let (agent, replay, _) = build(true, 0);
     let bus = Arc::new(EventBus::default());
     let _hook = bus.subscribe::<agent_module_loop::AgentRequest, _>(|evt, _| {
         evt.request.tools.as_mut().unwrap()[0].description = "甲".repeat(8192);
@@ -248,7 +240,6 @@ fn replay_different_inputs_and_windows() {
     use echo_defs::ChatMessage;
     for window in [8192usize, 32768, 128000, 1000000] {
         let policy = RequestPolicy {
-            mode: BudgetMode::Enforce,
             route: "mock:test".into(),
             model: "test".into(),
             limits: RouteLimits {
@@ -351,12 +342,13 @@ fn explicit_limits_and_unknown_window_roundtrip() {
         toml::from_str::<AgentConfig>(&saved).unwrap().context,
         cfg.context
     );
-    assert_eq!(
-        AgentConfig::default().context.budget_mode,
-        BudgetMode::Observe
-    );
+    assert!(!saved.contains("budget_mode"));
+    for old in ["off", "observe", "enforce"] {
+        let parsed: AgentConfig =
+            toml::from_str(&format!("[context]\nbudget_mode=\"{old}\"\n")).unwrap();
+        assert_eq!(parsed.context, AgentConfig::default().context);
+    }
     let mut policy = RequestPolicy {
-        mode: cfg.context.budget_mode,
         route: "demo:m:8b".into(),
         model: "m:8b".into(),
         limits: cfg.context.routes["demo:m:8b"],

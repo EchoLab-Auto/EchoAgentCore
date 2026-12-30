@@ -146,7 +146,7 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
 | [`echo-agent.kernel.defs`](./kernel.md) | Kernel | 进程内 | 词汇与接缝：9 个能力 trait + 跨边界词汇（**零 echo-* 依赖**） |
 | [`echo-agent.kernel.config`](./kernel.md) | Kernel | 进程内 | 配置存储：TOML 原子读改写 |
 | [`echo-agent.kernel.protocol`](./kernel.md) | Kernel | 进程内 | 线契约：`BackendCommand` / `BackendEvent` / bridge |
-| [`echo-agent.kernel.session`](./kernel.md) | Kernel | 进程内 | 事件溯源：`SessionEvent` / `EventLog` / 投影 / compaction |
+| [`echo-agent.kernel.session`](./kernel.md) | Kernel | 进程内 | 事件溯源：`SessionEvent` / `EventLog` / 投影（含旧摘要）/ 工作窗口选择 |
 | [`echo-agent.tools.builtin`](./tools.md) | Tool | 进程内 | 内置工具集（计算/搜索/编码/实例管理）；**不含 shell 会话与任务清单** |
 | [`echo-agent.shell`](./shell.md) | Tool | 进程内 | 后台 bash 会话 + Shell 面板命令域 |
 | [`echo-agent.workspace`](./workspace.md) | Tool | 进程内（**独立仓**） | 工作区会话（多目录管理 + git 状态 + 只读文件浏览）。2026-11 迁出 Core 至 `EchoLab-Auto/agent-module-workspace`：store 与命令域归模块，宿主只留只读镜像 + 工具代理 |
@@ -156,7 +156,7 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
 | [`echo-agent.provider.llm`](./provider-llm.md) | Provider | 进程内 | provider 工厂 + 计量/脱敏装饰 + API 命令域 |
 | [`echo-agent.loop.single`](./loop.md) | Loop | 进程内 | 唯一循环模块：提供 `loop` 服务，同会话 turn 串行排队 |
 | [`echo-agent.security.sanitize`](./sanitize.md) | Security | 进程内 | 脱敏（安全不变量，**人格关不掉**）；`kind = security` → 进程级 |
-| [`echo-agent.session`](./session.md) | Session | 进程内 | 事件溯源 trunk、持久化、压缩编排 |
+| [`echo-agent.session`](./session.md) | Session | 进程内 | 事件溯源 trunk、持久化、会话工作窗口与归档 |
 | [`echo-agent.transcript`](./transcript.md) | Interaction | 进程内 | 时间线投影 + 会话视图命令域 |
 | [`echo-agent.management.panel`](./management-panel.md) | Management | 进程内 | Panel 连接面（**禁用即自锁**） |
 | [`echo-agent.federation`](../federation/federation.md) | Federation | 进程内 | Core↔Core 对等链路：远程工具 / 跨机委派 / 会话迁移 |

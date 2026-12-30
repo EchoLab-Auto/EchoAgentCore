@@ -49,7 +49,7 @@ EchoAgentCore/
 │       ├── agent-module-shell/        # 持久 Shell 会话、工具与命令域
 │       ├── agent-module-skills/       # 技能目录
 │       ├── agent-module-provider-llm/ # provider 工厂与计量、脱敏装饰器
-│       ├── agent-module-session/      # 会话持久化与压缩编排
+│       ├── agent-module-session/      # 会话持久化、工作窗口与归档
 │       ├── agent-module-transcript/   # 时间线投影
 │       ├── agent-module-federation/   # 联邦链路、工具路由与命令域
 │       ├── agent-module-proxy/        # 出口代理

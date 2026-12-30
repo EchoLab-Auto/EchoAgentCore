@@ -34,7 +34,8 @@ Core 支持**多 agent 人格**：`[agent.teams.*]` 每项 = 一个独立 Agent�
 - **每个会话拥有独立的模型上下文**（多会话）：事件日志是唯一事实来源，事件带 `session` 归属；`TrunkStore` 按会话投影出各自的 `history`（token 预算逐会话生效），不同会话的上下文互不可见——QQ 私聊、QQ 群、本地 TUI 是独立对话（投影机制详见 [会话记忆](./memory.md)）
 - **本地工作区通道**：本地来源（`platform=local`）的工作区专属对话上下文（`local:workspace:<workspace_id>:local_user`）——激活工作区即切换到的对话，见下节
 - 不同 agent 的上下文完全隔离（各自独立的事件日志与投影）
-- 上下文快照（`RequestContext`）按会话返回（`session_id`；`ContextSnapshot` 回带归属）；`CompactHistory` 按 `session_id` 只压缩指定会话——**预览 → 归档快照（`archives/*-precompact.json`）→ LLM 交接摘要（失败组保留原事件）→ 落地**（机制与统计见 [会话记忆](./memory.md)§压缩与归档）；`ClearHistory` **按会话清理**（`session_id` 存在时只清该会话的事件日志/上下文投影/时间线条目；缺省 = 拒绝执行，避免误清其他会话）
+- `RequestContext` 按会话返回快照（`ContextSnapshot` 回带 `session_id`）。快照不是在途请求；主循环每步按预算选择工作窗口。手动精简使用 `TrimContext`（接收旧名 `CompactHistory`），忽略 `keep_recent`，只影响当前会话在本进程内后续使用的工作窗口，不改变在途请求，不生成摘要、不改写事件、不写归档。
+- `ArchiveHistory` 先备份该人格的整份内存快照，再只清空目标会话；`ClearHistory` 不备份，直接清理目标会话的事件、投影和时间线。精简、归档、清空均要求非空 `session_id`，缺失时拒绝。旧摘要与归档的兼容读取见[会话记忆](./memory.md)。
 - `RequestState` 返回**所有人格**的会话（各会话携带自身 team_id），Panel 按当前 agent 过滤展示
 - **平台入站投递**：hook 格式化的消息（`<X_message_hook>`，X = 平台名，带完整平台/发送者元数据）**永远**投递到该 persona 的**默认本地会话**（`local:tui::local_user`）排队跑 turn——不发平台临时回复；普通输出不回流平台，**是否回复由 agent 自行判断**（平台模块自己的技能教它怎么回：走哪个发送工具、哪些消息不必回）。平台会话键仍按作用域注册，用于**来源聚类**（Panel 会话列表可见）与**控制回执**（取消等命令的回执记在平台会话上），**不承载 turn**。QQ 侧的具体纪律见 [QQ 实例门控](https://github.com/EchoLab-Auto/agent-module-adapter-qq/blob/main/document/qq-gating.md)
 - **Panel 前端切换**：当前 agent 持久化于 localStorage（`echo-panel-active-team`），刷新/重连后停留原 agent；切换 agent 先渲染该 agent 的时间线缓存（零等待），再以 `since_seq` 增量刷新
@@ -61,9 +62,9 @@ Core 支持**多 agent 人格**：`[agent.teams.*]` 每项 = 一个独立 Agent�
 | 工作区通道（存量主对话） | `local:workspace:<workspace_id>:local_user` | 工作区主对话的专属本地对话；昵称 = 工作区名；**惰性注册**（首次激活时注册并广播 `SessionUpdated`，此后常驻） |
 | 工作区通道（多对话） | `local:workspace:<workspace_id>/<conv_id>:local_user` | 工作区内其余对话的通道；昵称 = 「工作区名 · 对话名」；同样惰性注册 |
 
-通道与其他会话完全平等：独立上下文投影、独立 token 预算、出现在会话列表 Local 分组，同样受压缩/清理等现有手段管理。`<workspace_id>` 为工作区 id（创建时由名称 slug 派生、改名不变），`<conv_id>` 为对话 id（slug、工作区内唯一、不含 `/`），通道 id 因此永久稳定。**存量通道 id 原样保留**（事件日志 append-only 不可改写）：每个工作区的首条对话（含旧数据的主对话）`legacy = true`、通道 id 为裸 ws 格式，唯一例外收敛在 `channel_scope_id()` 一个函数。
+通道与其他会话完全平等：独立上下文投影、独立 token 预算、出现在会话列表 Local 分组，同样支持按会话精简工作窗口、归档和清空。`<workspace_id>` 为工作区 id（创建时由名称 slug 派生、改名不变），`<conv_id>` 为对话 id（slug、工作区内唯一、不含 `/`），通道 id 因此永久稳定。**存量通道 id 原样保留**（事件日志 append-only 不可改写）：每个工作区的首条对话（含旧数据的主对话）`legacy = true`、通道 id 为裸 ws 格式，唯一例外收敛在 `channel_scope_id()` 一个函数。
 
-**② 工作区会话 = 项目上下文 + 多对话**。项目上下文三要素：**目录组**（多目录 + git 状态）、**激活状态**（per-persona 单例 `active` 标记）、**对话清单**（`conversations`，读取期惰性补位存量主对话、不落盘）。**每条对话 = 一条独立通道会话**（独立上下文/预算/压缩清理；`workspace` 工具 `conversations` 子命令可 list/create/rename/delete，模型可自主开任务线）。新版 Workspace 删除对话入口时保留历史，并拒绝删除最后一条。
+**② 工作区会话 = 项目上下文 + 多对话**。项目上下文三要素：**目录组**（多目录 + git 状态）、**激活状态**（per-persona 单例 `active` 标记）、**对话清单**（`conversations`，读取期惰性补位存量主对话、不落盘）。**每条对话 = 一条独立通道会话**（上下文和预算独立，可单独精简工作窗口、归档或清空；`workspace` 工具 `conversations` 子命令可 list/create/rename/delete，模型可自主开任务线）。新版 Workspace 删除对话入口时保留历史，并拒绝删除最后一条。
 
 **③ 激活 = 进入项目对话**（激活单位 = `(工作区, 对话)`）：
 - 激活工作区（不带对话）= 进入其 `last_conversation`（无有效值取首条；列表为空物化存量主对话）；激活指定对话 = 同时激活所属工作区；

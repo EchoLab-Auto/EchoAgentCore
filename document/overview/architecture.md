@@ -19,7 +19,7 @@ y: 0
 2. **服务定位 + 依赖注入**：服务以稳定键登记在 `Ctx`（`ctx.llm` / `ctx.loop` / `ctx.sanitizer`）供**可发现性与诊断**；实际消费走显式参数（`AgentBuilder` 收 provider、`set_loop_runner` 收 runner）。宿主以 `modules.toml` 为初始计划，再按模块声明的服务依赖调整挂载顺序。
 3. **类型化事件 = 扩展点**：`EventBus` 的 Observe/Waterfall/Parallel/Serial 四种分发；waterfall 是 around-middleware（`next()` 委托、不调即短路）。
 4. **能力接缝**：Service Definition / Service Provider / Consumer 三角独立演进、独立成 crate；依赖方向单向无环。
-5. **事件溯源会话日志**：日志是唯一事实来源，模型上下文由日志投影——**"模型可见 ⇒ 已记录"**（模型上下文里的每条内容都能在日志中找到出处）；反向不成立：推理（thinking）正文同样入日志以保住显示时序，但投影时跳过、永不进入模型请求。compaction 是显式事件。
+5. **事件溯源会话日志**：日志是唯一事实来源，模型上下文由日志投影——**"模型可见 ⇒ 已记录"**（模型上下文里的每条内容都能在日志中找到出处）；反向不成立：推理（thinking）正文同样入日志以保住显示时序，但投影时跳过、永不进入模型请求。精简只影响工作窗口，旧摘要事件仍可重放。
 
 ## Crate 布局与依赖方向
 
@@ -60,7 +60,7 @@ graph BT
 |---|---|---|
 | `echo-defs` | Service Definition 层 | 全部词汇与 trait：LLM / 工具 / 技能 / 平台消息 / **模块实例** / 媒体 / 会话事件 / 联邦节点；提供 `registry::ToolRegistry`，不依赖 Agent 编排层。模块实例模块（`module_instance`）持有 `ModuleInstance` trait（`tool_specs() -> Vec<ToolSpec>`）/ `InstanceManagement` / `ToolSpec` / `InstanceRegistry` / 状态与错误类型，**平台中立**：没有平台名、没有部署形状——QQ 实现是独立进程模块（独立仓库，stdio 协议，宿主经 `RemoteInstance` 接入） |
 | `echo-context` **（框架仓）** | 机制层 | `Ctx` 服务定位、`EventBus` 类型化事件、`Disposer` 可逆注册、`ScopedRegistry`。**零全局态**：不持有进程级单例表——需要共享状态的调用方经 `Ctx` 显式注入 |
-| `echo-session` | 事件溯源会话 | `SessionEvent` 事件集（含模型不可见的推理事件）、`EventLog` append-only 持久化、`derive_messages` 投影、**按会话切片投影**（append 的重投影代价只与本次会话相关）、compaction、`SessionHeader`、v1-v4 兼容迁移。**词汇层**：只导出类型与纯函数，实例与生命周期在 `agent-module-session` |
+| `echo-session` | 事件溯源会话 | `SessionEvent` 事件集（含模型不可见的推理事件）、`EventLog` append-only 持久化、`derive_messages` 投影、**按会话切片投影**（append 的重投影代价只与本次会话相关）、工作窗口选择、旧摘要兼容、`SessionHeader`、v1-v4 兼容迁移。**词汇层**：只导出类型与纯函数，实例与生命周期在 `agent-module-session` |
 | `agent-module-host` | **模块宿主**（2026-11 从 `agent-module-loop` 拆出） | 模块注册表 + 挂载计划（`modules.toml` 的行序 / 服务依赖拓扑排序 / kernel 不可禁用）、**人格作用域**（每 persona 一层独立 `Ctx` + 独立注册表）、模块事件回流、命令按作用域分发、子进程模块生命周期控制面、`BUILTIN_MODULE_IDS` / `HOST_RESERVED_COMMANDS` 两张宿主词汇表。**它不认识 `Agent`**：人格身份是令牌 `PersonaKey`（同令牌 = 同一实例，换令牌 = 作用域重建），适配器注册是回调 `PersonaHostProvider`（由持有 `Arc<Agent>` 的那一层注入）——两条接缝都是为了断掉"宿主 ↔ Agent 互相持有"的环 |
 | `agent-module-loop` | Agent 编排与循环 | `Agent` / `AgentManager`、提示词与命令分发、`TurnRunner` / `ToolPipeline`，以及进程外贡献的领域适配（`adapter`）。`echo-agent.loop.single` 提供 `loop` 服务，同一会话按 FIFO 串行执行，见 [Agent 循环](../core/agent-loop.md) |
 | `echo-protocol` | 线契约 | 定义 `BackendCommand` / `BackendEvent`，Panel 仓的 `web/src/protocol.ts` 镜像协议 |
@@ -68,7 +68,7 @@ graph BT
 | `agent-module-skills` | 内置模块：技能目录（Phase 3 ③） | `SkillRegistry`（递归发现 + 多目录分层合并 + 热重载状态）、SKILL.md frontmatter 解析、Git 来源安装与 `.sources.json`；模块 id 归一走 `echo_defs::module_id` |
 | `agent-module-subagent` | 独立仓内置模块：Subagent 委派（Phase 3 ⑥） | `spawn_subagent` 工具（异步受理 + 立即回执）、`SubagentStore`（取消句柄 + TTL 清扫）、`run_subagent_turn`（隔离上下文的一次性 turn，剥离 spawn 能力防递归）；远程委派经注入的 `RemoteDelegationSink` 上报，模块不依赖联邦实现 |
 | `agent-module-workspace` | **独立仓**模块：工作区会话（2026-11 迁出 Core，git 依赖引入） | `WorkspaceStore`（每 persona 一份 JSON，原子写）、`workspace` 工具、只读 git 与文件采集、浏览沙箱解析；宿主只留**只读镜像**（`WorkspaceMirror`）+ 工具代理，模块经 `workspace.changed` 等三条模块事件驱动宿主的会话通道；跨机目录降级为占位（模块不依赖联邦实现） |
-| `agent-module-session` | 内置模块：会话子系统（解耦计划 S6） | `TrunkStore` 的实现归属：append-only 事件日志、按会话上下文投影、持久化（tmp+rename 原子写、`save_lock` 串行）、归档轮转（`archives/` 保留 20 份）、压缩编排（预览→归档→摘要→落地，全程 `compact_lock`）、按需派生显示历史、**写命令域**（`ClearHistory` / `ArchiveHistory` / `CompactHistory`，2026-11 S6 补口自宿主迁入）。mount 只 provide 工厂 `echo-agent.session.factory`（每人格一份 trunk，不是单例）；依赖 `echo-defs`/`agent-module-management`/`echo-session` 词汇 + 模块机制 |
+| `agent-module-session` | 内置模块：会话子系统（解耦计划 S6） | `TrunkStore` 的实现归属：append-only 事件日志、按会话上下文投影、持久化（tmp+rename 原子写、`save_lock` 串行）、归档轮转（`archives/` 保留 20 份）、按会话维护进程内工作窗口、按需派生显示历史、**会话命令域**（`ClearHistory` / `ArchiveHistory` / `TrimContext`，2026-11 S6 补口自宿主迁入）。mount 只 provide 工厂 `echo-agent.session.factory`（每人格一份 trunk，不是单例）；依赖 `echo-defs`/`agent-module-management`/`echo-session` 词汇 + 模块机制 |
 | `agent-module-transcript` | 内置模块：显示层（解耦计划 S8） | 时间线实时投影（`timeline`：哪些事件进面板、字段怎么映射、工具完成态原地合并）+ 会话视图命令域（`session_view`：5 条 `Request*`）。2026-11 自 `agent-module-management` 外置：连接面（WS 中继）与显示面（"面板看到什么"）分轴；与 `agent-module-session` 的历史派生共用 `agent_module_management::timeline_text`。只依赖词汇层与机制层 |
 | `agent-module-management` | 内置模块：管理面 WS（Phase 3 ⑧） | 协议再导出、事件桥 `bridge`、显示文本工具 `timeline_text`、Panel 连接中继（`EventBroker` 单接收者 → 每连接一订阅、按序分配 `seq`）、token 鉴权与常量时间比较、端口合并规划 `plan_federation_listen` + fail-closed `validate_merged`、心跳保活；**不需要 Agent 句柄**，只认线契约。显示层已外置到 `agent-module-transcript` |
 | `agent-module-tools` | 内置模块：内置工具集（Phase 3 之后的延续工作） | 再导出 `echo_defs::registry::ToolRegistry`，提供 `echo-agent.tools.builtin` 的实现：计算/检索（`calculator`/`web_search`）、模块实例管理（`instance_*`）、编码（`read_file`/`write_file`/`edit_file`/`list_files`/`search_code`/`bash`）。两个外部能力**经注入**：`RemoteInvoker`（`node://` 远程调用）、工作区根——未注入时显式降级（「联邦未接线」），不静默换实现 |
@@ -149,13 +149,13 @@ source/modules/agent-module-provider-llm/src/providers/
 
 ### 会话与持久化
 
-`EventLog` 是权威（append-only，整档 JSON v6，tmp+rename 原子写）；`SessionEvent` 七类（`UserMessage` / `AssistantMessage` / `ToolCall` / `ToolResult` / `Reasoning` / `ModelStep` / `Compaction`），压缩落地为显式 `Compaction` 事件，日志保持可重放。三条边界值得记住：
+`EventLog` 是权威（append-only，整档 JSON v6，tmp+rename 原子写）；`SessionEvent` 七类（`UserMessage` / `AssistantMessage` / `ToolCall` / `ToolResult` / `Reasoning` / `ModelStep` / `Compaction`），其中 `Compaction` 仅用于读取旧摘要。手动和自动精简都不再生成摘要或改写事件。三条边界值得记住：
 
-- **投影是唯一的模型上下文出口**：`derive_messages` 跳过 `Reasoning` 与 `ModelStep`（两者只服务显示与观测）；裁剪只在投影期，绝不破坏日志；追加按会话切片重投影，代价不随会话总数增长
+- **投影是唯一的模型上下文出口**：`derive_messages` 跳过 `Reasoning` 与 `ModelStep`（两者只服务显示与观测）；历史投影和主循环每步的工作窗口可以分别裁剪，均不破坏日志；追加按会话切片重投影，代价不随会话总数增长
 - **显示时间线带两个序号**：`seq`（增量同步用，就地更新会推进它，故非单调）与 `ord`（push 时分配、此后永不改变，作**分页锚点**——复用 `seq` 会让运行中工具条目的就地更新造成乱序并漏条目）
-- **归档与保留**：手动 `ArchiveHistory`（支持 `session_id` 会话级）与压缩前自动快照写入 `archives/`（完整快照，保留最新 20 份）
+- **归档与保留**：显式 `ArchiveHistory` 要求 `session_id`，将人格完整快照写入 `archives/` 后只清空指定会话。旧归档仍可读，默认轮转保留最新 20 份；工作窗口精简不会触发归档
 
-细节见 [会话记忆](../core/memory.md)（日志 / 投影 / 压缩）与 [配置持久化](../core/config-persistence.md)（文件布局）。
+细节见 [会话记忆](../core/memory.md)（日志 / 投影 / 工作窗口）与 [配置持久化](../core/config-persistence.md)（文件布局）。
 
 ### 媒体库
 

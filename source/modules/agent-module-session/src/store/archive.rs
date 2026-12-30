@@ -1,6 +1,4 @@
-//! 清理 / 归档 / 压缩：会话级与全量清理、归档文件轮转、压缩预览与落地。
-//!
-//! 2026-10 架构评审：自 `session.rs`（4300 行）拆出，纯搬移、行为不变。
+//! 会话级与全量清理、归档快照、提交校验与文件轮转。
 
 use super::*;
 
@@ -9,11 +7,10 @@ use super::*;
 ///
 /// 事件用 SHA-256 指纹而不是条数：同数替换（`replace_all`、归并路径）能在
 /// 不改变条数的情况下改写内容，只比条数会把它们当成“未变化”而错误清理。
-/// 且规模有上限（`TRUNK_TIMELINE_MAX`），直接保留目标/全量条目的副本做
-/// **逐字段等值**比较——就地修改（content / tool output / seq）同样会被
-/// 挡住，是“可靠等价版本”。
+/// 时间线有长度上限（`TRUNK_TIMELINE_MAX`），保留目标条目的副本做逐字段
+/// 比对，防止清掉快照之后就地更新的内容。
 struct ArchiveCommit {
-    /// 快照时的历史内容代次（清空 / 压缩会推进）。
+    /// 快照时的历史内容代次（清理会推进）。
     history_epoch: u64,
     /// 目标会话（`None` = 全量）事件指纹。
     event_fingerprint: echo_session::CompactionPrefix,
@@ -30,13 +27,7 @@ impl TrunkStore {
     /// (provenance metadata) and the session header are kept — they carry no
     /// message content.
     pub async fn clear_history(&self) -> Result<(), PersistSaveError> {
-        // 压缩互斥（2026-10 巡检 P1）：compact_history 全程持有 compact_lock
-        // （预览→归档→LLM 摘要→replace_all 落地，秒级窗口）。不取锁的话，
-        // 清理落在压缩窗口内时，压缩的 replace_all 会把**清理前**的旧事件
-        // 重新灌回日志——「清空」被静默复活（清空发生在压缩落地之后才正确）。
-        // 与 compact_history 同锁互斥；无嵌套调用（compact 流程不调
-        // clear_history），取锁无死锁风险。
-        let _compact_guard = self.compact_lock().await;
+        let _guard = self.destructive_gate.lock().await;
         let (events_cleared, timeline_cleared) = self.clear_history_in_memory();
         self.save_now_checked().await?;
         tracing::info!(
@@ -56,8 +47,7 @@ impl TrunkStore {
     /// （提交看到代次变化 → 拒绝安装旧历史），要么整个发生在之后
     /// （提交装完，清空再抹掉）——不会出现"清空后旧历史又被装回来"。
     ///
-    /// 锁序：`compact_lock` → `commit_barrier`（只此顺序；加载路径只取
-    /// `commit_barrier`、不取 `compact_lock`，故无环）。
+    /// 锁序：`destructive_gate` → `commit_barrier`。加载只取后者。
     pub(super) fn clear_history_in_memory(&self) -> (usize, usize) {
         let _commit_guard = self.commit_barrier.write();
         self.clear_history_under_commit_guard()
@@ -100,23 +90,9 @@ impl TrunkStore {
     /// 其他 workspace 会话）的记忆被一并抹掉。现在 UI 走本方法按
     /// `session_id` 精确清理；全量版本保留（显式全清的管理语义）。
     ///
-    /// - `session == None` 的旧版事件不删（无归属信息，宁保守不误删）；
-    /// - 压缩互斥同 [`Self::clear_history`]（清理与压缩落地竞争同样会
-    ///   让旧事件被 replace_all 复活）。
+    /// `session == None` 的旧版事件不删（无归属信息，宁保守不误删）。
     pub async fn clear_session(&self, session_id: &str) -> Result<(), PersistSaveError> {
-        // 先试阶段锁；不能持它排队等串行锁，否则摘要结束无法重新入场。
-        let phase = self.compact_phase.lock().await;
-        let sibling = self
-            .active_preview
-            .lock()
-            .as_ref()
-            .is_some_and(|p| p.session != session_id);
-        let (_phase, _serial) = if sibling {
-            (Some(phase), None)
-        } else {
-            drop(phase);
-            (None, Some(self.compact_lock().await))
-        };
+        let _guard = self.destructive_gate.lock().await;
         let (removed, timeline_removed, timeline_remaining) =
             self.clear_session_in_memory(session_id);
         self.save_now_checked().await?;
@@ -225,7 +201,10 @@ impl TrunkStore {
             return false;
         }
         let mut parts = parts.peekable();
-        if parts.peek().is_some_and(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())) {
+        if parts
+            .peek()
+            .is_some_and(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+        {
             parts.next();
         }
         if parts.peek() == Some(&"precompact") {
@@ -233,8 +212,12 @@ impl TrunkStore {
         }
         match parts.next() {
             None => true,
-            Some(serial) => serial.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == serial)
-                && parts.next().is_none(),
+            Some(serial) => {
+                serial
+                    .parse::<u64>()
+                    .is_ok_and(|n| n > 0 && n.to_string() == serial)
+                    && parts.next().is_none()
+            }
         }
     }
 
@@ -321,10 +304,8 @@ impl TrunkStore {
     }
 
     async fn archive_scoped(&self, session: Option<String>) -> Result<String, String> {
-        // 压缩互斥仍贯穿全程：压缩的 replace_all / 另一次归档不能插入
-        // “捕获快照 → 写归档 → 提交清理”之间，否则归档与清理会指向
-        // 两个不可解释的状态。
-        let _compact_guard = self.compact_lock_scoped(session.as_deref()).await;
+        // 与其他归档、清理互斥，从读快照前一直持有到清理结果落盘。
+        let _guard = self.destructive_gate.lock().await;
         #[cfg(test)]
         let io_hook = self
             .hooks
@@ -408,7 +389,7 @@ impl TrunkStore {
 
         // ── 阶段 2：锁内核对提交凭据，全部一致才清理 ───────────────────
         //
-        // 变化（append / insert / 同数改写 / 时间线就地修改 / 清空 / 压缩）
+        // 变化（append / insert / 同数改写 / 时间线就地修改 / 清空）
         // 一律拒绝清理，并保留刚写出的备份：错误返回，在线历史原样保留。
         let commit_result = {
             let _commit_guard = self.commit_barrier.write();
@@ -510,69 +491,6 @@ impl TrunkStore {
         Ok(archive)
     }
 
-    /// 压缩计划（多会话，2026-09）：**按会话分别**计算该会话前
-    /// `keep_recent` 条之外、将被 Compaction 摘要替换的事件——纯只读，
-    /// 不改动日志。调用方据此先归档、再逐组生成摘要，最后
-    /// [`Self::apply_compaction`] 落地。
-    ///
-    /// 未归因的旧事件单独成组（None 键，与日志同序）。
-    ///
-    /// **原子快照（2026-11 压缩审计）**：日志克隆与历史代次在同一把
-    /// `commit_barrier` 读锁内取得。清空 / 上一次压缩持写锁并推进代次，
-    /// 加载提交也持写锁（并在锁内比对代次）——预览若在"读完日志、还没
-    /// 读代次"之间被它们插进来，得到的计划会自称属于新代次、内容却来自
-    /// 旧日志。读锁保证两者成对，落地再按同一代次 + 前缀指纹校验。
-    ///
-    /// 普通 append 也持读锁，所以预览不阻塞消息写入；`EventLog::log()`
-    /// 自身在日志锁内克隆，是单次一致的快照。
-    pub fn compact_preview(&self, keep_recent: usize) -> Result<CompactPreview, String> {
-        // 只在这段临界区里持读锁：日志快照与代次必须成对，之后的归组 /
-        // 指纹计算不必挡住加载提交（它要同一把锁的写端）。
-        let (events, history_epoch) = {
-            let _commit_guard = self.commit_barrier.read();
-            (self.event_log.log(), self.history_epoch())
-        };
-        if events.len() <= keep_recent + 1 {
-            return Err(format!("历史不足（{} 条事件，无需压缩）", events.len()));
-        }
-        let total_events = events.len();
-        let mut groups = Vec::new();
-        let mut total_replaced = 0usize;
-        for (key, group) in group_events_by_session(&events) {
-            if group.len() <= keep_recent + 1 {
-                continue;
-            }
-            let replaced_count = group.len() - keep_recent;
-            let replaced = group[..replaced_count].to_vec();
-            let tools = replaced
-                .iter()
-                .filter(|e| matches!(e, echo_session::SessionEvent::ToolCall(_)))
-                .count();
-            let users = replaced
-                .iter()
-                .filter(|e| matches!(e, echo_session::SessionEvent::UserMessage(_)))
-                .count();
-            total_replaced += replaced_count;
-            groups.push(CompactGroup {
-                session: key,
-                prefix_digest: echo_session::CompactionPrefix::of(&replaced),
-                history_epoch,
-                replaced,
-                replaced_count,
-                users,
-                tools,
-            });
-        }
-        if total_replaced == 0 {
-            return Err(format!("历史不足（{total_events} 条事件，无需压缩）"));
-        }
-        Ok(CompactPreview {
-            groups,
-            total_replaced,
-            total_events,
-        })
-    }
-
     /// 把序列化数据写入 `archives/{stem}-{ts}[-{suffix}].json`，并按
     /// [`Self::DEFAULT_ARCHIVE_MAX_FILES`] 做保留清理。返回归档文件路径。
     ///
@@ -599,13 +517,17 @@ impl TrunkStore {
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| "无法确定归档文件名".to_string())?;
-        if suffix.is_some_and(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+        if suffix.is_some_and(|s| {
+            s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }) {
             return Err("归档原因不合法".to_string());
         }
         let _guard = Self::archive_io_lock(&archive_dir)
             .map_err(|e| format!("lock archive directory failed: {e}"))?;
-        // 2026-10 上下文审计 🟡 修复：时间戳补毫秒段——秒级精度下同秒两次
-        // 归档（压缩前自动归档 + 手动归档连点）会同名覆盖、静默丢一份。
+        // 时间戳带毫秒段，减少同秒内连续归档的文件名冲突。
         let now = chrono::Utc::now();
         let ts = now.format("%Y%m%d-%H%M%S-%3f");
         let cutoff = format!("{stem}-{}", now.format("%Y%m%d-%H%M%S"));
@@ -647,261 +569,22 @@ impl TrunkStore {
         std::fs::File::open(&archive_dir)
             .and_then(|dir| dir.sync_all())
             .map_err(|error| format!("sync archive directory failed（历史未清理）: {error}"))?;
-        Self::prune_locked(&archive_dir, stem, Self::DEFAULT_ARCHIVE_MAX_FILES, Some(&cutoff));
+        Self::prune_locked(
+            &archive_dir,
+            stem,
+            Self::DEFAULT_ARCHIVE_MAX_FILES,
+            Some(&cutoff),
+        );
         Ok(archive.display().to_string())
     }
 
     /// 归档当前会话文件的**内存快照**到 `archives/{stem}-{ts}-{reason}.json`。
     ///
-    /// 压缩前调用：快照用序列化出的当前态（比直接复制磁盘文件准——磁盘
-    /// 可能落后一次 tick）。未配置持久化路径时返回 Err；压缩默认中止。
+    /// 只写备份，不清理在线历史；未配置持久化路径时返回 Err。
     pub async fn archive_snapshot(&self, reason: &str) -> Result<String, String> {
         let data = self
             .serialize()
             .ok_or_else(|| "会话快照序列化失败（时间线锁被占用）".to_string())?;
         self.write_archive_file(&data, Some(reason))
-    }
-
-    /// 落地压缩：把各组前缀替换为其摘要（Compaction 事件带会话归属与
-    /// 归档路径），投影随之更新并立即持久化。
-    ///
-    /// 切片口径（2026-10 审计 🔴 修复两处读-改-写问题）：
-    /// - 每组替换**预览时算好的前缀长度**（[`CompactionSummary::replaced_count`]），
-    ///   不再按"应用时点 `len - keep_recent`"重算——摘要生成窗口内新到的
-    ///   k 条事件会把旧保留尾最老 k 条挤进被替换前缀而**无摘要**（静默
-    ///   丢档，仅归档可救）；改用预览切片后，窗口期事件全部留在保留尾。
-    /// - 整个读-改-写在 [`echo_session::EventLog::transform`] 的单次取锁内
-    ///   完成——"克隆 → 替换"两步之间并发 append 被整体覆盖丢弃的窗口
-    ///   （含整日志克隆 + 按会话重排，长会话可达数十 ms）随之关闭。
-    ///
-    /// **提交校验（2026-11 压缩审计，PR2）**——全部在
-    /// [`Self::commit_barrier`] 写锁内完成，校验与替换之间没有可插入的
-    /// 窗口：
-    /// - **前缀指纹**：当前组的前 `replaced_count` 条必须与预览摘要携带的
-    /// - **前缀指纹**：当前组的前 `replaced_count` 条必须与预览摘要携带的
-    ///   [`echo_session::CompactionPrefix`] 一致。普通 append 不改前缀
-    ///   （允许）；任何改写前缀的路径（同数替换、历史导入等）都会让指纹
-    ///   变化（拒绝该组）。否则摘要描述的内容与实际被换掉的事件错配。
-    ///   压缩会推进代次，跨越它们的计划一律视为过期。
-    /// - **重复计划**：同一会话在一次落地里出现多条摘要无法判定优先级，
-    ///   整份计划拒绝（日志不动）。
-    /// - **失败组保留**：某个组校验失败只跳过该组（原事件原样保留），
-    ///   其他组照常落地；若所有组都失败则返回 `Err` 且日志不变。成功落地
-    ///   会推进代次，被跳过的组要重试必须**重新预览**（旧摘要已过期）。
-    ///
-    /// `summaries` 按会话键匹配预览分组；缺失的组保持原样（不压缩）。
-    /// `keep_recent` 仅用于结果文案（保留尾实际 ≥ 该值）。
-    pub async fn apply_compaction(
-        &self,
-        keep_recent: usize,
-        summaries: &[CompactionSummary],
-        archive: Option<&str>,
-    ) -> Result<CompactionApplied, String> {
-        self.apply_checked(keep_recent, summaries, archive, false).await
-    }
-
-    async fn apply_checked(
-        &self,
-        keep_recent: usize,
-        summaries: &[CompactionSummary],
-        archive: Option<&str>,
-        guarded: bool,
-    ) -> Result<CompactionApplied, String> {
-        // 与加载提交互斥（2026-11 第二轮补充）：变换 + 代次推进在同一把
-        // `commit_barrier` 写锁内完成。加载提交拿到同一把写锁后会比对
-        // `history_epoch`——加载期间发生的压缩会推进代次，提交随之中止，
-        // 不会把压缩前的旧文件历史装回来（否则刚压缩掉的旧事件会"复活"）。
-        // 写锁只包同步内存操作，`save_now().await` 在锁外。
-        let mut rejected: Vec<String> = Vec::new();
-        let outcome = {
-            let _commit_guard = self.commit_barrier.write();
-            // 重复计划拒绝：必须在任何变更之前判定（同一会话两条摘要，
-            // 谁先谁后都无法自证正确）。
-            let mut seen: std::collections::HashSet<Option<&str>> = Default::default();
-            for prepared in summaries {
-                if !seen.insert(prepared.session.as_deref()) {
-                    return Err(format!(
-                        "压缩计划重复：会话 {} 出现多条摘要，拒绝落地（日志未改动）",
-                        prepared.session.as_deref().unwrap_or("<legacy>")
-                    ));
-                }
-            }
-            let current_epoch = self.history_epoch();
-            let mut matched = vec![false; summaries.len()];
-            let outcome = self.event_log.transform(|events| {
-                let mut new_log: Vec<echo_session::SessionEvent> = Vec::new();
-                let mut total_replaced = 0usize;
-                let mut groups_done = 0usize;
-                for (key, group) in group_events_by_session(events) {
-                    let Some(index) = summaries.iter().position(|s| s.session == key) else {
-                        new_log.extend(group);
-                        continue;
-                    };
-                    matched[index] = true;
-                    let prepared = &summaries[index];
-                    let who = key.as_deref().unwrap_or("<legacy>");
-                    // 只有持串行锁的宿主可用原始凭据；普通 apply 仍严格看全局代次。
-                    let unchanged = guarded
-                        && summaries.len() == 1
-                        && self.active_preview.lock().as_ref().is_some_and(|p| {
-                            Some(p.session.as_str()) == key.as_deref()
-                                && p.epoch == prepared.history_epoch
-                        });
-                    if prepared.history_epoch != current_epoch && !unchanged {
-                        rejected.push(format!(
-                            "{who}: 预览代次 {} ≠ 当前代次 {current_epoch}（期间发生清空或另一次压缩）",
-                            prepared.history_epoch
-                        ));
-                        tracing::warn!(
-                            session = %who,
-                            preview_epoch = prepared.history_epoch,
-                            current_epoch,
-                            "compaction: plan epoch changed since preview; skipping group"
-                        );
-                        new_log.extend(group);
-                        continue;
-                    }
-                    let replace = prepared.replaced_count;
-                    if replace == 0 || replace >= group.len() {
-                        // 组在预览后被外部改动（append-only 下理论不会收缩，
-                        // 但插入/清空可能让切片越界）：保守跳过——宁可不压缩，
-                        // 也不把无摘要内容换出。
-                        rejected.push(format!(
-                            "{who}: 预览切片 {replace} 条 ≥ 当前组 {} 条（组已收缩或计划过期）",
-                            group.len()
-                        ));
-                        tracing::warn!(
-                            session = %who,
-                            preview_replaced = replace,
-                            group_len = group.len(),
-                            "compaction: group changed since preview; skipping group"
-                        );
-                        new_log.extend(group);
-                        continue;
-                    }
-                    // 前缀校验：当前前 N 条必须**逐字节**等于预览时那 N 条
-                    // （SHA-256 指纹）。append 不影响；插入到前缀中间会变。
-                    let actual_prefix = echo_session::CompactionPrefix::of(&group[..replace]);
-                    if actual_prefix != prepared.expected_prefix {
-                        rejected.push(format!(
-                            "{who}: 被替换前缀已变化（预览 {}，当前 {}）",
-                            prepared.expected_prefix, actual_prefix
-                        ));
-                        tracing::warn!(
-                            session = %who,
-                            preview = %prepared.expected_prefix,
-                            current = %actual_prefix,
-                            preview_replaced = replace,
-                            group_len = group.len(),
-                            "compaction: prefix changed since preview; skipping group"
-                        );
-                        new_log.extend(group);
-                        continue;
-                    }
-                    new_log.push(echo_session::SessionEvent::Compaction(
-                        echo_session::CompactionEvent {
-                            replaced_count: replace,
-                            summary: prepared.summary.clone(),
-                            archive: archive.map(str::to_string),
-                            session: key.clone(),
-                        },
-                    ));
-                    new_log.extend(group[replace..].iter().cloned());
-                    total_replaced += replace;
-                    groups_done += 1;
-                }
-                if total_replaced == 0 {
-                    return None;
-                }
-                Some((new_log, (total_replaced, groups_done)))
-            });
-            if outcome.is_some() {
-                self.bump_history_epoch(None);
-                self.mark_dirty();
-                // 全量日志快照与投影安装必须同属写屏障，否则另一会话清空后
-                // 旧投影可能被重新装回，也可能覆盖并发追加后的新投影。
-                self.reproject_all();
-            }
-            // 摘要指向的组已不在日志里（会话被清空/删除）：同样是过期计划。
-            for (index, prepared) in summaries.iter().enumerate() {
-                if !matched[index] {
-                    rejected.push(format!(
-                        "{}: 预览组已不在日志中",
-                        prepared.session.as_deref().unwrap_or("<legacy>")
-                    ));
-                }
-            }
-            outcome
-        };
-        let Some((total_replaced, groups_done)) = outcome else {
-            if !rejected.is_empty() {
-                return Err(format!(
-                    "压缩计划已过期，未改动日志：{}",
-                    rejected.join("；")
-                ));
-            }
-            return Err(format!(
-                "历史不足（{} 条事件，无需压缩）",
-                self.event_log.len()
-            ));
-        };
-        if !rejected.is_empty() {
-            tracing::warn!(
-                skipped = rejected.len(),
-                reasons = %rejected.join("；"),
-                "compaction: some groups rejected by prefix/epoch validation; others applied"
-            );
-        }
-        // **不往显示时间线推"历史已压缩"回执**（2026-11）。
-        //
-        // 旧行为把一条全局系统行 push 进时间线，于是它夹在对话中间（而且带
-        // 的是完整归档路径）。压缩本来就以**每条会话自己的** `Compaction`
-        // 事件留在事件日志里——`display_history_for_session` 会为它派生一行
-        // 「上下文已压缩 · 替换 N 条事件（原件已归档，可查看压缩前的历史）」，
-        // 位置正确、归属正确、还带归档名。回执是重复信息，且只该进进度流
-        // （`CompactionProgress`，见 `commands.rs`）。
-        //
-        // `total_replaced` / `groups_done` 仍作为返回值给调用方写进度事件。
-        self.save_now_checked().await.map_err(|error| {
-            format!("压缩已在内存提交，但尚未落盘（未回滚内存，待重试保存）：{error}")
-        })?;
-        Ok(CompactionApplied {
-            total_replaced,
-            groups: groups_done,
-            kept: keep_recent,
-        })
-    }
-
-    // ── Event-sourced session log (Phase 3) ────────────────────────────────
-}
-
-impl CompactGuard<'_> {
-    /// 仅可靠归档完成后才让出阶段锁。全量压缩始终独占。
-    pub async fn archive_before_summary(&self) -> Result<String, String> {
-        let mut phase = self.phase.lock().await;
-        if phase.is_none() {
-            return Err("压缩归档已完成".into());
-        }
-        let path = self.store.archive_snapshot("precompact").await?;
-        if self.store.active_preview.lock().is_some() {
-            phase.take();
-        }
-        Ok(path)
-    }
-
-    /// 等在途清理保存完毕；重新独占直到自身保存完成。
-    pub async fn apply(
-        &self,
-        keep_recent: usize,
-        summaries: &[CompactionSummary],
-        archive: Option<&str>,
-    ) -> Result<CompactionApplied, String> {
-        let mut phase = self.phase.lock().await;
-        if phase.is_none() {
-            *phase = Some(self.store.compact_phase.lock().await);
-        }
-        self.store
-            .apply_checked(keep_recent, summaries, archive, true)
-            .await
     }
 }

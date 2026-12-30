@@ -7,7 +7,7 @@
 //! | 宿主提供 | 唯一性来源 |
 //! |---|---|
 //! | [`resolve_trunk`](SessionCommandHost::resolve_trunk) | 人格注册表在 `AgentManager`；模块不认识它 |
-//! | [`compact`](SessionCommandHost::compact) | 压缩策略在 `agent-module-loop`、provider 在 `Agent.model`——模块不能依赖模块 |
+//! | [`trim_context`](SessionCommandHost::trim_context) | 工具原文能否取回取决于目标人格的有效工具表 |
 //! | [`emit_context_snapshot`](SessionCommandHost::emit_context_snapshot) | 快照要算 token 预算与上下文块 |
 //! | [`forget_session_provider`](SessionCommandHost::forget_session_provider) | 会话级 API 覆盖表在 `Agent.model` |
 //! | [`quiesce_session`](SessionCommandHost::quiesce_session) | 在途 turn 登记表与每会话 `turn_queue` 在宿主 |
@@ -178,8 +178,7 @@ impl SessionCommandHost for AgentSessionCommandHost {
     ///   的窗口：尚未登记，取消看不到；它可能在本方法返回后拿到**同一把**
     ///   闸门（阻塞等待），也可能在无 Session 身份时用新闸门开跑；
     /// - 不经过 `turn_queue` 的写者：`record_control_reply` /
-    ///   `record_assistant_reply` 只取 `turn_lock`，模块压缩（PR2 用
-    ///   epoch/前缀校验而非闸门）、后台周期保存，以及平台取消回执；
+    ///   `record_assistant_reply` 只取 `turn_lock`，另有后台周期保存和平台取消回执；
     /// - 同一 session id 跑在**另一代/另一个** Agent 实例上的 turn（各自
     ///   一把闸门；本方法只清目标 agent 的登记表）；
     /// - 旧 turn 内部自行 spawn、已脱离本轮 future 的后台任务（取消只能
@@ -230,19 +229,30 @@ impl SessionCommandHost for AgentSessionCommandHost {
         })
     }
 
-    fn compact<'a>(
+    fn trim_context<'a>(
         &'a self,
         team_id: Option<String>,
         session_id: &'a str,
-        keep_recent: usize,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
     {
         // 在创建 future 前绑定一次；等待/执行期间不再查注册表。
         let target = self.resolve_agent(team_id.as_deref());
         Box::pin(async move {
-            target?
-                .compact_session_history(session_id, keep_recent)
-                .await
+            let agent = target?;
+            let enabled = agent.model.config.read().await.context.tool_result_folding;
+            let folding = enabled
+                && agent
+                    .tools
+                    .definitions()
+                    .await
+                    .iter()
+                    .any(|tool| tool.name == "read_tool_result");
+            let (before, after) = agent.trunk.trim_context(session_id, folding)?;
+            Ok(if before == after {
+                format!("当前工作上下文无需精简（约 {after} tokens），历史未改动")
+            } else {
+                format!("已精简工作上下文：约 {before} → {after} tokens。下轮使用，历史未改动")
+            })
         })
     }
 
