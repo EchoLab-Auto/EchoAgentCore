@@ -14,9 +14,21 @@
 //! - **没有的行**：追加一条 `kind = "stdio"` 的新行；
 //! - 删行：按 id 找到并从 `[[module]]` 数组里摘掉。
 
+use std::fs;
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use toml_edit::{value, ArrayOfTables, DocumentMut, Item, Table};
+
+fn set_string(table: &mut Table, key: &str, text: &str) {
+    let mut updated = toml_edit::Value::from(text);
+    if let Some(old) = table.get(key).and_then(Item::as_value) {
+        *updated.decor_mut() = old.decor().clone();
+    }
+    table[key] = Item::Value(updated);
+}
 
 /// `modules.toml` 里一条 `[[module]]` 的关键字段（调试 / 判断用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +81,13 @@ pub fn find_row(path: &Path, id: &str) -> Result<Option<ModuleRowInfo>, String> 
 ///
 /// 已有行只改 `command`（与空 `name`）；没有则追加 `kind = "stdio"` 的新行。
 pub fn upsert_row(path: &Path, id: &str, name: &str, command: &str) -> Result<(), String> {
-    let existed = path.exists();
-    let mut doc = match load_doc(path)? {
-        Some(doc) => doc,
-        None => DocumentMut::new(),
-    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 {} 失败：{e}", parent.display()))?;
+    }
+    let _lock = lock_writer(path).map_err(|e| format!("锁定 {} 失败：{e}", path.display()))?;
+    let loaded = load_doc(path)?;
+    let existed = loaded.is_some();
+    let mut doc = loaded.unwrap_or_default();
     {
         let table = doc
             .as_table_mut()
@@ -95,14 +109,14 @@ pub fn upsert_row(path: &Path, id: &str, name: &str, command: &str) -> Result<()
                     path.display()
                 ));
             };
-            existing["command"] = value(command);
+            set_string(existing, "command", command);
             let name_is_empty = existing
                 .get("name")
                 .and_then(Item::as_str)
                 .map(|text| text.trim().is_empty())
                 .unwrap_or(true);
             if name_is_empty && !name.trim().is_empty() {
-                existing["name"] = value(name);
+                set_string(existing, "name", name);
             }
         } else {
             let mut row = Table::new();
@@ -121,6 +135,11 @@ pub fn upsert_row(path: &Path, id: &str, name: &str, command: &str) -> Result<()
 
 /// 从 `modules.toml` 删掉指定 id 的 `[[module]]` 行；返回是否删到了。
 pub fn remove_row(path: &Path, id: &str) -> Result<bool, String> {
+    let _lock = match lock_writer(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("锁定 {} 失败：{e}", path.display())),
+    };
     let Some(mut doc) = load_doc(path)? else {
         return Ok(false);
     };
@@ -178,21 +197,83 @@ fn write_doc(path: &Path, doc: &DocumentMut, new_file: bool) -> Result<(), Strin
              {text}"
         );
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("创建 {} 失败：{error}", parent.display()))?;
+    publish(path, &text)
+}
+
+fn publish(path: &Path, text: &str) -> Result<(), String> {
+    // 检查最终文本（含新文件头），不把解析后的值重新序列化。
+    text.parse::<DocumentMut>()
+        .map_err(|e| format!("无法读回生成的 {}：{e}", path.display()))?;
+    toml::from_str::<toml::Table>(text)
+        .map_err(|e| format!("生成的 {} 不是有效配置：{e}", path.display()))?;
+    replace(path, text.as_bytes()).map_err(|e| format!("替换 {} 失败：{e}", path.display()))
+}
+
+fn sibling(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn private_options(_mode: u32) -> fs::OpenOptions {
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    options.mode(_mode);
+    options
+}
+
+// 与 echo-config 共用永久的 <完整文件名>.lock；不能锁 rename 后会换掉的原文件。
+fn lock_writer(path: &Path) -> io::Result<fs::File> {
+    let lock = sibling(path, ".lock");
+    let file = match private_options(0o600).create_new(true).open(&lock) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&lock)?.is_file() {
+                return Err(io::Error::other("锁路径不是普通文件"));
+            }
+            private_options(0o600).open(lock)?
+        }
+        result => result?,
+    };
+    file.lock()?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(io::Error::other("配置不是普通文件")),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
-    let temporary = path.with_file_name(format!(
-        "{}.tmp-{}",
-        path.file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "modules.toml".to_string()),
-        std::process::id()
-    ));
-    std::fs::write(&temporary, text)
-        .map_err(|error| format!("写 {} 失败：{error}", temporary.display()))?;
-    std::fs::rename(&temporary, path)
-        .map_err(|error| format!("替换 {} 失败：{error}", path.display()))
+    Ok(file)
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    #[cfg(unix)]
+    let mode = match fs::symlink_metadata(path) {
+        Ok(meta) => meta.permissions().mode() & 0o600,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0o600,
+        Err(e) => return Err(e),
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    for _ in 0..64 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = sibling(path, &format!(".tmp.{}.{seq}", std::process::id()));
+        let mut file = match private_options(mode).create_new(true).open(&tmp) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return result;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "临时文件名耗尽",
+    ))
 }
 
 #[cfg(test)]
@@ -263,5 +344,96 @@ mod tests {
             "最后一行删掉后不应留空表：{text}"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_registration_and_removal_keep_all_changes() {
+        const N: usize = 6;
+        let path = temp_file("concurrent");
+        upsert_row(&path, "keep", "", "/keep").unwrap();
+        for i in 0..N {
+            upsert_row(&path, &format!("old-{i}"), "", "/old").unwrap();
+        }
+        let start = std::sync::Barrier::new(2 * N);
+        std::thread::scope(|scope| {
+            let (path, start) = (&path, &start);
+            for i in 0..N {
+                scope.spawn(move || {
+                    start.wait();
+                    upsert_row(path, &format!("new-{i}"), "", "/new").unwrap();
+                });
+                scope.spawn(move || {
+                    start.wait();
+                    assert!(remove_row(path, &format!("old-{i}")).unwrap());
+                });
+            }
+        });
+        let doc = load_doc(&path).unwrap().unwrap();
+        assert_eq!(doc["module"].as_array_of_tables().unwrap().len(), N + 1);
+        assert!(find_row(&path, "keep").unwrap().is_some());
+        for i in 0..N {
+            assert!(find_row(&path, &format!("new-{i}")).unwrap().is_some());
+            assert!(find_row(&path, &format!("old-{i}")).unwrap().is_none());
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn invalid_generated_text_never_replaces_valid_original() {
+        let path = temp_file("invalid-output");
+        let original = "# 保留原件\n[[module]]\nid = 'keep'\n";
+        fs::write(&path, original).unwrap();
+        assert!(publish(&path, "[[module]]\nid = \"unfinished").is_err());
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn edits_preserve_inline_comments_spacing_and_nested_config() {
+        let path = temp_file("decor");
+        let original = concat!(
+            "# 手写配置\n[[module]]\nid = 'keep'\n",
+            "name    =  \"\"   # 显示名\ncommand=  \"/old\"  # 入口\n",
+            "enabled = false\n\n[module.config]\nports = [ 1,  2 ] # 保留\n",
+            "\n[[module]]\nid = 'other'\nname='原名'\ncommand='/other'\n",
+        );
+        fs::write(&path, original).unwrap();
+        upsert_row(&path, "keep", "显示", "/new").unwrap();
+        let expected = original.replace("\"\"", "\"显示\"").replace("/old", "/new");
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        upsert_row(&path, "extra", "", "/extra").unwrap();
+        assert!(remove_row(&path, "extra").unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn replacement_leaves_open_reader_on_previous_version() {
+        use std::io::Read;
+        let path = temp_file("replace");
+        let original = "[[module]]\nid = 'keep'\ncommand = \"/old\"\n";
+        fs::write(&path, original).unwrap();
+        let mut reader = fs::File::open(&path).unwrap();
+        upsert_row(&path, "keep", "", "/new").unwrap();
+        let mut previous = String::new();
+        reader.read_to_string(&mut previous).unwrap();
+        assert_eq!(previous, original);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original.replace("/old", "/new")
+        );
+        drop(reader);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn failed_rename_cleans_staging_file() {
+        let path = temp_file("rename-failure");
+        fs::create_dir(&path).unwrap();
+        assert!(replace(&path, b"# candidate\n").is_err());
+        assert!(path.is_dir());
+        let dir = path.parent().unwrap();
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
