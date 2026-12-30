@@ -1179,14 +1179,18 @@ pub async fn start_update_in(host: &dyn SelfUpdateHost, scope: ServiceScope) {
             return;
         }
     };
-    start_update_with_unit(host, scope, &unit, &Systemctl::new()).await
+    // 各命令可来自不同处理器；共享门闩只保护进程内的检查、入队和回执。
+    // 入队后仍由 systemd 管理 oneshot，跨进程也以 manager 的状态为准。
+    static START_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    start_update_with_unit(host, scope, &unit, &Systemctl::new(), &START_GATE).await
 }
 
 /// 旧单元名 + 可注入 systemctl（保留给既有测试；生产走
 /// [`start_update_in`] 的部署解析）。
 #[cfg(test)]
 async fn start_update_with(host: &dyn SelfUpdateHost, scope: ServiceScope, systemctl: &Systemctl) {
-    start_update_with_unit(host, scope, UPDATE_UNIT, systemctl).await
+    let gate = tokio::sync::Mutex::new(());
+    start_update_with_unit(host, scope, UPDATE_UNIT, systemctl, &gate).await
 }
 
 /// 触发流程本体（单元名与 systemctl 都可注入）。
@@ -1195,7 +1199,16 @@ async fn start_update_with_unit(
     scope: ServiceScope,
     unit: &str,
     systemctl: &Systemctl,
+    gate: &tokio::sync::Mutex<()>,
 ) {
+    // 不排队等待：上一请求返回时 manager 可能还没进入 activating。
+    let Ok(_guard) = gate.try_lock() else {
+        host.emit(error_event(format!(
+            "自更新触发已在进行中（{unit}）——未重复启动"
+        )));
+        return;
+    };
+
     // 防重入：oneshot 在跑时 ActiveState=activating——必须用 show 读裸值，
     // `is-active --quiet` 会把 activating 与 inactive 一起归成"非 0"。
     let active_state = match systemctl.run(scope, &active_state_args(unit)).await {
@@ -1677,6 +1690,64 @@ mod tests {
         )
     }
 
+    // 部署工具是独立 workspace；只读源码做漂移哨兵，不链接或运行部署工具。
+    #[test]
+    fn transaction_contract_matches_echo_deploy() {
+        let source = include_str!("../../../../tools/echo-deploy/src/transaction.rs");
+        let compact: String = source.split_whitespace().collect();
+        assert!(compact.contains("pubconstTRANSACTION_SCHEMA_VERSION:u32=1;"));
+        assert!(compact.contains(r#"#[serde(rename_all="snake_case")]pubenumPhase{"#));
+        let variants = source.split_once("pub enum Phase {").unwrap().1;
+        let variants = variants.split_once('}').unwrap().0;
+        let names: Vec<_> = variants
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .map(|line| line.trim_end_matches(','))
+            .collect();
+        assert_eq!(names.len(), TRANSACTION_PHASES.len());
+        let validation = compact.split_once("matchself.phase{").unwrap().1;
+        let validation = validation.split_once("}Ok(())").unwrap().0;
+        let error = r#"{"code":"interrupted","message":"x","step":null}"#;
+        for phase in TRANSACTION_PHASES {
+            let variant: String = phase
+                .split('_')
+                .map(|part| part[..1].to_ascii_uppercase() + &part[1..])
+                .collect();
+            assert!(names.contains(&variant.as_str()), "{phase}");
+            let (_, arm) = validation.split_once(&format!("Phase::{variant}")).unwrap();
+            let (_, check) = arm.split_once("=>").unwrap();
+            let check = check.strip_prefix("ensure!(self.error.").unwrap();
+            let required = match check.split_once(',').unwrap().0 {
+                "is_some()" => true,
+                "is_none()" => false,
+                other => panic!("unexpected validation for {phase}: {other}"),
+            };
+            for (value, present) in [("null", false), (error, true)] {
+                let doc = transaction_doc(phase, value, "rel-2", "null");
+                let result = parse_transaction(&doc);
+                if present != required {
+                    assert!(matches!(
+                        result,
+                        Err(TransactionParseError::ErrorPhaseMismatch(_))
+                    ));
+                    continue;
+                }
+                let expected = match phase {
+                    "committed" => "updated",
+                    "rolled_back" => "rolled_back",
+                    "recovery_required" => "failed",
+                    _ => "running",
+                };
+                assert!(matches!(
+                    transaction_status_event(result.unwrap()),
+                    BackendEvent::SelfUpdateStatus { state, phase: Some(actual), .. }
+                        if actual == phase && state == expected
+                ));
+            }
+        }
+    }
+
     #[test]
     fn transaction_phase_maps_to_running_state_and_release() {
         let fields =
@@ -2109,6 +2180,57 @@ mod tests {
         std::fs::read_to_string(log).unwrap_or_default()
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_triggers_only_queue_once_and_failure_allows_retry() {
+        let dir = TempDir::new("concurrent");
+        let log = dir.join("calls");
+        let script = fake_systemctl(
+            &dir,
+            r#"cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$1" >> calls
+case "$1" in
+  show) if [ ! -f retry ]; then touch retry; exit 1; fi
+        while [ ! -f release ]; do sleep 0.01; done
+        echo inactive ;;
+  start) exit 0 ;;
+  *) exit 64 ;;
+esac"#,
+        );
+        let ctl = test_systemctl(script.clone(), Duration::from_secs(3));
+        let other = test_systemctl(script, Duration::from_secs(3));
+        let gate = tokio::sync::Mutex::new(());
+        let scope = ServiceScope::System;
+        let failed = FakeHost::default();
+        start_update_with_unit(&failed, scope, UPDATE_UNIT, &ctl, &gate).await;
+        assert!(matches!(
+            failed.events.lock().unwrap().as_slice(),
+            [BackendEvent::Error { .. }]
+        ));
+
+        let first = FakeHost::default();
+        let second = FakeHost::default();
+        // 首个 future 先轮询，假 show 在第二个请求结束前不会返回。
+        tokio::join!(biased;
+            start_update_with_unit(&first, scope, UPDATE_UNIT, &ctl, &gate),
+            async {
+                start_update_with_unit(&second, scope, UPDATE_UNIT, &other, &gate).await;
+                std::fs::write(dir.join("release"), "").unwrap();
+            }
+        );
+        assert_eq!(calls(&log), "show\nshow\nstart\n");
+        assert!(matches!(
+            second.events.lock().unwrap().as_slice(),
+            [BackendEvent::Error { message, .. }] if message.contains("已在进行中")
+        ));
+        assert!(matches!(
+            first.events.lock().unwrap().as_slice(),
+            [BackendEvent::SelfUpdateStatus { state, phase, .. }]
+                if state == "running" && phase.as_deref() == Some("initializing")
+        ));
+        assert!(gate.try_lock().is_ok());
+    }
+
     /// 正常路径：show=inactive → start --no-block；回执是"已排队"。
     #[cfg(unix)]
     #[tokio::test]
@@ -2371,6 +2493,7 @@ esac"#,
             ServiceScope::System,
             "echo-agent-demo-update.service",
             &test_systemctl(script, Duration::from_secs(2)),
+            &tokio::sync::Mutex::new(()),
         )
         .await;
 
