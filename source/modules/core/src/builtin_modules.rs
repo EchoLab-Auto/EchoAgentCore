@@ -304,33 +304,75 @@ pub(crate) fn instance_module(version: &str, platform: &str) -> Arc<dyn Module> 
     ))
 }
 
-/// 外部模块条目（`modules.toml` 的非 builtin 行）的**名单壳**。
-///
-/// 子进程由 supervisor 拉起，这里的 mount 是**名义挂载**——它让条目出现在面板
-/// 的模块清单里（此前用户装的模块在清单里根本看不到）。禁用要重启 Core 生效，
-/// 重启按钮对这类条目回「请重启 Core」。
-pub(crate) fn external_module(version: &str, entry: &ExternalEntry) -> Arc<dyn Module> {
+/// 仅为权限门控保留不可执行的登记；身份与状态由运行视图提供。
+pub(crate) fn external_module(entry: &echo_module_host::Definition) -> Arc<dyn Module> {
+    let runtime = if entry.kind == "dylib" {
+        ModuleRuntime::InProcess
+    } else {
+        ModuleRuntime::Subprocess
+    };
     Arc::new(BuiltinModule::new(
-        // `builtin = false`：来源维度上它不是编译进本二进制的。
         ModuleManifest::builtin(
             &entry.id,
             &entry.name,
-            version,
+            "",
             "tool",
-            format!("外部模块（modules.toml，{}）", entry.kind),
+            format!("外部模块（{}）", entry.kind),
         )
-        .with_runtime(ModuleRuntime::Subprocess)
+        .with_runtime(runtime)
         .with_builtin_flag(false)
         .with_tag(crate::module_tag::OUTSIDE),
         |_ctx| Ok(vec![]),
     ))
 }
 
-/// 一个外部模块条目（`modules.toml` 的 `kind != "builtin"` 行）。
-pub(crate) struct ExternalEntry {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
+/// 只在此处增删外置模块门控，报告失败给目标安装任务；不伪造运行态。
+pub(crate) fn sync_external_gates(
+    host: &agent_module_host::ModuleHost,
+    known: &mut std::collections::HashSet<String>,
+    entries: &[echo_module_host::Definition],
+) -> std::collections::BTreeMap<String, String> {
+    let mut errors = std::collections::BTreeMap::new();
+    let wanted = crate::modules_runtime::external_replaced_ids(entries);
+    for id in known.difference(&wanted).cloned().collect::<Vec<_>>() {
+        if let Err(e) = host.registry.unmount(&id) {
+            errors.insert(id, e.to_string());
+            continue;
+        }
+        if !host.registry.unregister(&id) && host.registry.module(&id).is_some() {
+            errors.insert(id, "卸载门控失败".into());
+            continue;
+        }
+        known.remove(&id);
+    }
+    for entry in entries.iter().filter(|e| e.enabled_external()) {
+        if known.contains(&entry.id) {
+            continue;
+        }
+        match host.register_and_mount(external_module(entry)) {
+            Ok(()) => {
+                known.insert(entry.id.clone());
+            }
+            Err(e) => {
+                errors.insert(entry.id.clone(), e);
+            }
+        }
+    }
+    errors
+}
+
+#[cfg(test)]
+fn external_test_entry(id: &str, name: &str, kind: &str) -> echo_module_host::Definition {
+    echo_module_host::Definition {
+        id: id.into(),
+        name: name.into(),
+        kind: kind.into(),
+        enabled: true,
+        command: String::new(),
+        args: vec![],
+        env_keys: vec![],
+        error: None,
+    }
 }
 
 /// 压入一个**只有身份**的内置模块（tool / hook 实现在宿主侧，见该模块文档）。
@@ -521,14 +563,9 @@ mod catalog_shape_tests {
         let workspace = agent_module_workspace::MODULE_ID;
         let panel = agent_module_panel::MODULE_ID;
         let outside = "example.outside";
-        catalog.push(external_module(
-            version,
-            &ExternalEntry {
-                id: outside.into(),
-                name: "outside".into(),
-                kind: "stdio".into(),
-            },
-        ));
+        catalog.push(external_module(&external_test_entry(
+            outside, "outside", "stdio",
+        )));
         let baseline = baseline_entries(&catalog);
         assert_eq!(baseline.len(), agent_module_host::BUILTIN_MODULE_IDS.len());
         assert!(baseline.iter().all(|(id, _)| is_builtin(id)));
@@ -930,10 +967,7 @@ mod tests {
                 skill.metadata.name, expected_name,
                 "`{owner}` 的技能名与兜底名不一致"
             );
-            assert!(
-                !skill.instructions.is_empty(),
-                "`{owner}` 的技能正文为空"
-            );
+            assert!(!skill.instructions.is_empty(), "`{owner}` 的技能正文为空");
             assert!(
                 !skill.instructions.starts_with("---"),
                 "`{owner}` 的技能 frontmatter 没被剥掉，会原样进提示词"
@@ -1041,14 +1075,13 @@ mod tests {
     /// 子进程壳（外部条目 / 平台实例）标 `outside`——它们的实现不在本进程里。
     #[test]
     fn subprocess_shells_are_tagged_outside() {
-        let external = external_module(
-            "0",
-            &ExternalEntry {
-                id: "ext.demo".into(),
-                name: "demo".into(),
-                kind: "stdio".into(),
-            },
+        let external = external_module(&external_test_entry("ext.demo", "demo", "stdio"));
+        let lib = external_module(&external_test_entry("ext.lib", "lib", "dylib"));
+        assert_eq!(
+            lib.manifest().runtime,
+            echo_module::ModuleRuntime::InProcess
         );
+        assert!(!lib.manifest().builtin);
         assert_eq!(external.manifest().tag, crate::module_tag::OUTSIDE);
 
         let instance = instance_module("0", "qq");

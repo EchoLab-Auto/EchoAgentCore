@@ -714,6 +714,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn builtin_never_inherits_a_stale_install_record() {
+        let modules = crate::modules::ModuleHost::new();
+        let manifest = echo_module::ModuleManifest::builtin("same.id", "内置", "1", "tool", "");
+        modules
+            .register_and_mount(Arc::new(echo_module::BuiltinModule::new(manifest, |_| Ok(vec![]))))
+            .unwrap();
+        modules.set_install_info([(
+            "same.id",
+            agent_module_management::protocol::ModuleInstallInfo {
+                kind: "git".into(),
+                ..Default::default()
+            },
+        )]);
+        let list = modules.modules_list();
+        assert!(list[0].builtin && list[0].install.is_none());
+    }
+
     /// 面板安装信息经 `set_install_info` 投影到 `ModuleInfo.install`。
     #[tokio::test]
     async fn modules_list_carries_panel_install_info() {
@@ -726,7 +744,9 @@ mod tests {
                     "0.0.0",
                     "tool",
                     "只用来验证清单投影",
-                ),
+                )
+                .with_runtime(echo_module::ModuleRuntime::Subprocess)
+                .with_builtin_flag(false),
                 |_ctx| Ok(vec![]),
             )))
             .expect("register + mount");
@@ -746,6 +766,8 @@ mod tests {
         let Some(BackendEvent::ModulesList { modules }) = events.first() else {
             panic!("期望 ModulesList，得到 {events:?}");
         };
+        assert!(!modules[0].builtin);
+        assert_eq!(modules[0].runtime, "subprocess");
         let install = modules[0].install.as_ref().expect("install 字段应有值");
         assert_eq!(install.kind, "git");
         assert_eq!(

@@ -21,11 +21,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::archive::create_tar_gz;
+use fabric_package::manifest::validate_segment;
+use fabric_package::pack::{pack_files_with, PackInput};
+
 use crate::manifest::{
-    validate_module_id, PackageManifest, PackagePanelUi, PackageTarget, PACKAGE_SCHEMA,
+    validate_module_id, validate_platform, validate_version, PackageManifest, PackagePanelUi,
 };
-use crate::store::sha256_file;
 
 /// 打包选项。
 #[derive(Debug, Clone)]
@@ -83,6 +84,10 @@ pub fn pack_crate(options: &PackOptions) -> Result<PackOutput, String> {
     let workspace_root = find_workspace_root(crate_dir);
     let version = resolve_version(package, &workspace_root)?;
     let bin_name = bin_name_of(&crate_manifest, &package_name);
+    validate_platform(&options.os, &options.arch)?;
+    validate_version(&version)?;
+    validate_segment(&package_name, "package.name")?;
+    validate_segment(&bin_name, "bin.name")?;
 
     if options.build {
         cargo_build_release(&workspace_root, &package_name)?;
@@ -95,68 +100,32 @@ pub fn pack_crate(options: &PackOptions) -> Result<PackOutput, String> {
         ));
     }
 
-    let platform = format!("{}-{}", options.os, options.arch);
-    let dir_name = format!("{}-{}-{}", manifest.id, version, platform);
-    std::fs::create_dir_all(&options.out_dir)
-        .map_err(|error| format!("创建 {} 失败：{error}", options.out_dir.display()))?;
-    let package_dir = options.out_dir.join(&dir_name);
-    if package_dir.exists() {
-        std::fs::remove_dir_all(&package_dir)
-            .map_err(|error| format!("清理旧包目录 {} 失败：{error}", package_dir.display()))?;
-    }
-
-    let bin_rel = format!("bin/{platform}/{bin_name}");
-    let bin_dst = package_dir.join(&bin_rel);
-    if let Some(parent) = bin_dst.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("创建 {} 失败：{error}", parent.display()))?;
-    }
-    std::fs::copy(&built_bin, &bin_dst)
-        .map_err(|error| format!("拷贝 {} 失败：{error}", built_bin.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&bin_dst, std::fs::Permissions::from_mode(0o755));
-    }
-    let sha256 = sha256_file(&bin_dst)?;
-
-    let panel_ui = match find_panel_ui_dist(crate_dir) {
-        Some(dist) => {
-            let bundle_dst = package_dir.join("panel-ui").join("index.js");
-            if let Some(parent) = bundle_dst.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|error| format!("创建 {} 失败：{error}", parent.display()))?;
-            }
-            std::fs::copy(&dist, &bundle_dst)
-                .map_err(|error| format!("拷贝 {} 失败：{error}", dist.display()))?;
-            Some(PackagePanelUi {
-                bundle: "panel-ui/index.js".to_string(),
-                sdk_version: "1".to_string(),
-            })
-        }
-        None => None,
-    };
-
-    manifest.schema = PACKAGE_SCHEMA;
+    let dist = find_panel_ui_dist(crate_dir);
+    let assets: Vec<_> = dist
+        .as_deref()
+        .map(|path| (path, "panel-ui/index.js"))
+        .into_iter()
+        .collect();
+    let panel_ui = dist.as_ref().map(|_| PackagePanelUi {
+        bundle: "panel-ui/index.js".into(),
+        sdk_version: "1".into(),
+    });
     manifest.version = version;
-    manifest.targets = vec![PackageTarget {
-        os: options.os.clone(),
-        arch: options.arch.clone(),
-        entry: bin_rel,
-        sha256,
-    }];
-    manifest.panel_ui = panel_ui;
-    manifest.validate_package()?;
-    std::fs::write(package_dir.join("module.toml"), manifest.to_toml()?)
-        .map_err(|error| format!("写包清单失败：{error}"))?;
-
-    let archive_path = options.out_dir.join(format!("{dir_name}.tar.gz"));
-    create_tar_gz(&package_dir, &dir_name, &archive_path)?;
-
+    let output = pack_files_with(
+        PackInput {
+            manifest: manifest.into_common(),
+            binary: &built_bin,
+            os: &options.os,
+            arch: &options.arch,
+            assets: &assets,
+        },
+        &options.out_dir,
+        |common| PackageManifest::with_panel(common.clone(), panel_ui.clone()).to_toml(),
+    )?;
     Ok(PackOutput {
-        manifest,
-        package_dir,
-        archive_path,
+        manifest: PackageManifest::with_panel(output.manifest, panel_ui),
+        package_dir: output.package_dir,
+        archive_path: output.archive_path,
     })
 }
 

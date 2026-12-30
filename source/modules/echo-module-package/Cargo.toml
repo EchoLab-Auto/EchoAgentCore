@@ -1,6 +1,6 @@
 [package]
 name = "echo-module-package"
-description = "外部模块的包格式（module.toml 包清单 + tar.gz 分发）与安装存储"
+description = "模块包的构建、面板扩展与本机安装适配"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,13 +18,9 @@ name = "echo-module-pack"
 path = "src/bin/echo-module-pack.rs"
 
 [dependencies]
+fabric-package.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
-sha2.workspace = true
-hex.workspace = true
-flate2.workspace = true
-tar.workspace = true
-walkdir.workspace = true
 clap.workspace = true

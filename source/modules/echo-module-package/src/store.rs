@@ -1,4 +1,4 @@
-//! 安装存储：`<data>/echo-agent-core/module-store/<id>/<version>/`。
+//! 安装存储：`<data>/echo-agent-core/module-store/<id>/` 下的不可变代次。
 //!
 //! ## 为什么单独一个目录，不放进 `echo-agent-core/modules/`
 //!
@@ -14,21 +14,23 @@
 //! module-store/
 //!   <id>/
 //!     install.json        # InstallRecord：版本 / 来源 / 入口 / sha256
-//!     <version>/          # 解包出的包内容（module.toml + bin/ + panel-ui/）
+//!     .pkg-sha256-<目录摘要>/   # 完整包内容（清单、入口、面板扩展等）
+//!     <version>/              # 兼容旧安装，确认新入口生效后再清理
 //! ```
 //!
-//! ## 安装 = 校验 → 拷贝到暂存目录 → 原子改名
-//!
-//! 任何一步失败都不留半截版本目录：先拷到 `<id>/.staging-*`，成功后再 rename
-//! 到 `<id>/<version>`。同版本重装时先删旧目录再改名。
+//! 由 Fabric 校验、暂存和发布。写入 install.json 不等于重载生效；
+//! 只有宿主确认重载与配置、记录一致，才能调用 [`ModuleStore::prune_versions`]。
 
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use fabric_package::store::sha256_file;
+use fabric_package::store::{is_generation_name, VerifiedPackage};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::manifest::{host_arch, host_os, PackageManifest};
+use crate::manifest::{validate_module_id, validate_version, PackageManifest};
 
 /// 安装来源（结构化）：`kind` ∈ `dir` / `git` / `package` / `upload`。
 ///
@@ -212,15 +214,46 @@ impl ModuleStore {
         self.root.join(id)
     }
 
-    /// 某个版本的目录（`<root>/<id>/<version>`）。
+    /// 当前记录对应的包根。未登记的版本保留旧版 `<root>/<id>/<version>` 查找语义。
     pub fn version_dir(&self, id: &str, version: &str) -> PathBuf {
-        self.module_dir(id).join(version)
+        self.read_record(id)
+            .filter(|r| r.id == id && r.version == version && r.source.panel())
+            .and_then(|r| self.record_dir(&r).ok())
+            .unwrap_or_else(|| self.module_dir(id).join(version))
+    }
+
+    // 不从用户提供的版本号拼接删除目标。只接受本模块直接子目录里的真实入口。
+    fn record_dir(&self, record: &InstallRecord) -> Result<PathBuf, String> {
+        let dir = fs::canonicalize(self.module_dir(&record.id)).map_err(|e| e.to_string())?;
+        let entry = Path::new(&record.entry);
+        let actual = fs::canonicalize(entry).map_err(|e| e.to_string())?;
+        if actual != entry || !actual.is_file() {
+            return Err("安装记录不是实际入口".into());
+        }
+        let name = actual
+            .strip_prefix(&dir)
+            .ok()
+            .and_then(|rel| rel.iter().next())
+            .and_then(|part| part.to_str())
+            .ok_or("入口不属于本模块")?;
+        if !is_generation_name(name) && name != record.version {
+            return Err("安装记录与版本目录不符".into());
+        }
+        Ok(dir.join(name))
     }
 
     /// 读 `install.json`（不存在 / 损坏 = `None`）。
     pub fn read_record(&self, id: &str) -> Option<InstallRecord> {
-        let path = self.module_dir(id).join("install.json");
-        let text = std::fs::read_to_string(path).ok()?;
+        validate_module_id(id).ok()?;
+        let dir = self.module_dir(id);
+        let path = dir.join("install.json");
+        if self.root.is_symlink()
+            || dir.is_symlink()
+            || !fs::symlink_metadata(&path).ok()?.is_file()
+        {
+            return None;
+        }
+        let text = fs::read_to_string(path).ok()?;
         serde_json::from_str::<InstallRecord>(&text).ok()
     }
 
@@ -259,87 +292,37 @@ impl ModuleStore {
         source: InstallSource,
         claim: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<InstallRecord, String> {
-        let manifest = PackageManifest::load(&package_root.join("module.toml"))?;
+        let verified = VerifiedPackage::open(package_root)?;
+        let manifest = PackageManifest::parse(verified.manifest_text())?;
         manifest.validate_package()?;
-        let id = manifest.id.clone();
-        let target = manifest.target_for_host().cloned().ok_or_else(|| {
-            format!(
-                "包 {id} 没有当前平台（{}-{}）的入口；包里已有：{}",
-                host_os(),
-                host_arch(),
-                manifest
-                    .targets
-                    .iter()
-                    .map(|target| format!("{}-{}", target.os, target.arch))
-                    .collect::<Vec<_>>()
-                    .join("、")
-            )
-        })?;
-
-        let entry_src = package_root.join(&target.entry);
-        let entry_meta = std::fs::symlink_metadata(&entry_src)
-            .map_err(|error| format!("包入口缺失：{}（{error}）", target.entry))?;
-        if !entry_meta.is_file() {
-            return Err(format!("包入口不是普通文件：{}", target.entry));
+        if manifest.clone().into_common() != *verified.manifest() {
+            return Err("包清单的通用字段与宿主解析结果不一致".into());
         }
-        let actual_sha = sha256_file(&entry_src)?;
-        if actual_sha != target.sha256 {
-            return Err(format!(
-                "包入口 sha256 不符（清单 {}，实际 {}）——包可能损坏或被改过",
-                target.sha256, actual_sha
-            ));
-        }
-
+        let id = &manifest.id;
+        let module_dir = self.module_dir(id);
         if !source.panel()
-            || self
-                .read_record(&id)
-                .is_some_and(|r| !r.source.panel() || r.id != id)
+            || self.root.is_symlink()
+            || module_dir.is_symlink()
+            || (module_dir.try_exists().map_err(|e| e.to_string())?
+                && !self
+                    .read_record(id)
+                    .is_some_and(|r| r.source.panel() && r.id == *id))
         {
             return Err(format!("{id} 不归面板管理，拒绝覆盖"));
         }
-        claim(&id)?;
-        let module_dir = self.module_dir(&id);
-        std::fs::create_dir_all(&module_dir)
+        claim(id)?;
+        fs::create_dir_all(&module_dir)
             .map_err(|error| format!("创建 {} 失败：{error}", module_dir.display()))?;
-        let staging = module_dir.join(format!(
-            ".staging-{}-{}",
-            std::process::id(),
-            unique_suffix()
-        ));
-        if let Err(error) = copy_tree(package_root, &staging) {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(error);
-        }
-        let staged_entry = staging.join(&target.entry);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&staged_entry, std::fs::Permissions::from_mode(0o755));
-        }
-        let final_dir = self.version_dir(&id, &manifest.version);
-        if final_dir.exists() {
-            std::fs::remove_dir_all(&final_dir)
-                .map_err(|error| format!("清理旧版本 {} 失败：{error}", final_dir.display()))?;
-        }
-        std::fs::rename(&staging, &final_dir).map_err(|error| {
-            let _ = std::fs::remove_dir_all(&staging);
-            format!("落盘 {} 失败：{error}", final_dir.display())
-        })?;
-
-        let entry = std::fs::canonicalize(final_dir.join(&target.entry))
-            .unwrap_or_else(|_| final_dir.join(&target.entry));
+        let published = verified.publish(&module_dir)?;
         let record = InstallRecord {
-            id: id.clone(),
-            name: manifest.name.clone(),
-            version: manifest.version.clone(),
-            entry: entry.display().to_string(),
-            sha256: actual_sha,
-            panel_ui: manifest.panel_ui.as_ref().map(|ui| ui.bundle.clone()),
+            id: published.id,
+            name: published.name,
+            version: published.version,
+            entry: published.entry,
+            sha256: published.sha256,
+            panel_ui: manifest.panel_ui.map(|ui| ui.bundle),
             source,
-            installed_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0),
+            installed_at: published.installed_at,
         };
         self.save_record(&record)?;
         Ok(record)
@@ -349,7 +332,7 @@ impl ModuleStore {
     pub fn register_framework(&self, entry: &Path) -> Result<InstallRecord, String> {
         let record = framework_record(entry)?;
         let dir = self.module_dir(&record.id);
-        if dir.is_symlink() {
+        if self.root.is_symlink() || dir.is_symlink() {
             return Err("安装目录为符号链接".into());
         }
         if dir.try_exists().map_err(|e| e.to_string())? {
@@ -381,11 +364,25 @@ impl ModuleStore {
             std::process::id(),
             unique_suffix()
         ));
-        std::fs::write(&temporary, record_text)
-            .map_err(|error| format!("写安装记录失败：{error}"))?;
-        std::fs::rename(&temporary, &record_path)
-            .map_err(|error| format!("替换安装记录失败：{error}"))?;
-        Ok(())
+        let mut file = fs::OpenOptions::new();
+        file.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            file.mode(0o600);
+        }
+        let mut file = file
+            .open(&temporary)
+            .map_err(|e| format!("创建安装记录失败：{e}"))?;
+        let written = file
+            .write_all(record_text.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&temporary, &record_path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result.map_err(|e| format!("替换安装记录失败：{e}"))
     }
 
     /// 删除一个模块的安装目录（连同旧版本目录与 `install.json`）。
@@ -396,7 +393,10 @@ impl ModuleStore {
         crate::manifest::validate_module_id(id)?;
         let record = self.read_record(id);
         let dir = self.module_dir(id);
-        if dir.exists() {
+        if self.root.is_symlink() || dir.is_symlink() {
+            return Err("安装目录为符号链接".into());
+        }
+        if dir.try_exists().map_err(|e| e.to_string())? {
             if !record
                 .as_ref()
                 .is_some_and(|r| r.id == id && r.source.panel())
@@ -409,83 +409,45 @@ impl ModuleStore {
         Ok(record)
     }
 
-    /// 只保留 `keep_version`，删掉该 id 下的其它版本目录（升级成功后的清理）。
+    /// 由持有安装权的宿主在确认生效后调用。按实际入口保留当前代次，
+    /// 包括相同版本、不同附件或二进制的重装；未确认前不清理任何旧路径。
     pub fn prune_versions(&self, id: &str, keep_version: &str) -> Result<(), String> {
+        validate_module_id(id)?;
+        validate_version(keep_version)?;
         let module_dir = self.module_dir(id);
-        let Ok(read) = std::fs::read_dir(&module_dir) else {
+        if !module_dir.try_exists().map_err(|e| e.to_string())? {
             return Ok(());
-        };
-        for entry in read.filter_map(|entry| entry.ok()) {
-            let path = entry.path();
-            if !path.is_dir() {
+        }
+        let record = self
+            .read_record(id)
+            .filter(|r| r.source.panel() && r.id == id && r.version == keep_version)
+            .ok_or("缺少匹配的面板安装记录，拒绝清理")?;
+        let keep = self.record_dir(&record)?;
+        if sha256_file(Path::new(&record.entry))? != record.sha256 {
+            return Err("当前入口 sha256 与安装记录不符，拒绝清理".into());
+        }
+        for item in fs::read_dir(&module_dir).map_err(|e| e.to_string())? {
+            let item = item.map_err(|e| e.to_string())?;
+            if !item.file_type().map_err(|e| e.to_string())?.is_dir()
+                || Some(item.file_name().as_os_str()) == keep.file_name()
+            {
                 continue;
             }
-            if path.file_name().and_then(|name| name.to_str()) == Some(keep_version) {
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            // 旧布局只清理清单与 id、版本目录一致的包。未知目录与并发暂存不动。
+            if !is_generation_name(&name)
+                && !(validate_version(&name).is_ok()
+                    && PackageManifest::load(&item.path().join("module.toml"))
+                        .is_ok_and(|m| m.id == id && m.version == name && m.is_package()))
+            {
                 continue;
             }
-            let _ = std::fs::remove_dir_all(&path);
+            fs::remove_dir_all(item.path()).map_err(|e| format!("清理旧包 {name} 失败：{e}"))?;
         }
         Ok(())
     }
-}
-
-/// 文件的 sha256（小写十六进制）。
-pub fn sha256_file(path: &Path) -> Result<String, String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| format!("打开 {} 失败：{error}", path.display()))?;
-    let mut hasher = Sha256::new();
-    // digest 0.11 起 `Sha256` 不再实现 `std::io::Write`，改成分块喂 `update`。
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|error| format!("读 {} 失败：{error}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
-/// 递归拷贝目录：只接受普通文件与目录（符号链接 / 设备文件一律拒绝）。
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(to).map_err(|error| format!("创建 {} 失败：{error}", to.display()))?;
-    for entry in walkdir::WalkDir::new(from).sort_by_file_name() {
-        let entry = entry.map_err(|error| format!("遍历 {} 失败：{error}", from.display()))?;
-        let rel = entry
-            .path()
-            .strip_prefix(from)
-            .map_err(|error| format!("路径越界：{error}"))?;
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let dest = to.join(rel);
-        let file_type = entry.file_type();
-        if file_type.is_symlink() {
-            return Err(format!("包里不允许符号链接：{}", entry.path().display()));
-        }
-        if file_type.is_dir() {
-            std::fs::create_dir_all(&dest)
-                .map_err(|error| format!("创建 {} 失败：{error}", dest.display()))?;
-        } else if file_type.is_file() {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|error| format!("创建 {} 失败：{error}", parent.display()))?;
-            }
-            std::fs::copy(entry.path(), &dest).map_err(|error| {
-                format!(
-                    "拷贝 {} → {} 失败：{error}",
-                    entry.path().display(),
-                    dest.display()
-                )
-            })?;
-        } else {
-            return Err(format!("包里不允许的文件类型：{}", entry.path().display()));
-        }
-    }
-    Ok(())
 }
 
 fn unique_suffix() -> u128 {
@@ -498,7 +460,7 @@ fn unique_suffix() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{PackagePanelUi, PackageTarget, PACKAGE_SCHEMA};
+    use crate::manifest::{host_arch, host_os, PackagePanelUi, PackageTarget, PACKAGE_SCHEMA};
 
     fn build_package(dir: &Path, id: &str, version: &str) -> PathBuf {
         let pkg = dir.join("pkg");
@@ -579,5 +541,180 @@ mod tests {
             .expect_err("sha 不符必须拒绝");
         assert!(error.contains("sha256"), "{error}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn test_root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "module-store-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn legacy_archive_and_record_migrate_only_after_confirmation() {
+        let root = test_root();
+        let id = "echo-agent.demo";
+        let version = "0.1.0";
+        let store = ModuleStore::new(root.join("store"));
+        let legacy = store.version_dir(id, version);
+        fs::create_dir_all(legacy.join("panel-ui")).unwrap();
+        fs::write(legacy.join("panel-ui/index.js"), b"export default {}").unwrap();
+        fs::write(legacy.join("demo"), b"hello").unwrap();
+        // 旧清单缺省 schema 与 sdk_version，未经过新序列化器。
+        let sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let text = format!(
+            r#"id = "{id}"
+name = "Demo"
+version = "{version}"
+kind = "tool"
+tag = "outside"
+[[target]]
+os = "{}"
+arch = "{}"
+entry = "demo"
+sha256 = "{sha}"
+[panel_ui]
+bundle = "panel-ui/index.js"
+"#,
+            host_os(),
+            host_arch()
+        );
+        fs::write(legacy.join("module.toml"), &text).unwrap();
+        let previous = fs::canonicalize(legacy.join("demo")).unwrap();
+        let json = serde_json::json!({
+            "id": id, "version": version, "entry": previous, "sha256": sha,
+            "source": {"kind": "package", "detail": "old.tar.gz"}
+        });
+        fs::write(store.module_dir(id).join("install.json"), json.to_string()).unwrap();
+        assert_eq!(store.read_record(id).unwrap().sha256, sha);
+        assert_eq!(
+            store.version_dir(id, version),
+            fs::canonicalize(&legacy).unwrap()
+        );
+        let archive = root.join("old.tar.gz");
+        crate::archive::create_tar_gz(&legacy, "demo-0.1.0", &archive).unwrap();
+        let pkg = crate::archive::extract_tar_gz(&archive, &root.join("extract")).unwrap();
+        let record = store
+            .install_package(&pkg, InstallSource::upload("old.tar.gz"))
+            .unwrap();
+        assert_eq!(record.sha256, sha);
+        assert_eq!(record.panel_ui.as_deref(), Some("panel-ui/index.js"));
+        assert_eq!(
+            PackageManifest::parse(&text)
+                .unwrap()
+                .panel_ui
+                .unwrap()
+                .sdk_version,
+            "1"
+        );
+        assert_ne!(Path::new(&record.entry), previous);
+        assert_eq!(fs::read(&previous).unwrap(), b"hello");
+        assert_eq!(
+            fs::read_to_string(store.version_dir(id, version).join("module.toml")).unwrap(),
+            text
+        );
+        store.prune_versions(id, version).unwrap();
+        assert!(!legacy.exists());
+        assert!(Path::new(&record.entry).is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_version_reuses_only_identical_content_and_preserves_old_entries() {
+        let root = test_root();
+        let store = ModuleStore::new(root.join("store"));
+        let id = "echo-agent.demo";
+        let pkg = build_package(&root, id, "1.0.0");
+        let install = |label| {
+            store
+                .install_package(&pkg, InstallSource::dir(label))
+                .unwrap()
+        };
+        let first = install("first");
+        let old_dir = store.version_dir(id, &first.version);
+        let second = install("second");
+        assert_eq!(first.entry, second.entry);
+        assert_eq!(second.source.detail, "second");
+        fs::write(pkg.join("panel-ui/index.js"), b"new UI").unwrap();
+        let third = install("third");
+        assert_ne!(second.entry, third.entry);
+        assert_eq!(second.sha256, third.sha256);
+        assert_eq!(
+            fs::read(old_dir.join("panel-ui/index.js")).unwrap(),
+            b"export default {}"
+        );
+        let mut m = PackageManifest::load(&pkg.join("module.toml")).unwrap();
+        let bin = pkg.join(&m.targets[0].entry);
+        fs::write(&bin, b"new binary").unwrap();
+        m.targets[0].sha256 = sha256_file(&bin).unwrap();
+        fs::write(pkg.join("module.toml"), m.to_toml().unwrap()).unwrap();
+        let fourth = install("fourth");
+        assert_eq!(third.version, fourth.version);
+        assert_ne!(third.entry, fourth.entry);
+        assert_ne!(third.sha256, fourth.sha256);
+        assert_eq!(fourth.sha256, m.targets[0].sha256);
+        assert_eq!(fs::read(&first.entry).unwrap(), b"#!/bin/sh\necho hi\n");
+        assert!(store.prune_versions(id, "0.9.0").is_err());
+        assert!(Path::new(&third.entry).is_file());
+        store.prune_versions(id, &fourth.version).unwrap();
+        assert!(!Path::new(&first.entry).exists());
+        assert!(!Path::new(&third.entry).exists());
+        assert_eq!(fs::read(&fourth.entry).unwrap(), b"new binary");
+        assert_eq!(store.records(), vec![fourth]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_paths_fail_before_claim_and_changes_during_claim_do_not_publish() {
+        let root = test_root();
+        let store = ModuleStore::new(root.join("store"));
+        let id = "echo-agent.demo";
+        let pkg = build_package(&root, id, "../escape");
+        let source = || InstallSource::dir("test");
+        let deny =
+            |_: &str| -> Result<(), String> { panic!("校验无效时不能申请安装权") };
+        assert!(store.install_with_claim(&pkg, source(), deny).is_err());
+        let path = pkg.join("module.toml");
+        let mut manifest = PackageManifest::load(&path).unwrap();
+        manifest.version = "1.0.0".into();
+        manifest.panel_ui.as_mut().unwrap().bundle = r"..\escape".into();
+        fs::write(&path, manifest.to_toml().unwrap()).unwrap();
+        assert!(store.install_with_claim(&pkg, source(), deny).is_err());
+        assert!(!store.root().exists());
+        let pkg = build_package(&root, id, "1.0.0");
+        let current = store.install_package(&pkg, source()).unwrap();
+        assert!(store
+            .install_with_claim(&pkg, source(), |claimed| {
+                assert_eq!(claimed, id);
+                fs::write(pkg.join(&manifest.targets[0].entry), b"swapped").unwrap();
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(fs::read(&current.entry).unwrap(), b"#!/bin/sh\necho hi\n");
+        assert_eq!(store.read_record(id), Some(current));
+        assert!(store.prune_versions("../escape", "1.0.0").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_module_dir_does_not_grant_install_or_delete_rights() {
+        let root = test_root();
+        let id = "echo-agent.demo";
+        let pkg = build_package(&root, id, "1.0.0");
+        let store = ModuleStore::new(root.join("store"));
+        fs::create_dir(store.root()).unwrap();
+        std::os::unix::fs::symlink(&pkg, store.module_dir(id)).unwrap();
+        assert!(store
+            .install_package(&pkg, InstallSource::dir("test"))
+            .is_err());
+        assert!(store.prune_versions(id, "1.0.0").is_err());
+        assert!(store.uninstall(id).is_err());
+        assert!(!pkg.join("install.json").exists());
+        assert!(pkg.join("module.toml").is_file());
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -21,8 +21,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_module_loop::adapter::{CoreApiService, RemoteInstance};
-use echo_module_host::bootstrap::StartedModules;
-use echo_module_host::{HostServiceRegistry, ModuleSupervisor};
+use echo_module_host::bootstrap::{LaunchSpec, StartedModules};
+use echo_module_host::{
+    Definition as StaticModuleEntry, HostServiceRegistry, ModuleSupervisor, ReconcileAction,
+    RuntimeView,
+};
+
+use crate::module_config::{self, ConfigBases, ModuleConfigService};
 
 /// 已装载并启动的子进程模块运行时。
 ///
@@ -30,18 +35,17 @@ use echo_module_host::{HostServiceRegistry, ModuleSupervisor};
 ///
 /// 模块集合不再是「启动时拍一张快照」：`set` 是受管模块集（supervisor +
 /// 每个条目的当前生效规格与句柄），[`Self::reload`] 拿 `modules.toml` 的最新
-/// 内容与它**对账**（启动 / 停止 / 热替换 / 重启）。`snapshot` / `entries`
+/// 内容与它**对账**（启动 / 停止 / 热替换 / 重启）。`snapshot`
 /// 是对账后更新的镜像（同步读），给启动期装配与同步 trait 用。
 pub struct ModuleRuntime {
     /// 受管模块集（`tokio::sync::Mutex`：对账要跨 await 持锁）。
     set: tokio::sync::Mutex<echo_module_host::reconcile::ModuleSet>,
-    /// 当前句柄与失败的镜像（每次对账后更新）。
-    snapshot: std::sync::RwLock<StartedModules>,
-    /// `modules.toml` **静态条目**的元数据（id / name / kind / 是否启用 /
-    /// 启动失败原因）。对账后重建。
-    entries: std::sync::RwLock<Vec<StaticModuleEntry>>,
-    /// 组合根给的动态实例规格（平台实例）：每次对账原样并入期望集。
-    dynamic_specs: Vec<echo_module_host::bootstrap::LaunchSpec>,
+    /// 一次交换整轮成员、失败及修订，避免分开读到不同轮。
+    snapshot: std::sync::RwLock<Arc<RuntimeView>>,
+    /// 组合根给的原始动态规格，不能缓存已叠加用户覆盖的版本。
+    dynamic_specs: Vec<LaunchSpec>,
+    /// 与 supervisor 注册的 `config` 服务同一实例，对账后发布运维基线。
+    config_service: Arc<ModuleConfigService>,
     /// `modules.toml` 的路径（对账时重读它）。
     modules_toml: std::path::PathBuf,
     /// 对账串行锁：同一时刻只允许一次 reload。
@@ -56,13 +60,11 @@ pub struct ModuleRuntime {
 /// 一次 [`ModuleRuntime::reload`] 的结果。
 pub struct ReloadOutcome {
     /// 本轮对账的句柄与失败，避免组合根再次读取已被下一轮更新的镜像。
-    pub started: StartedModules,
+    pub view: Arc<RuntimeView>,
     /// 与本轮对账的条目同源，发布时不得重读文件。
     pub origins: Vec<(String, String)>,
     /// 对账报告（启动 / 停止 / 热替换 / 重启 / 未变 / 失败）。
     pub report: echo_module_host::reconcile::ReconcileReport,
-    /// 对账后的静态条目（已填上失败原因）。
-    pub entries: Vec<StaticModuleEntry>,
 }
 
 /// 技能贡献来源：把已启动模块的 `Register` 贡献交给技能表。
@@ -99,31 +101,71 @@ impl agent_module_skills::host_keys::SkillContributionSource for ModuleSkillCont
     }
 }
 
-/// `modules.toml` 静态条目（用于在模块清单里显示**外部模块**）。
-#[derive(Debug, Clone)]
-pub struct StaticModuleEntry {
-    /// 配置里的条目 id。
-    pub id: String,
-    /// 人读名（配置 `name`；空则回退 id）。
-    pub name: String,
-    /// 配置的 kind 字面量（`stdio` / `builtin` …）。
-    pub kind: String,
-    /// 配置里 `enabled = false`（未启动是配置选择，不是故障）。
-    pub enabled: bool,
-    /// 启动失败原因（握手失败 / 命令不存在）；`None` = 已就绪或未尝试。
-    pub error: Option<String>,
-    /// 启动命令（`modules.toml` 的 `command`；面板据此排查「为什么不起来」）。
-    pub command: String,
-    /// 启动参数。
-    pub args: Vec<String>,
-    /// 环境变量**键名**（值不下发：常含 token / 密钥）。
-    pub env_keys: Vec<String>,
+// 只为绝对路径普通文件取摘要，别把配置值、凭证或文件名当作版本。
+// 启动和对账在阻塞线程读取；无本地产物的 socket 等仍走原规格比较。
+async fn artifact_revisions(specs: &[LaunchSpec]) -> std::collections::BTreeMap<String, String> {
+    let paths: std::collections::BTreeMap<_, _> = specs
+        .iter()
+        .map(|s| (s.module_id.clone(), s.command.clone()))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .filter_map(|(id, cmd)| {
+                let path = Path::new(&cmd);
+                if !path.is_absolute() || !path.is_file() {
+                    return None;
+                }
+                match echo_module_package::store::sha256_file(path) {
+                    Ok(r) => Some((id, r)),
+                    Err(error) => {
+                        tracing::warn!(%id,%error,"无法确认模块修订");
+                        None
+                    }
+                }
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+struct PreparedSpecs {
+    specs: Vec<LaunchSpec>,
+    bases: ConfigBases,
+    skipped: Vec<String>,
+}
+
+/// 启动与重载共用：静态在前、动态在后，基线与 ModuleSet 同样按 id 取最后一条。
+/// 每次都从原始规格重新读覆盖层、准备数据目录，只有有效配置进 Hello。
+fn prepare_specs(
+    profile: Option<&echo_module_loader::LoadedTree>,
+    dynamic_specs: &[LaunchSpec],
+) -> PreparedSpecs {
+    let (mut specs, skipped) = profile
+        .map(echo_module_host::bootstrap::launch_specs)
+        .unwrap_or_default();
+    specs.extend_from_slice(dynamic_specs);
+    let mut bases = ConfigBases::new();
+    for spec in &mut specs {
+        let base = spec.config.take();
+        spec.config = module_config::effective_config(&spec.module_id, &base);
+        bases.insert(spec.module_id.clone(), base);
+        if let Some((key, value)) = module_config::data_dir_env(&spec.module_id) {
+            spec.env.insert(key, value);
+        }
+    }
+    PreparedSpecs {
+        specs,
+        bases,
+        skipped,
+    }
 }
 
 /// 启动入口（P1.8，2026-10 实例模块化）：
 /// 在 `modules.toml` 静态条目之外追加组合根即时组装的 [`LaunchSpec`]——
 /// 实例模块按**实例**拉起（每实例独立进程 / Hello.config），而
-/// `modules.toml` 只加载一次，无法承载运行期分配（端口 / persona / state 文件）。
+/// `modules.toml` 无法承载运行期分配（端口 / persona / state 文件）。
 ///
 /// 语义：
 /// - `modules.toml` 存在 → 静态条目 + `extra_specs` 合并启动；
@@ -135,7 +177,7 @@ pub struct StaticModuleEntry {
 pub async fn start_with_specs(
     config_path: &Path,
     register_host_services: impl FnOnce(&HostServiceRegistry),
-    extra_specs: Vec<echo_module_host::bootstrap::LaunchSpec>,
+    extra_specs: Vec<LaunchSpec>,
 ) -> Option<ModuleRuntime> {
     let startup = StartupModules::load(config_path);
     start_with_specs_and_secrets(&startup, register_host_services, extra_specs, None).await
@@ -148,67 +190,37 @@ pub async fn start_with_specs(
 pub async fn start_with_specs_and_secrets(
     startup: &StartupModules,
     register_host_services: impl FnOnce(&HostServiceRegistry),
-    extra_specs: Vec<echo_module_host::bootstrap::LaunchSpec>,
+    extra_specs: Vec<LaunchSpec>,
     redactor: Option<Arc<dyn echo_defs::sanitize::Redactor>>,
 ) -> Option<ModuleRuntime> {
     // 仅有基线时内置计划生效，但不能唤醒静态子进程。
     let profile = startup.tree().filter(|_| startup.has_profile);
-    let mut entries = profile.map(static_entries).unwrap_or_default();
-    let (mut specs, skipped) = profile
-        .map(echo_module_host::bootstrap::launch_specs)
-        .unwrap_or_default();
+    // 即使合法 profile 里没有可启动的条目，也要允许后续 reload 新增条目。
+    if profile.is_none() && extra_specs.is_empty() {
+        return None;
+    }
     if !extra_specs.is_empty() {
         tracing::info!(
             count = extra_specs.len(),
             "dynamic module specs merged (adapter instances)"
         );
-        specs.extend(extra_specs.iter().cloned());
     }
-    // 无静态条目且无动态实例：休眠（非法 modules.toml 也按原语义休眠，
-    // 不改变「错误配置 = 特性不启用」的行为）。
-    if specs.is_empty() && profile.is_none() {
-        return None;
-    }
-    // ── 模块配置的"运维基线"与"用户覆盖层" ──
-    //
-    // 两种来源的合并**在这里、握手之前**做掉：`Hello.config` 发出去的就是最终
-    // 结果，模块代码一行都不用改就能拿到用户在面板上改过的值。运维基线同时
-    // 留一份给 `config` 服务——`reset`（清空用户层）要能回到它。
-    let bases = std::sync::Arc::new(std::sync::RwLock::new(
-        specs
-            .iter()
-            .map(|spec| (spec.module_id.clone(), spec.config.clone()))
-            .collect::<std::collections::BTreeMap<_, _>>(),
-    ));
-    for spec in &mut specs {
-        spec.config = crate::module_config::effective_config(&spec.module_id, &spec.config);
-        // 数据目录：模块不再自己拼路径（三个模块三种约定、三种权限做法，
-        // 用户要备份时得知道每一处）。建不出来就明确告警、不注入。
-        if let Some((key, value)) = crate::module_config::data_dir_env(&spec.module_id) {
-            spec.env.insert(key, value);
-        }
-    }
+    let entries = profile.map(static_entries).unwrap_or_default();
+    let PreparedSpecs {
+        specs,
+        bases,
+        skipped,
+    } = prepare_specs(profile, &extra_specs);
+    let config_service = Arc::new(ModuleConfigService::new(bases));
+
     // 频率限额用 supervisor 的缺省策略（事件 2000/s、回呼 500/s、日志 200/s
     // ——合法模块远够不到，失控循环会被挡住）。目前不做 per-module 配置：
     // 这是宿主保护，不是模块特性。
-    //
-    // 动态实例（平台实例）的 spec 另存一份：每次对账都要原样并入期望集，
-    // 否则「重载模块配置」会把它们当成被删掉的条目停掉。
-    let dynamic_ids: std::collections::HashSet<String> = extra_specs
-        .iter()
-        .map(|spec| spec.module_id.clone())
-        .collect();
-    let dynamic_specs: Vec<echo_module_host::bootstrap::LaunchSpec> = specs
-        .iter()
-        .filter(|spec| dynamic_ids.contains(&spec.module_id))
-        .cloned()
-        .collect();
-
     let supervisor = ModuleSupervisor::new();
     register_host_services(&supervisor.host_services());
     // 模块配置回写 + 凭证：一个实例服务全部模块，隔离靠 `CallContext::caller`
     // （宿主填的模块 id，模块伪造不了）。
-    for (name, service) in crate::module_config::services_for(bases, redactor.clone()) {
+    for (name, service) in module_config::services_for(config_service.clone(), redactor) {
         supervisor.host_services().register_async(name, service);
     }
     // P1：模块实例宿主服务先行注册——模块就绪后其 `submit_input` / `report_*`
@@ -227,30 +239,18 @@ pub async fn start_with_specs_and_secrets(
     // 与运行期的 reload 走同一套 `ModuleSet::reconcile`（启动 / 热替换 /
     // 重启的判据只有一份）；启动这一次是「空集 → 期望集」，所以全是 start。
     let mut set = echo_module_host::reconcile::ModuleSet::new(supervisor);
-    set.reconcile(
-        specs,
-        &echo_module_host::reconcile::ReconcileOptions::default(),
-    )
-    .await;
-    let snapshot = StartedModules {
-        handles: set.handles(),
-        errors: set.errors(),
-    };
-    for (module_id, error) in &snapshot.errors {
-        tracing::warn!(module = %module_id, %error, "subprocess module start failed");
-    }
-    // 启动失败原因回填到静态条目：模块清单里能直接看到「为什么没起来」。
-    // 只认静态条目 id——动态实例（平台实例）的失败另有实例状态通道上报。
-    for entry in &mut entries {
-        if let Some((_, error)) = snapshot.errors.iter().find(|(id, _)| id == &entry.id) {
-            entry.error = Some(error.clone());
-        }
+    let revisions = artifact_revisions(&specs).await;
+    set.reconcile_versioned(specs, &revisions, &Default::default())
+        .await;
+    let snapshot = Arc::new(set.view(entries, revisions));
+    for (module_id, error) in &snapshot.started.errors {
+        tracing::warn!(module=%module_id,%error,"module start failed");
     }
     let runtime = ModuleRuntime {
         set: tokio::sync::Mutex::new(set),
         snapshot: std::sync::RwLock::new(snapshot),
-        entries: std::sync::RwLock::new(entries),
-        dynamic_specs,
+        dynamic_specs: extra_specs,
+        config_service,
         modules_toml: startup.profile.clone(),
         reconcile: tokio::sync::Mutex::new(()),
         skipped,
@@ -325,77 +325,52 @@ impl agent_module_host::SubprocessModuleControl for SubprocessControl {
         timeout: std::time::Duration,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            let handle = self
-                .runtime
-                .handle(id)
-                .ok_or_else(|| format!("{id}: 不是已启动的外部模块"))?;
-            let config = self
-                .runtime
-                .current_config(id)
-                .await
+            let _serial = self.runtime.reconcile.lock().await;
+            let mut set = self.runtime.set.lock().await;
+            let spec = set
+                .spec(id)
                 .ok_or_else(|| format!("{id}: 缺少启动配置，拒绝热替换"))?;
-            handle
-                .upgrade_preserving_contributions(config, timeout)
+            if spec.kind == echo_module_host::LaunchKind::Dylib {
+                return Err("动态库必须切换独立入口后重载".into());
+            }
+            let revision = artifact_revisions(std::slice::from_ref(spec))
                 .await
-                .map_err(|error| format!("{id} hot upgrade failed: {error}"))
+                .remove(id);
+            // 由集合在 upgrade_preserving_contributions 成功时同步修订号。
+            set.refresh_preserving_contributions(id, revision.clone(), timeout)
+                .await?;
+            let old = self.runtime.read_snapshot();
+            let mut requested = std::collections::BTreeMap::new();
+            for key in set.ids() {
+                if let Some(r) = old.requested_revision(&key) {
+                    requested.insert(key, r.to_owned());
+                }
+            }
+            requested.remove(id);
+            if let Some(r) = revision {
+                requested.insert(id.to_owned(), r);
+            }
+            self.runtime
+                .publish(Arc::new(set.view(old.entries.clone(), requested)));
+            Ok(())
         })
     }
 
     fn status(&self, id: &str) -> Option<agent_module_host::SubprocessStatus> {
-        // 有句柄 → 以句柄的运行态为准。
-        if let Some(handle) = self.runtime.handle(id) {
-            let state = handle.state();
-            return Some(agent_module_host::SubprocessStatus {
-                state: state.as_str().to_string(),
-                restarts: handle.restarts(),
-                generation: handle.generation(),
-                error: state.error().map(str::to_string),
-            });
-        }
-        // 没有 handle 的两种已知情形（都要给出明确状态，不能"查不到"）：
-        // ① 启动就没起来 → failed + 原因；② 配置关掉从未启动 → stopped。
-        // 只认 `modules.toml` 的进程外条目（kind != builtin）——内置模块的
-        // 运行态由注册表那边表达，不走子进程控制面。
-        let entry = self.runtime.entry(id)?;
-        if entry.kind == "builtin" {
-            return None;
-        }
-        if let Some(error) = entry.error {
-            return Some(agent_module_host::SubprocessStatus {
-                state: "failed".to_string(),
-                restarts: 0,
-                generation: 0,
-                error: Some(error),
-            });
-        }
-        (!entry.enabled).then(|| agent_module_host::SubprocessStatus {
-            state: "stopped".to_string(),
-            restarts: 0,
-            generation: 0,
-            error: None,
+        let view = self.runtime.read_snapshot();
+        let state = view.status(id)?;
+        let handle = view.handle(id);
+        Some(agent_module_host::SubprocessStatus {
+            state: state.as_str().into(),
+            error: state.error().map(str::to_owned),
+            generation: handle.map_or(0, |h| h.generation()),
+            restarts: handle.map_or(0, |h| h.restarts()),
         })
     }
 }
 
-/// 把合成树里的**静态**条目转成清单元数据（不含动态 `LaunchSpec`）。
 fn static_entries(tree: &echo_module_loader::LoadedTree) -> Vec<StaticModuleEntry> {
-    tree.entries
-        .iter()
-        .map(|entry| StaticModuleEntry {
-            id: entry.id.clone(),
-            name: if entry.name.trim().is_empty() {
-                entry.id.clone()
-            } else {
-                entry.name.clone()
-            },
-            kind: entry.kind.as_str().to_string(),
-            enabled: entry.enabled,
-            error: None,
-            command: entry.command.clone().unwrap_or_default(),
-            args: entry.args.clone(),
-            env_keys: entry.env.keys().cloned().collect(),
-        })
-        .collect()
+    StaticModuleEntry::from_tree(tree)
 }
 
 /// 一个已注册的远程模块实例 + 其入站队列 receiver（组合根接到送达入口；
@@ -421,45 +396,32 @@ pub fn module_tools(started: &StartedModules) -> Vec<agent_module_loop::ModuleTo
 }
 
 impl ModuleRuntime {
-    /// 当前句柄（同步镜像；对账后更新）。
-    pub fn handles(&self) -> Vec<echo_module_host::supervisor::ModuleHandle> {
-        self.read_snapshot().handles.clone()
-    }
-
-    /// 当前「句柄 + 失败」的快照（[`StartedModules`] 形状；同步镜像）。
-    pub fn started(&self) -> StartedModules {
-        let snapshot = self.read_snapshot();
-        StartedModules {
-            handles: snapshot.handles.clone(),
-            errors: snapshot.errors.clone(),
-        }
-    }
-
-    /// 当前静态条目（对账后重建）。
-    pub fn entries(&self) -> Vec<StaticModuleEntry> {
-        self.entries
+    fn read_snapshot(&self) -> Arc<RuntimeView> {
+        self.snapshot
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
-
-    /// 某条目的当前元数据（`None` = 不在静态条目里）。
-    pub fn entry(&self, id: &str) -> Option<StaticModuleEntry> {
-        self.entries
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .find(|entry| entry.id == id)
-            .cloned()
+    fn publish(&self, view: Arc<RuntimeView>) {
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = view;
     }
-
-    /// 某条目当前在跑的句柄（`None` = 没有句柄：启动失败 / 未启用 / 不在册）。
-    pub fn handle(&self, id: &str) -> Option<echo_module_host::supervisor::ModuleHandle> {
-        self.read_snapshot()
-            .handles
-            .iter()
-            .find(|handle| handle.module_id() == id)
-            .cloned()
+    pub fn handles(&self) -> Vec<echo_module_host::ModuleHandle> {
+        self.read_snapshot().started.handles.clone()
+    }
+    pub fn started(&self) -> StartedModules {
+        self.read_snapshot().started.clone()
+    }
+    pub fn entries(&self) -> Vec<StaticModuleEntry> {
+        self.read_snapshot().entries.clone()
+    }
+    pub fn entry(&self, id: &str) -> Option<StaticModuleEntry> {
+        self.read_snapshot().entry(id).cloned()
+    }
+    pub fn handle(&self, id: &str) -> Option<echo_module_host::ModuleHandle> {
+        self.read_snapshot().handle(id).cloned()
     }
 
     /// 配置关了（`enabled = false`）或启动失败的条目——`SubprocessControl`
@@ -474,15 +436,10 @@ impl ModuleRuntime {
     /// 某条目的**当前生效配置**（对账后的 `LaunchSpec.config`；热替换用）。
     ///
     /// 不存在（或条目已被删掉）→ `None`。
+    #[cfg(test)]
     pub async fn current_config(&self, id: &str) -> Option<serde_json::Value> {
         let set = self.set.lock().await;
         set.spec(id).map(|spec| spec.config.clone())
-    }
-
-    fn read_snapshot(&self) -> std::sync::RwLockReadGuard<'_, StartedModules> {
-        self.snapshot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// 全部已启动模块的模块实例贡献的远程模块实例（P1，2026-10 实例模块化）。
@@ -517,17 +474,17 @@ impl ModuleRuntime {
     pub async fn shutdown(&self) {
         let mut set = self.set.lock().await;
         set.shutdown(Duration::from_secs(5)).await;
+        self.publish(Arc::default());
     }
 
     /// **重读 `modules.toml` 并与当前模块集对账**（运行期改配置不重启 Core）。
     ///
     /// 1. 重新合成模块树（`echo_module_loader::load`）——写错 / 校验失败时
     ///    直接返回 `Err`，**不动现状**；
-    /// 2. 期望集 = 配置里启用的条目（与启动同一套配置覆盖：`effective_config`
-    ///    + `data_dir_env`）∪ 启动时给的动态实例规格（平台实例）；
+    /// 2. 静态条目与原始动态实例规格合并，再与启动一样读覆盖层、注入数据目录；
     /// 3. `ModuleSet::reconcile`：新增的起、删掉的停、只改配置的热替换、
     ///    改了启动形态的停旧起新、未变的不动、失败的记在报告里；
-    /// 4. 刷新 `entries` 与「句柄 + 失败」镜像。
+    /// 4. 发布本轮配置基线，刷新 `entries` 与「句柄 + 失败」镜像。
     ///
     /// 串行执行（[`Self::reconcile`] 锁）：并发调用排队，一次只对一次账。
     pub async fn reload(&self) -> Result<ReloadOutcome, String> {
@@ -540,17 +497,15 @@ impl ModuleRuntime {
             );
             format!("modules.toml 解析失败（现状未改动）：{error}")
         })?;
-        let mut entries = static_entries(&tree);
-        let (mut desired, _skipped) = echo_module_host::bootstrap::launch_specs(&tree);
-        for spec in &mut desired {
-            spec.config = crate::module_config::effective_config(&spec.module_id, &spec.config);
-            if let Some((key, value)) = crate::module_config::data_dir_env(&spec.module_id) {
-                spec.env.insert(key, value);
-            }
-        }
-        desired.extend(self.dynamic_specs.clone());
+        let entries = static_entries(&tree);
+        let PreparedSpecs {
+            specs: desired,
+            bases,
+            ..
+        } = prepare_specs(Some(&tree), &self.dynamic_specs);
 
-        let (report, snapshot) = {
+        let revisions = artifact_revisions(&desired).await;
+        let (report, view) = {
             let mut set = self.set.lock().await;
             // `preserve_contributions: false`：运行期重载**就是宿主级重装配**——
             // 组合根 `main.rs` 在 reload 返回后按对账后的句柄重算人格工具表
@@ -563,33 +518,23 @@ impl ModuleRuntime {
                 preserve_contributions: false,
                 ..echo_module_host::reconcile::ReconcileOptions::default()
             };
-            let report = set.reconcile(desired, &options).await;
-            let snapshot = StartedModules {
-                handles: set.handles(),
-                errors: set.errors(),
-            };
-            (report, snapshot)
+            let report = set.reconcile_versioned(desired, &revisions, &options).await;
+            // 热替换失败时 ModuleSet 保留旧实例及其有效配置。对账期间不提前
+            // 发布候选基线；即使是 unchanged，也要更新可能被覆盖层遮住的原值。
+            let retained = report
+                .failed
+                .iter()
+                .filter(|failure| failure.action == ReconcileAction::Upgrade)
+                .filter_map(|failure| set.spec(&failure.module_id))
+                .map(|spec| (spec.module_id.clone(), spec.config.clone()))
+                .collect();
+            self.config_service.publish_bases(bases, retained);
+            (report, Arc::new(set.view(entries, revisions)))
         };
-        for entry in &mut entries {
-            if let Some((_, error)) = snapshot.errors.iter().find(|(id, _)| id == &entry.id) {
-                entry.error = Some(error.clone());
-            }
-        }
-        *self
-            .entries
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = entries.clone();
-        *self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = StartedModules {
-            handles: snapshot.handles.clone(),
-            errors: snapshot.errors.clone(),
-        };
+        self.publish(view.clone());
         Ok(ReloadOutcome {
-            started: snapshot,
+            view,
             report,
-            entries,
             origins: config_origins(Some(&tree)),
         })
     }
@@ -825,12 +770,6 @@ pub fn config_origins(tree: Option<&echo_module_loader::LoadedTree>) -> Vec<(Str
         .collect()
 }
 
-impl StaticModuleEntry {
-    pub fn enabled_external(&self) -> bool {
-        self.kind != "builtin" && self.enabled
-    }
-}
-
 /// 启动与重载共用投影，保留禁用条目的诊断信息；不发布环境变量值。
 pub fn publish_entry_metadata(
     host: &agent_module_host::ModuleHost,
@@ -871,6 +810,7 @@ pub fn external_replaced_ids(entries: &[StaticModuleEntry]) -> std::collections:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
 
     /// 唯一临时目录（测试尾部清理；不引入 tempfile 依赖）。
     fn unique_dir(tag: &str) -> std::path::PathBuf {
@@ -972,6 +912,14 @@ enabled = false
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 走 supervisor 实际注册的服务，防止测试只更新了一份独立的基线表。
+    async fn assert_live_config(runtime: &ModuleRuntime, id: &str, expected: Value) {
+        let services = runtime.set.lock().await.supervisor().host_services();
+        let got = services.call(id, "config", "get", json!({})).await.unwrap();
+        assert_eq!(got["config"], expected);
+        assert_eq!(runtime.current_config(id).await, Some(expected));
+    }
+
     /// 动态 specs（模块实例）穿透 modules.toml 休眠门控：无 modules.toml
     /// 但有 extra specs → 仍启动（命令不存在 → 逐条失败记录，runtime 仍在）。
     #[tokio::test]
@@ -979,8 +927,15 @@ enabled = false
         let dir = unique_dir("dynamic");
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let config_path = dir.join("echo-agent-core.toml");
-        let spec = echo_module_host::bootstrap::LaunchSpec {
-            module_id: "adapter-qq-test".to_string(),
+        let id = dir.file_name().unwrap().to_str().unwrap();
+        let data = module_config::ensure_module_dir(id).unwrap();
+        std::fs::write(
+            module_config::config_override_path(&data),
+            r#"{"name":"initial"}"#,
+        )
+        .unwrap();
+        let spec = LaunchSpec {
+            module_id: id.to_string(),
             kind: echo_module_host::bootstrap::LaunchKind::Stdio,
             command: "/nonexistent/agent-module-adapter-qq-test".to_string(),
             args: vec![],
@@ -990,7 +945,7 @@ enabled = false
             socket: None,
             handshake_timeout: None,
         };
-        let runtime = start_with_specs(&config_path, |_| {}, vec![spec])
+        let runtime = start_with_specs(&config_path, |_| {}, vec![spec.clone()])
             .await
             .expect("dynamic specs must wake the runtime");
         assert!(
@@ -1001,7 +956,173 @@ enabled = false
             runtime.started().handles.is_empty(),
             "no handle for a failed launch"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(runtime.dynamic_specs, [spec]);
+        assert_live_config(&runtime, id, json!({"name":"initial"})).await;
+
+        // 动态实例不依赖静态行。重载时要重读覆盖层，reset 后不能残留启动时的值。
+        std::fs::write(dir.join("modules.toml"), "").unwrap();
+        let services = runtime.set.lock().await.supervisor().host_services();
+        services
+            .call(id, "config", "set", json!({"values":{"name":"updated"}}))
+            .await
+            .unwrap();
+        runtime.reload().await.unwrap();
+        assert_live_config(&runtime, id, json!({"name":"updated"})).await;
+        services
+            .call(id, "config", "reset", json!({}))
+            .await
+            .unwrap();
+        runtime.reload().await.unwrap();
+        assert_live_config(&runtime, id, json!({"name":"qq-test"})).await;
+        assert_eq!(
+            runtime.set.lock().await.spec(id).unwrap().env[module_config::DATA_DIR_ENV],
+            data.to_string_lossy()
+        );
+        runtime.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_publishes_changed_and_new_bases_and_removes_deleted_ones() {
+        let dir = unique_dir("bases");
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = dir.join("modules.toml");
+        let a = dir.file_name().unwrap().to_str().unwrap();
+        let b = format!("{a}-new");
+        let row = |id: &str, revision: u32| {
+            format!(
+            "[[module]]\nid='{id}'\nkind='stdio'\ncommand='/nonexistent/test'\n[module.config]\nrevision={revision}\n"
+        )
+        };
+        std::fs::write(&profile, row(a, 1)).unwrap();
+        let runtime = start_with_specs(&dir.join("core.toml"), |_| {}, vec![])
+            .await
+            .unwrap();
+        assert_live_config(&runtime, a, json!({"revision":1})).await;
+
+        // 命令不存在也有受管 spec，不能因为 start 失败而保留旧基线或漏掉新增项。
+        std::fs::write(&profile, row(a, 2) + &row(&b, 3)).unwrap();
+        runtime.reload().await.unwrap();
+        assert_live_config(&runtime, a, json!({"revision":2})).await;
+        assert_live_config(&runtime, &b, json!({"revision":3})).await;
+        std::fs::write(&profile, "[[module").unwrap();
+        assert!(runtime.reload().await.is_err());
+        assert_live_config(&runtime, a, json!({"revision":2})).await;
+        assert_live_config(&runtime, &b, json!({"revision":3})).await;
+
+        std::fs::write(&profile, row(a, 4)).unwrap();
+        runtime.reload().await.unwrap();
+        assert_live_config(&runtime, a, json!({"revision":4})).await;
+        assert_eq!(runtime.current_config(&b).await, None);
+        let services = runtime.set.lock().await.supervisor().host_services();
+        let got = services.call(&b, "config", "get", json!({})).await.unwrap();
+        assert_eq!(got["config"], json!({}));
+        runtime.shutdown().await;
+        std::fs::remove_dir_all(module_config::module_data_dir(a)).unwrap();
+        std::fs::remove_dir_all(module_config::module_data_dir(&b)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 最小 socket 对端：拒绝带 `reject` 的 Hello，其余实例保持到宿主发 Drain。
+    #[cfg(unix)]
+    async fn serve_config_peer(listener: tokio::net::UnixListener) {
+        use echo_module_host::api::{HostToModule, ModuleToHost, Welcome};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let len = socket.read_u32_le().await.unwrap();
+            let mut body = vec![0; len as usize];
+            socket.read_exact(&mut body).await.unwrap();
+            let HostToModule::Hello(hello) = serde_json::from_slice(&body).unwrap() else {
+                panic!("expected Hello");
+            };
+            if hello.config["reject"] == true {
+                continue;
+            }
+            let welcome = ModuleToHost::Welcome(Welcome {
+                protocol: hello.protocol,
+                version: hello.version,
+                module_id: hello.module_id,
+                capabilities: vec![],
+            });
+            for frame in [welcome, ModuleToHost::Ready] {
+                let bytes = serde_json::to_vec(&frame).unwrap();
+                socket.write_u32_le(bytes.len() as u32).await.unwrap();
+                socket.write_all(&bytes).await.unwrap();
+            }
+            // 不能在这里等旧连接排空：热替换会在旧实例仍在跑时发起新握手。
+            tokio::spawn(async move {
+                let _ = socket.read_u32_le().await;
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reload_keeps_old_config_on_failed_upgrade_and_updates_masked_base() {
+        let dir = unique_dir("upgrade");
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = dir.join("modules.toml");
+        let id = dir.file_name().unwrap().to_str().unwrap();
+        let socket = dir.join("peer");
+        let peer = tokio::spawn(serve_config_peer(
+            tokio::net::UnixListener::bind(&socket).unwrap(),
+        ));
+        let write_revision = |revision: u32| {
+            std::fs::write(&profile, format!(
+                "[[module]]\nid='{id}'\nkind='socket'\nsocket={socket:?}\n[module.config]\nrevision={revision}\n"
+            )).unwrap();
+        };
+        write_revision(1);
+        let runtime = start_with_specs(&dir.join("core.toml"), |_| {}, vec![])
+            .await
+            .unwrap();
+        assert!(runtime.handle(id).is_some());
+        let services = runtime.set.lock().await.supervisor().host_services();
+
+        // 同时修改基线与覆盖层。握手拒绝时 config 不能来自新基线或新覆盖。
+        write_revision(2);
+        services
+            .call(id, "config", "set", json!({"values":{"reject":true}}))
+            .await
+            .unwrap();
+        let report = runtime.reload().await.unwrap().report;
+        assert!(report
+            .failed
+            .iter()
+            .any(|failure| failure.action == ReconcileAction::Upgrade));
+        assert_live_config(&runtime, id, json!({"revision":1})).await;
+        let got = services.call(id, "config", "get", json!({})).await.unwrap();
+        assert_eq!(got["overrides"], json!({"reject":true}));
+        services
+            .call(id, "config", "reset", json!({}))
+            .await
+            .unwrap();
+        assert_live_config(&runtime, id, json!({"revision":1})).await;
+
+        // 重试成功后只改被覆盖的字段，ModuleSet 不动，reset 仍须回到最新基线。
+        services
+            .call(id, "config", "set", json!({"values":{"revision":9}}))
+            .await
+            .unwrap();
+        assert_eq!(runtime.reload().await.unwrap().report.upgraded, [id]);
+        assert_live_config(&runtime, id, json!({"revision":9})).await;
+        write_revision(3);
+        assert_eq!(runtime.reload().await.unwrap().report.unchanged, [id]);
+        services
+            .call(id, "config", "reset", json!({}))
+            .await
+            .unwrap();
+        let got = services.call(id, "config", "get", json!({})).await.unwrap();
+        assert_eq!(got["config"], json!({"revision":3}));
+        runtime.reload().await.unwrap();
+        assert_live_config(&runtime, id, json!({"revision":3})).await;
+        runtime.shutdown().await;
+        peer.abort();
+        std::fs::remove_dir_all(module_config::module_data_dir(id)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// reload（运行期对账）：重读 modules.toml → 对账（新增条目被启动尝试、
@@ -1037,8 +1158,13 @@ enabled = false
         assert!(outcome
             .origins
             .contains(&("reload.b".into(), "modules.toml".into())));
-        assert!(outcome.started.errors.iter().any(|(id, _)| id == "reload.b"));
-        assert_eq!(outcome.entries.len(), 2, "entries 按新配置重建");
+        assert!(outcome
+            .view
+            .started
+            .errors
+            .iter()
+            .any(|(id, _)| id == "reload.b"));
+        assert_eq!(outcome.view.entries.len(), 2, "entries 按新配置重建");
         assert!(
             outcome
                 .report

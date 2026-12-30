@@ -107,7 +107,7 @@ impl Agent {
         let host = &self.module_host();
         // Unmount discovered modules that no longer exist.
         for desc in host.descriptors() {
-            if !desc.builtin && desc.enabled && !id_set.contains(&desc.id) {
+            if owned_by_scan(&desc, dir) && desc.enabled && !id_set.contains(&desc.id) {
                 let _ = host.registry.unmount(&desc.id);
             }
         }
@@ -124,7 +124,8 @@ impl Agent {
                 // 此前改 module.toml 不会有任何效果（除非删掉再放回），面板
                 // 上显示的版本/描述/包归属也一直停留在首次挂载的快照。
                 let current = host.descriptors().into_iter().find(|d| d.id == manifest.id);
-                let stale = current.is_some_and(|d| data_module_stale(&d, &manifest));
+                let stale = current
+                    .is_some_and(|d| owned_by_scan(&d, dir) && data_module_stale(&d, &manifest));
                 if !stale {
                     continue;
                 }
@@ -171,4 +172,32 @@ pub(super) fn data_module_stale(
         || current.description != manifest.description
         || current.author != manifest.author
         || current.package != manifest.package_id()
+}
+
+// 目录扫描只可以卸载自己从该目录登记的数据模块。外置实现可能是进程内的动态库。
+fn owned_by_scan(d: &echo_module::ModuleDescriptor, root: &std::path::Path) -> bool {
+    let path = std::path::Path::new(&d.source_path);
+    !d.builtin
+        && d.command.is_empty()
+        && path.starts_with(root)
+        && path.file_name().is_some_and(|name| name == "module.toml")
+}
+
+#[cfg(test)]
+#[test]
+fn directory_scan_never_claims_managed_entries() {
+    use std::path::Path;
+    let root = Path::new("/data");
+    let mut d = echo_module::ModuleDescriptor::from(
+        &echo_module::ModuleManifest::builtin("demo", "demo", "1", "tool", "")
+            .with_builtin_flag(false),
+    );
+    for file in ["/other/module.toml", "/data/modules.toml", ""] {
+        d.source_path = file.into();
+        assert!(!owned_by_scan(&d, root));
+    }
+    d.source_path = "/data/demo/module.toml".into();
+    assert!(owned_by_scan(&d, root));
+    d.command = "/data/demo.so".into();
+    assert!(!owned_by_scan(&d, root));
 }

@@ -1,13 +1,7 @@
 //! 模块包安装 / 卸载（面板「设置 → 模块 → 添加模块 / 卸载」的后端）。
 //!
-//! ## 一次安装要走的五步
-//!
-//! ```text
-//! 来源 ──► 包目录 ──► 校验+落存储区 ──► 面板扩展 ──► modules.toml ──► 重载
-//!  dir     （源码仓先      echo-module-package   panel-extensions/   upsert      对账
-//!  git      构建打包）      ModuleStore           <id>/index.js       一行          ReloadModules
-//!  tar.gz
-//! ```
+//! 包目录 → 校验和不可变发布 → 登记配置 → 重载并核对目标 → 更新可选界面及清理旧代次。
+//! 配置停用的条目只登记，不伪造运行成功，不清理旧版本。
 //!
 //! 来源有三种（本地文件夹 / git 仓库 / 二进制包），后两种要先构建或解包——
 //! 统一收束成「一个符合 [`echo_module_package::PackageManifest`] 的包目录」再走
@@ -40,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use agent_module_loop::process_commands::ModuleReloadFn;
+use crate::module_receipt::ReconcileFn;
 use agent_module_management::protocol::{BackendEvent, ModuleSource};
 use echo_module_package::archive;
 use echo_module_package::manifest::{host_arch, host_os, PackageManifest};
@@ -53,7 +47,7 @@ pub struct ModulePackageService {
     config_path: PathBuf,
     store: ModuleStore,
     work_root: PathBuf,
-    reload: ModuleReloadFn,
+    reload: ReconcileFn,
     modules: Arc<agent_module_host::ModuleHost>,
     emit: Arc<dyn Fn(BackendEvent) + Send + Sync>,
     busy: tokio::sync::Mutex<()>,
@@ -63,7 +57,7 @@ impl ModulePackageService {
     /// 组合根接线用构造：存储区 / 临时区从 Core 数据根推导。
     pub fn new(
         config_path: PathBuf,
-        reload: ModuleReloadFn,
+        reload: ReconcileFn,
         modules: Arc<agent_module_host::ModuleHost>,
         emit: Arc<dyn Fn(BackendEvent) + Send + Sync>,
     ) -> Arc<Self> {
@@ -83,7 +77,7 @@ impl ModulePackageService {
         config_path: PathBuf,
         store: ModuleStore,
         work_root: PathBuf,
-        reload: ModuleReloadFn,
+        reload: ReconcileFn,
         modules: Arc<agent_module_host::ModuleHost>,
         emit: Arc<dyn Fn(BackendEvent) + Send + Sync>,
     ) -> Arc<Self> {
@@ -225,6 +219,13 @@ impl ModulePackageService {
         let install_source = install_source_of(source);
         self.progress(label, "verify", "校验包内容与 sha256…", false, true);
         let record = tokio::task::spawn_blocking(move || {
+            let manifest = PackageManifest::load(&pkg.join("module.toml"))?;
+            if let Some(protocol) = manifest.protocol {
+                let current = echo_module_host::api::PROTOCOL_VERSION;
+                if !echo_module_host::api::compatible(current, protocol) {
+                    return Err(format!("模块协议版本 {protocol} 不兼容（当前 {current}）"));
+                }
+            }
             let mut claimed = None;
             let result = service
                 .store
@@ -255,9 +256,6 @@ impl ModulePackageService {
             true,
         );
 
-        // ③ 面板扩展（可选）
-        let panel_note = self.install_panel_ui(&package_dir, &record);
-
         // ④ modules.toml 登记（保格式、只动这一行）
         let modules_toml = self.modules_toml_path();
         modules_toml::upsert_row(&modules_toml, &record.id, &record.name, &record.entry)
@@ -265,19 +263,34 @@ impl ModulePackageService {
 
         // ⑤ 对账重载（起新模块 / 停旧模块 / 热替换）
         self.progress(label, "reload", "重载模块配置…", false, true);
-        let summary = (self.reload)().await.map_err(|error| {
+        let receipt = (self.reload)().await.map_err(|error| {
             // 重载可能部分生效，且配置写锁已释放。不能据旧快照推断当前
             // 行、安装记录或 UI 的归属；不做补偿写入，也不清理任何版本。
             pending(format!("{} v{} 已落盘并写入 modules.toml，但重载失败：{error}；运行状态未确认，未回滚配置或删除文件",record.id,record.version))
         })?;
         let current = modules_toml::find_row(&modules_toml, &record.id).map_err(pending)?;
-        if current.and_then(|row| row.command).as_ref() != Some(&record.entry)
+        if !current
+            .as_ref()
+            .is_some_and(|row| row.kind == "stdio" && row.command.as_ref() == Some(&record.entry))
             || self.store.read_record(&record.id).as_ref() != Some(&record)
         {
             return Err(pending(
                 "重载期间模块入口或安装记录已改变，未清理旧版本".into(),
             ));
         }
+        if current.as_ref().is_some_and(|r| !r.enabled) {
+            receipt.disabled(&record.id).map_err(pending)?;
+            self.release_marker(&record.id, "已登记，保留停用状态")?;
+            return Ok(format!(
+                "{} 已安装，配置仍为停用，未启动或清理旧版本",
+                record.id
+            ));
+        }
+        let summary = receipt.installed(&record).map_err(pending)?;
+        let panel_note = self.install_panel_ui(
+            &self.store.version_dir(&record.id, &record.version),
+            &record,
+        );
         self.store
             .prune_versions(&record.id, &record.version)
             .map_err(pending)?;
@@ -556,7 +569,11 @@ impl ModulePackageService {
                 "没有找到 {id}：它既不是面板安装的模块，也不在 modules.toml 里"
             ));
         }
-        let reloaded = (self.reload)().await.map_err(pending)?;
+        let reloaded = (self.reload)()
+            .await
+            .map_err(pending)?
+            .removed(id)
+            .map_err(pending)?;
         // 重载成功且记录没被替换才清理文件。重载失败时保留原件供人工恢复。
         if let Some(previous) = &record {
             if modules_toml::find_row(&modules_toml, id)
@@ -908,11 +925,18 @@ mod tests {
                 events.lock().unwrap().push(event);
             })
         };
-        let reload: ModuleReloadFn = {
+        let reload: ReconcileFn = {
             let reloads = reloads.clone();
+            let test_store = ModuleStore::new(store_root.clone());
+            let config = config_path.with_file_name("modules.toml");
             Arc::new(move || {
                 reloads.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok("模块配置已重载".to_string()) })
+                let active = test_store.records().into_iter().find(|r| {
+                    modules_toml::find_row(&config, &r.id)
+                        .unwrap()
+                        .is_some_and(|row| row.enabled)
+                });
+                Box::pin(async move { Ok(crate::module_receipt::Receipt::simulated(active)) })
             })
         };
         let modules = Arc::new(agent_module_host::ModuleHost::new());
@@ -1208,6 +1232,100 @@ mod tests {
         assert!(other.claim_marker(id).is_err());
         std::fs::remove_dir_all(h.root).unwrap();
     }
+    #[tokio::test]
+    async fn incompatible_declared_protocol_is_rejected_before_writes() {
+        let h = harness("bad-protocol");
+        let id = "demo.mismatch";
+        let pkg = make_package(&h.root, id, "1.0.0");
+        let path = pkg.join("module.toml");
+        let mut manifest = PackageManifest::load(&path).unwrap();
+        manifest.protocol = Some(echo_module_host::api::PROTOCOL_VERSION + 1);
+        std::fs::write(path, manifest.to_toml().unwrap()).unwrap();
+        let src = ModuleSource::Dir {
+            path: pkg.display().to_string(),
+        };
+        assert!(h
+            .service
+            .install_inner(&src, id)
+            .await
+            .unwrap_err()
+            .contains("不兼容"));
+        assert!(!h.service.pending_marker(id).exists());
+        assert!(!h.service.store.module_dir(id).exists());
+        assert!(!h.service.modules_toml_path().exists());
+        std::fs::remove_dir_all(h.root).unwrap();
+    }
+
+    /// 用旧版 Fabric 的真实 stdio 对端，串联包发布、加载、逐目标回执与旧文件清理。
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "set FABRIC_LEGACY_PEER to the v0.21.1 echo-module-test-peer executable"]
+    async fn legacy_peer_same_version_and_unrelated_failure() {
+        use crate::module_receipt::Receipt;
+        use crate::modules_runtime::start_with_specs;
+        let peer = std::env::var_os("FABRIC_LEGACY_PEER").expect("missing old peer");
+        let mut h = harness("legacy");
+        let id = format!("legacy.demo.{}", std::process::id());
+        let other = format!("legacy.other.{}", std::process::id());
+        let path = h.service.modules_toml_path();
+        modules_toml::upsert_row(&path, &other, "broken", "/nonexistent/legacy").unwrap();
+        let runtime = Arc::new(
+            start_with_specs(&h.config_path, |_| {}, vec![])
+                .await
+                .unwrap(),
+        );
+        let rt = runtime.clone();
+        Arc::get_mut(&mut h.service).unwrap().reload = Arc::new(move || {
+            let rt = rt.clone();
+            Box::pin(async move {
+                let out = rt.reload().await?;
+                Ok(Receipt::capture(out.report, &out.view, Default::default()))
+            })
+        });
+        let pkg = make_package(&h.root, &id, "1.0.0");
+        let mp = pkg.join("module.toml");
+        let mut m = PackageManifest::load(&mp).unwrap();
+        let bin = pkg.join(&m.targets[0].entry);
+        std::fs::copy(&peer, &bin).unwrap();
+        let src = ModuleSource::Dir {
+            path: pkg.display().to_string(),
+        };
+        let mut update = || {
+            m.targets[0].sha256 = sha256_file(&bin).unwrap();
+            std::fs::write(&mp, m.to_toml().unwrap()).unwrap();
+        };
+        update();
+        let first = h.service.install_inner(&src, &id).await.unwrap();
+        assert!(first.contains(&other));
+        let r1 = h.service.store.read_record(&id).unwrap();
+        assert!(runtime.handle(&id).unwrap().observe().ready());
+        // 同一版本不同入口内容（旧对端增加事件订阅）。
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nexec '{}' --subscribe-events\n",
+                Path::new(&peer).display()
+            ),
+        )
+        .unwrap();
+        update();
+        h.service.install_inner(&src, &id).await.unwrap();
+        let r2 = h.service.store.read_record(&id).unwrap();
+        assert_ne!(r2.entry, r1.entry);
+        assert!(!Path::new(&r1.entry).exists());
+        let observation = runtime.handle(&id).unwrap().observe();
+        assert!(observation.ready() && observation.subscriptions.iter().any(|s| s == "peer/ping"));
+        assert!(!h.service.pending_marker(&id).exists());
+        h.service.uninstall_inner(&id).await.unwrap();
+        assert!(runtime.handle(&id).is_none());
+        assert!(!Path::new(&r2.entry).exists());
+        runtime.shutdown().await;
+        for key in [&id, &other] {
+            let _ = std::fs::remove_dir(crate::module_config::module_data_dir(key));
+        }
+        std::fs::remove_dir_all(h.root).unwrap();
+    }
+
     #[tokio::test]
     async fn framework_receipt_lifecycle_and_ownership() {
         let h = harness("framework");
