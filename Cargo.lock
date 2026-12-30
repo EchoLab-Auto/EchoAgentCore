@@ -51,9 +51,9 @@ version = "0.3.15"
 dependencies = [
  "async-trait",
  "dashmap",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "echo-protocol",
  "futures-util",
  "hex",
@@ -89,9 +89,9 @@ dependencies = [
  "agent-module-workspace",
  "async-trait",
  "echo-config",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "echo-module-host",
  "echo-session",
  "parking_lot",
@@ -122,9 +122,9 @@ dependencies = [
  "chrono",
  "dashmap",
  "echo-config",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "echo-module-host",
  "echo-session",
  "echo-test-utils",
@@ -148,9 +148,9 @@ version = "0.3.15"
 dependencies = [
  "agent-module-federation",
  "anyhow",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "echo-protocol",
  "futures-util",
  "serde",
@@ -166,7 +166,7 @@ version = "0.3.15"
 dependencies = [
  "async-trait",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "echo-module-sdk",
  "rmcp",
  "serde",
@@ -179,11 +179,11 @@ dependencies = [
 [[package]]
 name = "agent-module-panel"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=03ecb8b19a69752f3ddcd2be671cc0bfc26b119b#03ecb8b19a69752f3ddcd2be671cc0bfc26b119b"
+source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=ed2ce7e246e0d32cb489508d914878044c8d0dbc#ed2ce7e246e0d32cb489508d914878044c8d0dbc"
 dependencies = [
  "anyhow",
- "echo-context",
- "echo-module",
+ "echo-context 0.22.0",
+ "echo-module 0.22.0",
  "echo-web-server",
  "serde",
  "serde_json",
@@ -197,7 +197,7 @@ version = "0.1.0"
 source = "git+https://github.com/EchoLab-Auto/agent-module-prodoc?branch=main#523d38b2f651cf459a95c5cfce7a6cf96700faa4"
 dependencies = [
  "echo-defs",
- "echo-module",
+ "echo-module 0.21.1",
  "rmcp",
  "serde",
  "serde_json",
@@ -216,9 +216,9 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "echo-config",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "futures-util",
  "rand 0.10.5",
  "reqwest",
@@ -238,9 +238,9 @@ version = "0.3.15"
 dependencies = [
  "async-trait",
  "chrono",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "reqwest",
  "serde",
  "serde_json",
@@ -255,9 +255,9 @@ name = "agent-module-sanitize"
 version = "0.3.15"
 dependencies = [
  "aho-corasick",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "regex",
  "tracing",
 ]
@@ -267,8 +267,8 @@ name = "agent-module-self-update"
 version = "0.3.15"
 dependencies = [
  "agent-module-management",
- "echo-context",
- "echo-module",
+ "echo-context 0.22.0",
+ "echo-module 0.22.0",
  "serde_json",
  "tokio",
 ]
@@ -281,9 +281,9 @@ dependencies = [
  "async-trait",
  "chrono",
  "dashmap",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "echo-session",
  "parking_lot",
  "proptest",
@@ -301,9 +301,9 @@ dependencies = [
  "agent-module-tools",
  "async-trait",
  "chrono",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "libc",
  "parking_lot",
  "regex",
@@ -319,9 +319,9 @@ dependencies = [
  "agent-module-management",
  "async-trait",
  "chrono",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "serde",
  "serde_json",
  "thiserror",
@@ -342,9 +342,9 @@ dependencies = [
  "async-trait",
  "chrono",
  "dashmap",
- "echo-context",
+ "echo-context 0.21.1",
  "echo-defs",
- "echo-module",
+ "echo-module 0.21.1",
  "echo-protocol",
  "serde_json",
  "tokio",
@@ -360,9 +360,9 @@ dependencies = [
  "agent-module-management",
  "async-trait",
  "echo-config",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "echo-test-utils",
  "libc",
  "regex",
@@ -381,9 +381,9 @@ version = "0.3.15"
 dependencies = [
  "agent-module-management",
  "chrono",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "serde_json",
  "tokio",
  "tracing",
@@ -394,9 +394,9 @@ name = "agent-module-workspace"
 version = "0.1.0"
 source = "git+https://github.com/EchoLab-Auto/agent-module-workspace?rev=d1d6033fd699ad91c1fa7f595a256c89c32baea1#d1d6033fd699ad91c1fa7f595a256c89c32baea1"
 dependencies = [
- "echo-context",
+ "echo-context 0.21.1",
  "echo-defs",
- "echo-module",
+ "echo-module 0.21.1",
  "serde",
  "serde_json",
  "tokio",
@@ -1240,12 +1240,12 @@ dependencies = [
  "chrono",
  "clap",
  "echo-config",
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "echo-module-host",
  "echo-module-loader",
- "echo-module-package",
+ "echo-module-package 0.3.15",
  "echo-session",
  "flate2",
  "futures-util",
@@ -1279,12 +1279,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "echo-context"
+version = "0.22.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.22.0#de3793134699218ec0ba37c6b62369f3151737d9"
+dependencies = [
+ "dashmap",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "echo-defs"
 version = "0.3.15"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "echo-context",
+ "echo-context 0.22.0",
  "proptest",
  "serde",
  "serde_json",
@@ -1300,8 +1310,22 @@ name = "echo-module"
 version = "0.21.1"
 source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.21.1#9d85a6be6c39c7d97a6b5d7ab8fb9c99e2f1574d"
 dependencies = [
- "echo-context",
- "echo-module-api",
+ "echo-context 0.21.1",
+ "echo-module-api 0.21.1",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml 0.8.23",
+ "tracing",
+]
+
+[[package]]
+name = "echo-module"
+version = "0.22.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.22.0#de3793134699218ec0ba37c6b62369f3151737d9"
+dependencies = [
+ "echo-context 0.22.0",
+ "echo-module-api 0.22.0",
  "serde",
  "serde_json",
  "thiserror",
@@ -1319,13 +1343,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "echo-module-api"
+version = "0.22.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.22.0#de3793134699218ec0ba37c6b62369f3151737d9"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "echo-module-host"
-version = "0.21.1"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.21.1#9d85a6be6c39c7d97a6b5d7ab8fb9c99e2f1574d"
+version = "0.22.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.22.0#de3793134699218ec0ba37c6b62369f3151737d9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "echo-module-api",
+ "echo-module-api 0.22.0",
  "echo-module-loader",
  "libc",
  "libloading",
@@ -1337,8 +1370,8 @@ dependencies = [
 
 [[package]]
 name = "echo-module-loader"
-version = "0.21.1"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.21.1#9d85a6be6c39c7d97a6b5d7ab8fb9c99e2f1574d"
+version = "0.22.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.22.0#de3793134699218ec0ba37c6b62369f3151737d9"
 dependencies = [
  "serde",
  "serde_json",
@@ -1351,24 +1384,34 @@ name = "echo-module-package"
 version = "0.3.15"
 dependencies = [
  "clap",
+ "echo-module-package 0.22.0",
+ "serde",
+ "serde_json",
+ "toml 1.2.3+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
+]
+
+[[package]]
+name = "echo-module-package"
+version = "0.22.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.22.0#de3793134699218ec0ba37c6b62369f3151737d9"
+dependencies = [
  "flate2",
  "hex",
  "serde",
- "serde_json",
  "sha2",
  "tar",
- "toml 1.2.3+spec-1.1.0",
- "toml_edit 0.25.22+spec-1.1.0",
- "walkdir",
+ "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]
 name = "echo-module-sdk"
-version = "0.21.1"
-source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.21.1#9d85a6be6c39c7d97a6b5d7ab8fb9c99e2f1574d"
+version = "0.22.0"
+source = "git+https://github.com/EchoLab-Auto/echo-fabric-arch?tag=v0.22.0#de3793134699218ec0ba37c6b62369f3151737d9"
 dependencies = [
  "async-trait",
- "echo-module-api",
+ "echo-module-api 0.22.0",
  "serde",
  "serde_json",
  "thiserror",
@@ -1380,7 +1423,7 @@ dependencies = [
 name = "echo-protocol"
 version = "0.3.15"
 dependencies = [
- "echo-context",
+ "echo-context 0.22.0",
  "echo-defs",
  "serde",
  "serde_json",
@@ -1394,7 +1437,7 @@ version = "0.3.15"
 dependencies = [
  "chrono",
  "echo-defs",
- "echo-module",
+ "echo-module 0.22.0",
  "proptest",
  "serde",
  "serde_json",
@@ -1413,7 +1456,7 @@ dependencies = [
 [[package]]
 name = "echo-web-server"
 version = "0.1.0"
-source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=03ecb8b19a69752f3ddcd2be671cc0bfc26b119b#03ecb8b19a69752f3ddcd2be671cc0bfc26b119b"
+source = "git+https://github.com/EchoLab-Auto/EchoAgentPanel?rev=ed2ce7e246e0d32cb489508d914878044c8d0dbc#ed2ce7e246e0d32cb489508d914878044c8d0dbc"
 dependencies = [
  "anyhow",
  "axum",
@@ -3844,7 +3887,6 @@ checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
 dependencies = [
  "filetime",
  "libc",
- "xattr",
 ]
 
 [[package]]
@@ -4957,16 +4999,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "xattr"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
-dependencies = [
- "libc",
- "rustix",
-]
 
 [[package]]
 name = "yoke"

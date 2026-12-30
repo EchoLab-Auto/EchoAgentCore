@@ -12,76 +12,76 @@
 //! 未知字段一律忽略（源码清单里的 `builtin` / `requires` / `provides` 等
 //! 进程内词汇不参与打包）：包清单只关心**怎么把二进制放上去、怎么校验**。
 
-use std::path::{Component, Path};
+use std::path::Path;
 
+use fabric_package::manifest::{self, PackageManifest as CommonManifest};
+pub use fabric_package::manifest::{
+    host_arch, host_os, is_sha256_hex, validate_module_id, validate_platform,
+    validate_relative_path, validate_version, PackageTarget, PACKAGE_SCHEMA,
+};
 use serde::{Deserialize, Serialize};
-
-/// 当前包清单格式版本。
-pub const PACKAGE_SCHEMA: u32 = 1;
-
-/// 当前主机的 `os` 维（与 `[[target]].os` 对齐）。
-pub fn host_os() -> &'static str {
-    std::env::consts::OS
-}
-
-/// 当前主机的 `arch` 维（与 `[[target]].arch` 对齐）。
-pub fn host_arch() -> &'static str {
-    std::env::consts::ARCH
-}
 
 /// 模块包清单（`module.toml`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "WireManifest", into = "WireManifest")]
 pub struct PackageManifest {
     /// 格式版本；缺省 1。
-    #[serde(default = "default_schema")]
     pub schema: u32,
     /// 稳定身份：必须与模块握手时自报的 id 一致（宿主本来就会校验）。
     pub id: String,
     /// 显示名。
-    #[serde(default)]
     pub name: String,
     /// 包版本（打包时取自 Cargo.toml；模块进程也报同一个版本）。
-    #[serde(default)]
     pub version: String,
     /// 能力类别（宿主词汇：`tool` / `skill` / …）。
-    #[serde(default)]
     pub kind: String,
     /// 描述。
-    #[serde(default)]
     pub description: String,
     /// 作者。
-    #[serde(default)]
     pub author: String,
     /// 来源标签（`outside` / `inner`）。
-    #[serde(default)]
     pub tag: String,
     /// 模块帧协议版本（可选；安装时预检）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<u32>,
     /// 平台入口表：每个平台一条 `[[target]]`。
-    #[serde(default, rename = "target", skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<PackageTarget>,
     /// 面板 UI 扩展（可选）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panel_ui: Option<PackagePanelUi>,
 }
 
-fn default_schema() -> u32 {
-    PACKAGE_SCHEMA
+// 保留 Rust 字面量构造方式；线上字段、默认值和平台表由 Fabric 解析和序列化。
+#[derive(Serialize, Deserialize)]
+struct WireManifest {
+    #[serde(flatten)]
+    common: CommonManifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panel_ui: Option<PackagePanelUi>,
 }
 
-/// 某个平台的包入口。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackageTarget {
-    /// 目标操作系统（`linux` / `macos` / `windows`）。
-    pub os: String,
-    /// 目标架构（`x86_64` / `aarch64`）。
-    pub arch: String,
-    /// 相对**包根**的入口路径（如 `bin/linux-x86_64/agent-module-checklist`）。
-    pub entry: String,
-    /// 入口文件的 sha256（小写十六进制，64 位）。
-    #[serde(default)]
-    pub sha256: String,
+impl From<WireManifest> for PackageManifest {
+    fn from(wire: WireManifest) -> Self {
+        Self::with_panel(wire.common, wire.panel_ui)
+    }
+}
+
+impl From<PackageManifest> for WireManifest {
+    fn from(value: PackageManifest) -> Self {
+        Self {
+            common: CommonManifest {
+                schema: value.schema,
+                id: value.id,
+                name: value.name,
+                version: value.version,
+                kind: value.kind,
+                description: value.description,
+                author: value.author,
+                tag: value.tag,
+                protocol: value.protocol,
+                targets: value.targets,
+            },
+            panel_ui: value.panel_ui,
+        }
+    }
 }
 
 /// 面板 UI 扩展的描述（可选）。
@@ -99,6 +99,26 @@ fn default_sdk_version() -> String {
 }
 
 impl PackageManifest {
+    pub(crate) fn with_panel(common: CommonManifest, panel_ui: Option<PackagePanelUi>) -> Self {
+        Self {
+            schema: common.schema,
+            id: common.id,
+            name: common.name,
+            version: common.version,
+            kind: common.kind,
+            description: common.description,
+            author: common.author,
+            tag: common.tag,
+            protocol: common.protocol,
+            targets: common.targets,
+            panel_ui,
+        }
+    }
+
+    pub(crate) fn into_common(self) -> CommonManifest {
+        WireManifest::from(self).common
+    }
+
     /// 解析清单文本。
     pub fn parse(text: &str) -> Result<Self, String> {
         toml::from_str::<Self>(text).map_err(|error| format!("module.toml 解析失败：{error}"))
@@ -106,9 +126,7 @@ impl PackageManifest {
 
     /// 读一个 `module.toml` 文件。
     pub fn load(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("读取 {} 失败：{error}", path.display()))?;
-        Self::parse(&text)
+        Self::parse(&manifest::read_manifest(path)?)
     }
 
     /// 序列化为 TOML 文本（打包时写包清单）。
@@ -128,41 +146,12 @@ impl PackageManifest {
 
     /// 指定平台的入口。
     pub fn target_for(&self, os: &str, arch: &str) -> Option<&PackageTarget> {
-        self.targets
-            .iter()
-            .find(|target| target.os == os && target.arch == arch)
+        manifest::target_for(&self.targets, os, arch)
     }
 
     /// 按「可直接安装的包」校验：缺字段、路径越界、sha256 形状不对都拒绝。
     pub fn validate_package(&self) -> Result<(), String> {
-        if self.schema == 0 || self.schema > PACKAGE_SCHEMA {
-            return Err(format!(
-                "不支持的包格式版本 {}（本机支持到 {}）",
-                self.schema, PACKAGE_SCHEMA
-            ));
-        }
-        validate_module_id(&self.id)?;
-        if self.name.trim().is_empty() {
-            return Err("module.toml 缺少 name".to_string());
-        }
-        if self.version.trim().is_empty() {
-            return Err("module.toml 缺少 version".to_string());
-        }
-        if self.targets.is_empty() {
-            return Err("module.toml 没有 [[target]] 平台入口".to_string());
-        }
-        for target in &self.targets {
-            if target.os.trim().is_empty() || target.arch.trim().is_empty() {
-                return Err("[[target]] 需要 os 与 arch".to_string());
-            }
-            validate_relative_path(&target.entry, "target.entry")?;
-            if !is_sha256_hex(&target.sha256) {
-                return Err(format!(
-                    "[[target]] {}-{} 的 sha256 不是 64 位小写十六进制",
-                    target.os, target.arch
-                ));
-            }
-        }
+        self.clone().into_common().validate_package()?;
         if let Some(ui) = &self.panel_ui {
             validate_relative_path(&ui.bundle, "panel_ui.bundle")?;
             if ui.sdk_version.trim().is_empty() {
@@ -171,52 +160,6 @@ impl PackageManifest {
         }
         Ok(())
     }
-}
-
-/// 模块 id 必须能直接当目录名：只允许字母数字与 `.` `-` `_`。
-pub fn validate_module_id(id: &str) -> Result<(), String> {
-    if id.trim().is_empty() {
-        return Err("模块 id 不能为空".to_string());
-    }
-    if id == "." || id == ".." || id.len() > 128 {
-        return Err(format!("模块 id `{id}` 不能用作目录名"));
-    }
-    if !id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    {
-        return Err(format!(
-            "模块 id `{id}` 含非法字符（只允许字母、数字、`.`、`-`、`_`）"
-        ));
-    }
-    Ok(())
-}
-
-/// 包内相对路径必须是纯「正常」分段：不得绝对、不得含 `..` / 根 / 盘符。
-pub fn validate_relative_path(path: &str, what: &str) -> Result<(), String> {
-    if path.trim().is_empty() {
-        return Err(format!("{what} 不能为空"));
-    }
-    let parsed = Path::new(path);
-    if parsed.is_absolute() {
-        return Err(format!("{what} 必须是相对路径：{path}"));
-    }
-    let mut normal = 0usize;
-    for component in parsed.components() {
-        match component {
-            Component::Normal(_) => normal += 1,
-            _ => return Err(format!("{what} 含非法路径分段：{path}")),
-        }
-    }
-    if normal == 0 {
-        return Err(format!("{what} 不是有效路径：{path}"));
-    }
-    Ok(())
-}
-
-/// 是否 64 位小写十六进制 sha256。
-pub fn is_sha256_hex(text: &str) -> bool {
-    text.len() == 64 && text.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
 }
 
 #[cfg(test)]

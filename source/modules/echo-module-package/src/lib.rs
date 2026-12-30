@@ -1,7 +1,8 @@
 //! # echo-module-package —— 外部模块的包格式与安装存储
 //!
 //! 外部模块（进程外 stdio 模块）从「一个裸二进制 + 手写 `modules.toml`」升级成
-//! **可分发、可校验、可安装**的包。本 crate 是包格式的唯一真值，三处共用：
+//! **可分发、可校验、可安装**的包。通用清单、归档和不可变发布由 Fabric 提供。
+//! 本 crate 保持旧的 CLI 和 Rust 接口，负责宿主特有的元数据、来源权限与持久化：
 //!
 //! | 谁 | 用什么 |
 //! |---|---|
@@ -21,7 +22,7 @@
 //! `module.toml` 在模块源码仓里本来就有（id / name / kind / description）；
 //! 打包时补上 `version`（取 Cargo.toml）、`[[target]]`（平台入口 + sha256）与
 //! 可选的 `[panel_ui]`。安装时校验清单与入口 sha256，再放进存储区
-//! `<data>/echo-agent-core/module-store/<id>/<version>/`。
+//! `<data>/echo-agent-core/module-store/<id>/.pkg-sha256-<目录摘要>/`。
 //!
 //! ## 边界
 //!
@@ -31,7 +32,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub mod archive;
+pub use fabric_package::archive;
 pub mod manifest;
 pub mod modules_toml;
 pub mod pack;
