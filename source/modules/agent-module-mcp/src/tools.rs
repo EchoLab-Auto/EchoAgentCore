@@ -270,4 +270,37 @@ mod tests {
         assert_eq!(restored.entries().len(), 1);
         assert_eq!(restored.entries()[0].description, "read 的说明");
     }
+
+    #[test]
+    fn live_list_replaces_same_fingerprint_cache_including_schema() {
+        let server = spec("fs");
+        let mut old = ToolTable::new("mcp__");
+        old.install(&server, vec![tool("read"), tool("removed")]);
+        let mut table = ToolTable::new("mcp__");
+        table.seed_from_cache(&old.to_cache(), std::slice::from_ref(&server));
+        assert!(table.find("mcp__fs__removed").is_some());
+        let changed = serde_json::from_value(serde_json::json!({
+            "name": "read", "inputSchema": {"type": "object", "required": ["path"]}
+        }))
+        .unwrap();
+        table.install(&server, vec![changed]);
+        let cache = table.to_cache();
+        let mut restored = ToolTable::new("mcp__");
+        restored.seed_from_cache(&cache, &[server]);
+        for current in [&table, &restored] {
+            assert!(current.find("mcp__fs__removed").is_none());
+            let read = current.find("mcp__fs__read").unwrap();
+            assert_eq!(read.input_schema["required"][0], "path");
+        }
+    }
+
+    #[test]
+    fn colliding_names_are_stable_across_list_order() {
+        let mut table = ToolTable::new("mcp__");
+        for names in [["a.b", "a b"], ["a b", "a.b"]] {
+            table.install(&spec("fs"), names.into_iter().map(tool).collect());
+            assert_eq!(table.find("mcp__fs__a_b").unwrap().original, "a b");
+            assert_eq!(table.find("mcp__fs__a_b_2").unwrap().original, "a.b");
+        }
+    }
 }

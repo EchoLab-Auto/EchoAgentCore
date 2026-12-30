@@ -54,7 +54,8 @@ pub fn assign(prefix: &str, server: &str, tool: &str, taken: &mut std::collectio
     };
     if taken.contains(&candidate) {
         // 同一 server 里两个工具截断后撞车：加序号。序号本身也要让位给长度上限。
-        for index in 2..1000u32 {
+        // 不能在 _999 耗尽后退回已占用的原名。
+        for index in 2usize.. {
             let suffix = format!("_{index}");
             let room = MAX_TOOL_NAME_LEN.saturating_sub(suffix.len());
             let head: String = candidate.chars().take(room).collect();
@@ -157,5 +158,16 @@ mod tests {
         // 前缀 5 字符 + 两个空片段各补一个 `_` + 分隔符 `__`。
         assert_eq!(name, "mcp______");
         assert!(!name.is_empty());
+    }
+
+    #[test]
+    fn suffix_search_continues_past_999() {
+        let mut set = taken();
+        set.insert("mcp__srv__dup".into());
+        for index in 2..=999 {
+            set.insert(format!("mcp__srv__dup_{index}"));
+        }
+        assert_eq!(assign("mcp__", "srv", "dup", &mut set), "mcp__srv__dup_1000");
+        assert_eq!(set.len(), 1000);
     }
 }

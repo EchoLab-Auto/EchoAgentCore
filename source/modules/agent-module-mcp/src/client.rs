@@ -268,6 +268,9 @@ fn spawn_stdio_transport(spec: &ServerSpec) -> Result<rmcp::transport::TokioChil
         ));
     };
     let mut command = tokio::process::Command::new(program);
+    // rmcp 的进程组清理依赖异步任务；runtime 退出时任务可能来不及运行。
+    // 保留 rmcp 正常清理路径，直接子进程另由 Tokio 在句柄析构时兜底。
+    command.kill_on_drop(true);
     command.args(&spec.args);
     for (key, value) in &spec.env {
         command.env(key, value);
@@ -521,5 +524,31 @@ mod tests {
         // 编译期守一点：`RunningService` 必须能从 `rmcp::service` 取到（升级
         // SDK 时路径搬家的第一现场）。
         fn _assert_type(_: Option<Arc<RunningService<RoleClient, ()>>>) {}
+    }
+
+    // 当前线程 runtime 退出前不再 poll，rmcp Drop 投递的异步 kill 没有执行机会。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdio_child_stops_even_when_cleanup_task_never_runs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pid = {
+            let _entered = runtime.enter();
+            // 不读 stdin；即使回归也会自行退出。
+            let child = spawn_stdio_transport(&spec("/bin/sleep", &["3"])).unwrap();
+            child.id().unwrap()
+        };
+        drop(runtime);
+        let status = format!("/proc/{pid}/status");
+        for _ in 0..100 {
+            match std::fs::read_to_string(&status) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Ok(s) if s.contains("State:\tZ") => return,
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("stdio child {pid} still running after runtime shutdown");
     }
 }
