@@ -398,6 +398,23 @@ fn describe_change(change: &echo_context::Change) -> String {
 }
 
 async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
+    // kill_on_drop 只是运输层兜底，不能替代协议 Drain。正常关机仍在内层
+    // 人格收尾后、宿主服务释放前执行 shutdown，不在这里重复关停。
+    let mut rollback = None;
+    let result = run_core_inner(args, cfg, &mut rollback).await;
+    if result.is_err() {
+        if let Some(runtime) = rollback {
+            runtime.shutdown().await;
+        }
+    }
+    result
+}
+
+async fn run_core_inner(
+    args: Args,
+    cfg: CoreConfig,
+    rollback: &mut Option<Arc<modules_runtime::ModuleRuntime>>,
+) -> Result<()> {
     let log_reload = init_tracing(&cfg.logging)?;
     // 级别热更新（2026-10 日志治理）：`SIGHUP` 重读 `[logging].level`，
     // 免去为开 debug 而重启进程（重启要等在途回复 drain，最长 180s）。
@@ -1315,6 +1332,8 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
         )
         .await
         .map(std::sync::Arc::new);
+    // 后续任意 `?` / `return Err` 都必须排空本次启动的模块。
+    *rollback = module_runtime.clone();
     // P1（2026-10 实例模块化）：把模块的模块实例贡献注册进
     // `InstanceRegistry`（与内置模块实例同册）。
     let module_instances: Vec<modules_runtime::RemoteInstanceHandle> = module_runtime
@@ -3144,7 +3163,16 @@ async fn run_core(args: Args, cfg: CoreConfig) -> Result<()> {
             core_agent.clone(),
             supervisor.manager(),
         )))
-        .await?;
+        .await;
+    let deployment_control = match deployment_control {
+        Ok(control) => control,
+        Err(error) => {
+            // 管理面已可提交模块操作。先停止收命令，再由外层排空模块。
+            pump.abort();
+            let _ = pump.await;
+            return Err(error);
+        }
+    };
 
     // ---- Auto-start instance instances if enabled ----
     // 接线完成，标记 wired：此后实例模块的运行期 enable 才会真正
