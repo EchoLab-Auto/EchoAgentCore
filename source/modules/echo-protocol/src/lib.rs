@@ -63,6 +63,9 @@ pub mod protocol {
     pub use crate::event::*;
 }
 
+/// 管理面线协议修订号，独立于 Core 软件版本；仅在握手响应中声明。
+pub const MANAGEMENT_PROTOCOL_REVISION: u32 = 1;
+
 /// 协议模块（`kind = "kernel"`）的 id：`modules.toml` 与 Panel 模块清单同一口径。
 pub const PROTOCOL_MODULE_ID: &str = "echo-agent.kernel.protocol";
 

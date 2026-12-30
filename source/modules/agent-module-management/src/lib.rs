@@ -287,13 +287,20 @@ fn unauthorized_response() -> tokio_tungstenite::tungstenite::handshake::server:
 /// 旧版 Core 不发这个头 → Panel 侧读到 `None`（界面上不显示版本）。
 pub const VERSION_HEADER: &str = "x-echo-agent-version";
 
-/// 给管理 WS 握手响应盖上 Core 版本头（见 [`VERSION_HEADER`]）。
+/// 仅在响应中声明管理协议修订号，旧客户端无需发送此头。
+pub const MANAGEMENT_PROTOCOL_HEADER: &str = "x-echo-management-protocol";
+
+/// 给管理 WS 握手响应盖上 Core 软件版本和管理协议修订号。
 fn stamp_version_header(
     mut response: tokio_tungstenite::tungstenite::handshake::server::Response,
 ) -> tokio_tungstenite::tungstenite::handshake::server::Response {
     response.headers_mut().insert(
         VERSION_HEADER,
         tokio_tungstenite::tungstenite::http::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    response.headers_mut().insert(
+        MANAGEMENT_PROTOCOL_HEADER,
+        echo_protocol::MANAGEMENT_PROTOCOL_REVISION.into(),
     );
     response
 }
@@ -1650,6 +1657,7 @@ mod tests {
             .to_str()
             .unwrap();
         assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(response.headers()["x-echo-management-protocol"], "1");
         drop(ws);
     }
 
@@ -1974,6 +1982,7 @@ mod tests {
             tokio_tungstenite::connect_async(client_request(Some("mgmt-tok")))
                 .await
                 .expect("management token must upgrade");
+        assert_eq!(mgmt_response.headers()["x-echo-management-protocol"], "1");
         // 合并监听同样要盖版本头：缺省就是合并模式，Panel 连的正是这条路径。
         assert_eq!(
             mgmt_response
