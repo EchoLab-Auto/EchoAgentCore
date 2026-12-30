@@ -2189,6 +2189,45 @@ async fn compact_preview_stamps_groups_with_the_current_history_epoch() {
     );
 }
 
+#[test]
+fn archive_cache_shares_with_clones_but_not_independent_stores() {
+    let root = temp_sessions_path("archive-cache");
+    std::fs::create_dir(&root).unwrap();
+    let dir = root.join("archives");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("test.json");
+    let store = TrunkStore::new(1000);
+    let other = TrunkStore::new(1000);
+    for instance in [&store, &other] {
+        instance.set_persist_path(root.join("sessions.json"));
+    }
+    let clone = store.clone();
+    let raw = serde_json::json!({"events": [ev_user("s", "a"), ev_user("s", "b")]});
+    std::fs::write(&path, raw.to_string()).unwrap();
+    let modified = path.metadata().unwrap().modified().unwrap();
+    let (events, error) = store.archive_prefix_events("test.json", "s", 1);
+    assert!(error.is_none());
+    assert_eq!(events.len(), 1);
+
+    // 用同长度坏文档并恢复 mtime，确保两实例面对完全相同的缓存键。
+    std::fs::write(&path, vec![b'!'; raw.to_string().len()]).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let (hit, error) = clone.archive_prefix_events("test.json", "s", 1);
+    assert!(error.is_none());
+    assert_eq!(hit.len(), 1);
+    assert!(other.archive_prefix_events("test.json", "s", 1).1.is_some());
+    assert!(clone.archive_prefix_events("test.json", "s", 2).1.is_some());
+    std::fs::remove_file(path).unwrap();
+    assert!(clone.archive_prefix_events("test.json", "s", 1).1.is_some());
+    std::fs::remove_dir(dir).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
 #[tokio::test]
 async fn archive_snapshot_writes_memory_state_with_reason() {
     let path = temp_sessions_path("archive-snapshot");

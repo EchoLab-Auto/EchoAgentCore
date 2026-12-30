@@ -63,7 +63,7 @@ use crate::session::{Session, TrunkStore};
 // 会话工厂契约（解耦计划 S6）：`Agent::new` 经它要 trunk，而不是直接构造。
 use crate::skill::SkillRegistry;
 use crate::tool::ToolRegistry;
-use agent_module_session::SessionFactory as _;
+use agent_module_session::SessionFactory;
 
 /// 「本轮被调用方取消」的错误文案（口径单源 = `echo_defs::llm`）。
 ///
@@ -328,9 +328,27 @@ impl Agent {
     pub fn new(
         provider: Arc<dyn LlmProvider>,
         config: AgentConfig,
+        skills: SkillRegistry,
+        tools: ToolRegistry,
+        instances: Arc<InstanceRegistry>,
+    ) -> Self {
+        Self::with_session_factory(
+            provider,
+            config,
+            skills,
+            tools,
+            instances,
+            &agent_module_session::DefaultSessionFactory,
+        )
+    }
+
+    fn with_session_factory(
+        provider: Arc<dyn LlmProvider>,
+        config: AgentConfig,
         #[allow(unused_variables)] skills: SkillRegistry,
         tools: ToolRegistry,
         instances: Arc<InstanceRegistry>,
+        factory: &dyn SessionFactory,
     ) -> Self {
         // The agent owns exactly ONE conversation context: the trunk. Every
         // inbound message forks a temporary branch from a trunk snapshot and
@@ -340,8 +358,7 @@ impl Agent {
         // 这里经 `SessionFactory` 契约要一个 trunk，而不是直接 `TrunkStore::new`。
         // 好处是换实现只需在组合根换一份工厂；`new` 保持原签名不动，因此
         // 现有调用点（含测试）零改动。
-        let trunk = agent_module_session::DefaultSessionFactory
-            .create(config.effective_memory_limit_tokens(), None);
+        let trunk = factory.create(config.effective_memory_limit_tokens(), None);
         let eviction_trunk = trunk.clone();
         let cancel = tokio_util::sync::CancellationToken::new();
         let eviction_cancel = cancel.clone();

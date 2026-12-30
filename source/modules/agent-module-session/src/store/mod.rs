@@ -504,6 +504,7 @@ impl Drop for CompactGuard<'_> {
 }
 
 pub struct TrunkStore {
+    archive_cache: Arc<archives::ArchiveCache>,
     /// Owning team id (None = default). Set once by the Agent.
     team_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     identities: Arc<DashMap<String, Session>>,
@@ -627,6 +628,7 @@ impl Clone for TrunkStore {
             compact_gate: Arc::clone(&self.compact_gate),
             compact_phase: Arc::clone(&self.compact_phase),
             active_preview: Arc::clone(&self.active_preview),
+            archive_cache: Arc::clone(&self.archive_cache),
             save_lock: Arc::clone(&self.save_lock),
             persist_origin: Arc::clone(&self.persist_origin),
             save_error: Arc::clone(&self.save_error),
@@ -767,6 +769,14 @@ fn group_events_by_session(
 impl TrunkStore {
     /// Create a store owning the single global conversation trunk.
     pub fn new(memory_limit_tokens: usize) -> Self {
+        Self::with_archive_budget(memory_limit_tokens, archives::ArchiveCacheBudget::default())
+    }
+
+    /// 使用指定宿主预算，独立分配缓存身份；克隆沿用该身份。
+    pub fn with_archive_budget(
+        memory_limit_tokens: usize,
+        budget: archives::ArchiveCacheBudget,
+    ) -> Self {
         Self {
             team_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
             identities: Arc::new(DashMap::new()),
@@ -777,6 +787,7 @@ impl TrunkStore {
             compact_gate: Arc::new(tokio::sync::Mutex::new(())),
             compact_phase: Arc::new(tokio::sync::Mutex::new(())),
             active_preview: Arc::new(parking_lot::Mutex::new(None)),
+            archive_cache: Arc::new(archives::ArchiveCache::new(budget)),
             save_lock: Arc::new(tokio::sync::Mutex::new(())),
             persist_origin: Arc::new(std::sync::Mutex::new(PersistOrigin::Unbaselined)),
             save_error: Arc::new(std::sync::Mutex::new(None)),
@@ -1024,6 +1035,8 @@ impl TrunkStore {
     /// （每工作区一条、数量有界），不随闲置回收——否则会话列表行消失、
     /// 重建时昵称退化（2026-09-14 激活 = 进入项目对话）。
     pub fn evict_idle(&self) {
+        // 同步回收闲置归档副本，不影响在线历史。
+        self.archive_cache.evict_idle(std::time::Instant::now());
         let now = chrono::Utc::now().timestamp_millis();
         self.identities.retain(|_, s| {
             s.session_key.scope == "workspace"

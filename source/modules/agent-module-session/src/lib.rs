@@ -58,6 +58,7 @@ pub mod store;
 pub mod panel_service;
 
 pub use commands::{SessionCommandHandler, SessionCommandHost};
+pub use store::archives::ArchiveCacheBudget;
 pub use store::{PersistLoadError, TrunkStore};
 
 /// 模块声明文件——身份、依赖、提供的服务键全在这里（单一真值）。
@@ -89,7 +90,13 @@ pub struct DefaultSessionFactory;
 
 impl SessionFactory for DefaultSessionFactory {
     fn create(&self, memory_limit_tokens: usize, persist_path: Option<PathBuf>) -> TrunkStore {
-        let trunk = TrunkStore::new(memory_limit_tokens);
+        ArchiveCacheBudget::default().create(memory_limit_tokens, persist_path)
+    }
+}
+
+impl SessionFactory for ArchiveCacheBudget {
+    fn create(&self, memory_limit_tokens: usize, persist_path: Option<PathBuf>) -> TrunkStore {
+        let trunk = TrunkStore::with_archive_budget(memory_limit_tokens, self.clone());
         if let Some(path) = persist_path {
             trunk.set_persist_path(path);
         }

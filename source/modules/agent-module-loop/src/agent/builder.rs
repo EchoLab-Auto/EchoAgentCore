@@ -62,6 +62,7 @@ pub struct AgentBuilder {
     shell: Option<agent_module_shell::ShellHandle>,
     persona_api: Option<String>,
     active_model: Option<String>,
+    archive_budget: agent_module_session::ArchiveCacheBudget,
     config_store: Option<ConfigStore>,
     session_persist_path: Option<std::path::PathBuf>,
     /// 会话级 API 覆盖的持久化路径（`None` = 纯内存）。
@@ -111,11 +112,18 @@ impl AgentBuilder {
             subagent_remote_sink: None,
             node_identity: None,
             federation: None,
+            archive_budget: Default::default(),
             global_policy: None,
             redactor: None,
             metrics: None,
             proxy_resolver: None,
         }
+    }
+
+    /// 注入宿主的归档缓存预算，在巡检任务克隆 trunk 之前生效。
+    pub fn archive_budget(mut self, budget: agent_module_session::ArchiveCacheBudget) -> Self {
+        self.archive_budget = budget;
+        self
     }
 
     /// 注入进程级 Shell 句柄（与工具注册用的是**同一份**）。
@@ -252,12 +260,13 @@ impl AgentBuilder {
     pub fn build(self) -> Arc<Agent> {
         // `self.config` 下面会被 move 进 `Agent::new`，需要的派生值先取出来。
         let subagent_timeout_secs = self.config.effective_subagent_timeout_secs();
-        let mut agent = Agent::new(
+        let mut agent = Agent::with_session_factory(
             self.provider,
             self.config,
             self.skills,
             self.tools,
             self.instances,
+            &self.archive_budget,
         );
         // Shell 句柄必须在 `Arc` 化之前写进去（`ports.shell` 是普通字段）。
         if let Some(shell) = self.shell {

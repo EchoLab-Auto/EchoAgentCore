@@ -11,8 +11,6 @@ const EXPECTED_MAX: usize = 0;
 // 一对一核销；迁移时必须同步删除对应记录。不得加入 OnceLock/LazyLock。
 const SEQ: &str = "static SEQ: AtomicU64 = AtomicU64::new(0);";
 const EXISTING: &[(&str, &str)] = &[
-    // 归档读取的四项缓存（含会话事件），并非注入的 store 字段。
-    ("modules/agent-module-session/src/store/archives.rs", "static ARCHIVE_CACHE: Mutex<Vec<(ArchiveCacheKey, Arc<Vec<SessionEvent>>)>> = Mutex::new(Vec::new());"),
     // ChatGPT 凭据刷新、落盘分别串行化。
     ("modules/agent-module-provider-llm/src/chatgpt/auth.rs", "static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());"),
     ("modules/agent-module-provider-llm/src/chatgpt/auth.rs", "static AUTH_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());"),

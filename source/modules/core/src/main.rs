@@ -1459,6 +1459,8 @@ async fn run_core_inner(
     let session_queries =
         std::sync::Arc::new(agent_module_loop::agent::session_query::SessionQueryRegistry::new());
     let factory_session_queries = session_queries.clone();
+    // __core、启动人格及运行时新增/重启的人格共用一个四项预算。
+    let archive_budget = agent_module_session::ArchiveCacheBudget::default();
     let make_agent: Arc<dyn Fn(String, AgentProfile) -> Arc<Agent> + Send + Sync> = Arc::new(
         move |id: String, profile: AgentProfile| -> Arc<Agent> {
             let provider_arc2 = factory_provider.clone();
@@ -1725,6 +1727,7 @@ async fn run_core_inner(
                     t,
                     instances2.clone(),
                 )
+                .archive_budget(archive_budget.clone())
                 .module_host(shared_module_host.clone())
                 // 进程级 Shell 句柄（2026-11）：面板的 `*Shell*` 命令域经
                 // `Agent::shell()` 读它。不注入时那个槽是**另一个**空句柄，

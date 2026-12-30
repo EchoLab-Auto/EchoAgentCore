@@ -27,6 +27,7 @@
 //! `archives/` 目录里找到。归档是只读的事实记录，不存在"写回"路径。
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use echo_session::SessionEvent;
 
@@ -35,9 +36,9 @@ use super::TrunkStore;
 /// 归档解析缓存条目上限。
 ///
 /// 一份归档 18–23 MB，解析一次 1–3 s，而同一层会被反复请求（展开→收起→
-/// 再展开、分页都会重走派生）。缓存**整份会话事件**（不是投影结果，因为
-/// 不同请求的 `count` 可能不同）。一层事件带推理全文可达数 MB，所以只留
-/// 最近 4 份——再多是白占内存。
+/// 再展开、分页都会重走派生）。缓存**会话事件前缀**（不是投影结果，
+/// `count` 也参与键）。一层事件带推理全文可达数 MB，所以只留
+/// 同一宿主最近 4 份；未注入预算的存储独享 4 份。
 const ARCHIVE_CACHE_ENTRIES: usize = 4;
 
 /// 缓存键：路径 + mtime + 大小 + 会话 + 条数。
@@ -46,8 +47,37 @@ const ARCHIVE_CACHE_ENTRIES: usize = 4;
 /// 变成复用文件名）不会被旧缓存命中。
 type ArchiveCacheKey = (String, i64, u64, String, usize);
 
-static ARCHIVE_CACHE: Mutex<Vec<(ArchiveCacheKey, Arc<Vec<SessionEvent>>)>> =
-    Mutex::new(Vec::new());
+struct CacheEntry {
+    owner: Arc<()>,
+    key: ArchiveCacheKey,
+    events: Arc<Vec<SessionEvent>>,
+    last_used: Instant,
+}
+
+/// 宿主级 LRU。克隆只共享容量与淘汰顺序，不共享 store 身份。
+#[derive(Clone, Default)]
+pub struct ArchiveCacheBudget {
+    entries: Arc<Mutex<Vec<CacheEntry>>>,
+}
+
+#[derive(Default)]
+pub(super) struct ArchiveCache {
+    budget: ArchiveCacheBudget,
+    // 条目持有同一分配的强引用，旧条目仍在时身份不可能复用。
+    owner: Arc<()>,
+}
+
+impl Drop for ArchiveCache {
+    fn drop(&mut self) {
+        // 最后一个 trunk 克隆释放。预算锁是叶子锁，不回调 store。
+        if let Ok(mut cache) = self.budget.entries.lock() {
+            cache.retain(|entry| !Arc::ptr_eq(&entry.owner, &self.owner));
+        }
+    }
+}
+
+// 与 Agent 的巡检周期一致，避免多存储各自长期保留冷数据。
+const CACHE_IDLE: Duration = Duration::from_secs(300);
 
 /// 归档文件名合法性（只允许本模块自己生成的那种名字）。
 fn is_safe_archive_name(name: &str) -> bool {
@@ -125,7 +155,7 @@ impl TrunkStore {
             session_id.to_string(),
             count,
         );
-        if let Some(hit) = cache_lookup(&key) {
+        if let Some(hit) = self.archive_cache.lookup(&key) {
             return ((*hit).clone(), None);
         }
 
@@ -146,30 +176,51 @@ impl TrunkStore {
             .take(count)
             .collect();
         let events = Arc::new(events);
-        cache_store(key, events.clone());
+        self.archive_cache.store(key, events.clone());
         ((*events).clone(), None)
     }
 }
 
-/// 取缓存（命中即提到队尾 = LRU 刷新）。
-fn cache_lookup(key: &ArchiveCacheKey) -> Option<Arc<Vec<SessionEvent>>> {
-    let mut cache = ARCHIVE_CACHE.lock().ok()?;
-    let position = cache.iter().position(|(k, _)| k == key)?;
-    let entry = cache.remove(position);
-    let value = entry.1.clone();
-    cache.push(entry);
-    Some(value)
-}
+impl ArchiveCache {
+    pub(super) fn new(budget: ArchiveCacheBudget) -> Self {
+        Self {
+            budget,
+            owner: Arc::new(()),
+        }
+    }
 
-/// 写缓存（超出上限丢队首 = 最久未用）。
-fn cache_store(key: ArchiveCacheKey, events: Arc<Vec<SessionEvent>>) {
-    let Ok(mut cache) = ARCHIVE_CACHE.lock() else {
-        return;
-    };
-    cache.retain(|(k, _)| k != &key);
-    cache.push((key, events));
-    while cache.len() > ARCHIVE_CACHE_ENTRIES {
-        cache.remove(0);
+    fn lookup(&self, key: &ArchiveCacheKey) -> Option<Arc<Vec<SessionEvent>>> {
+        let mut cache = self.budget.entries.lock().ok()?;
+        let position = cache
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.owner, &self.owner) && &entry.key == key)?;
+        let mut entry = cache.remove(position);
+        entry.last_used = Instant::now();
+        let value = Arc::clone(&entry.events);
+        cache.push(entry);
+        Some(value)
+    }
+
+    fn store(&self, key: ArchiveCacheKey, events: Arc<Vec<SessionEvent>>) {
+        let Ok(mut cache) = self.budget.entries.lock() else {
+            return;
+        };
+        cache.retain(|entry| !Arc::ptr_eq(&entry.owner, &self.owner) || entry.key != key);
+        if cache.len() == ARCHIVE_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(CacheEntry {
+            owner: Arc::clone(&self.owner),
+            key,
+            events,
+            last_used: Instant::now(),
+        });
+    }
+
+    pub(super) fn evict_idle(&self, now: Instant) {
+        if let Ok(mut cache) = self.budget.entries.lock() {
+            cache.retain(|entry| now.saturating_duration_since(entry.last_used) < CACHE_IDLE);
+        }
     }
 }
 
@@ -188,19 +239,77 @@ mod tests {
         assert!(!is_safe_archive_name(""));
     }
 
+    #[test]
+    fn archive_budget_bounds_live_stores_and_isolates_same_key() {
+        use crate::SessionFactory;
+        let budget = ArchiveCacheBudget::default();
+        let stores: Vec<_> = (0..6).map(|_| budget.create(1000, None)).collect();
+        let key = ("same.json".into(), 1, 1, "s".into(), 1);
+        let values: Vec<_> = (0..6).map(|_| Arc::new(Vec::new())).collect();
+        for (i, store) in stores.iter().enumerate() {
+            assert!(store.archive_cache.lookup(&key).is_none());
+            store.archive_cache.store(key.clone(), values[i].clone());
+            assert_eq!(budget.entries.lock().unwrap().len(), (i + 1).min(4));
+            if i == 3 {
+                // 刷新第一个，随后应淘汰第二和第三个。
+                assert!(stores[0].clone().archive_cache.lookup(&key).is_some());
+            }
+        }
+        for (i, store) in stores.iter().enumerate() {
+            let hit = store.archive_cache.lookup(&key);
+            if matches!(i, 1 | 2) {
+                assert!(hit.is_none());
+            } else {
+                assert!(Arc::ptr_eq(&hit.unwrap(), &values[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn archive_budget_reclaims_last_clone_and_idle_entries() {
+        let budget = ArchiveCacheBudget::default();
+        let make = || TrunkStore::with_archive_budget(1000, budget.clone());
+        let a = make();
+        let b = make();
+        let key = ("same.json".into(), 1, 1, "s".into(), 1);
+        let value = Arc::new(Vec::new());
+        let weak = Arc::downgrade(&value);
+        a.archive_cache.store(key.clone(), value);
+        b.archive_cache.store(key.clone(), Arc::new(Vec::new()));
+        let clone = a.clone();
+        drop(a);
+        assert!(clone.archive_cache.lookup(&key).is_some());
+        drop(clone);
+        assert!(weak.upgrade().is_none());
+        assert!(b.archive_cache.lookup(&key).is_some());
+        let replacement = make();
+        assert!(replacement.archive_cache.lookup(&key).is_none());
+        replacement
+            .archive_cache
+            .evict_idle(Instant::now() + CACHE_IDLE);
+        assert!(budget.entries.lock().unwrap().is_empty());
+    }
+
     /// 缓存命中返回同一份内容，且不会因为超出上限而丢最新的。
     #[test]
     fn cache_is_lru_and_bounded() {
         let make = |n: usize| (format!("/tmp/a{n}.json"), 1, 1, format!("s{n}"), n);
-        for i in 0..(ARCHIVE_CACHE_ENTRIES + 2) {
-            cache_store(make(i), Arc::new(Vec::new()));
+        let cache = ArchiveCache::default();
+        let first = Arc::new(Vec::new());
+        cache.store(make(0), Arc::clone(&first));
+        for i in 1..ARCHIVE_CACHE_ENTRIES {
+            cache.store(make(i), Arc::new(Vec::new()));
         }
-        let cache = ARCHIVE_CACHE.lock().unwrap();
-        assert_eq!(cache.len(), ARCHIVE_CACHE_ENTRIES);
-        // 最早的几份被淘汰，最后一份还在。
-        assert!(!cache.iter().any(|(k, _)| k == &make(0)));
-        assert!(cache
-            .iter()
-            .any(|(k, _)| k == &make(ARCHIVE_CACHE_ENTRIES + 1)));
+        assert!(Arc::ptr_eq(&cache.lookup(&make(0)).unwrap(), &first));
+        cache.store(make(ARCHIVE_CACHE_ENTRIES), Arc::new(Vec::new()));
+        assert_eq!(
+            cache.budget.entries.lock().unwrap().len(),
+            ARCHIVE_CACHE_ENTRIES
+        );
+        assert!(cache.lookup(&make(1)).is_none());
+        assert!(cache.lookup(&make(0)).is_some());
+        assert!(cache.lookup(&make(ARCHIVE_CACHE_ENTRIES)).is_some());
+        cache.evict_idle(Instant::now() + CACHE_IDLE);
+        assert!(cache.budget.entries.lock().unwrap().is_empty());
     }
 }
