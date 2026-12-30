@@ -22,7 +22,7 @@ name: Docker
 
 on:
   push:
-    tags: ["v*"]
+    # Version tags no longer consume hosted runners. Dispatch explicitly for images.
     branches: [main]
   pull_request:
   workflow_dispatch:

@@ -6,8 +6,8 @@
 #   - 本工作流     出**原生 tarball**：解包即用，不需要 rust / cargo / git，
 #                  也不需要 docker。消费方是 `scripts/install.sh --mode binary`。
 #
-# 触发：推 tag `v*`（如 v0.1.0）或手动。手动触发只跑构建、不发布 Release
-# （便于先看产物对不对）。
+# 默认入口 scripts/release/release.sh；仅作手动应急。
+# 必须选择版本标签并明确启用 publish_tag 才会发布。
 #
 # ## 为什么产物里必须有 panel 前端
 #
@@ -66,11 +66,12 @@
 # 里记录实际使用的提交。
 
 on:
-  push:
-    tags: ["v*"]
-    # 验收只上传工作流产物；publish 仍严格限版本标签。
-    branches: ["verification/wave2-*"]
   workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: Publish from a selected version tag (emergency fallback only)
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -449,7 +450,7 @@ jobs:
   publish:
     name: publish release
     needs: [build, protocol-contract]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: inputs.publish_tag && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
