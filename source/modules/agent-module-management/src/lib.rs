@@ -815,6 +815,26 @@ fn panel_access_str(access: agent_module_federation::PanelAccess) -> &'static st
     }
 }
 
+// 编码失败已在协议层脱敏记录；不构造空帧，也不递归发送错误回执。
+fn outbound_frame(
+    encoded: Result<String, serde_json::error::Category>,
+) -> Option<tokio_tungstenite::tungstenite::Message> {
+    encoded
+        .ok()
+        .map(|text| tokio_tungstenite::tungstenite::Message::Text(text.into()))
+}
+
+fn error_frame(message: String) -> Option<tokio_tungstenite::tungstenite::Message> {
+    outbound_frame(echo_protocol::envelope::try_serialize_event_with_meta(
+        None,
+        None,
+        &BackendEvent::Error {
+            session_id: None,
+            message,
+        },
+    ))
+}
+
 /// 管理通道连接主体（升级后；独立/合并模式共用）。
 ///
 /// `merged_hint` = 该连接来自合并监听端（用于联邦帧误连的诊断增强：
@@ -869,13 +889,11 @@ async fn serve_management_ws(
                     Some(ev) => {
                         // 带扇出序号下发：Panel 据此校验事件流连续性，跳号即
                         // 按游标补拉 timeline（2026-10，见 web/src/event-seq.ts）。
-                        let text =
-                            serialize_event_identified(ev.seq, ev.entry.as_deref(), &ev.event);
-                        if write
-                            .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
-                            .await
-                            .is_err()
-                        {
+                        let encoded = echo_protocol::envelope::try_serialize_event_with_meta(
+                            Some(ev.seq), ev.entry.as_deref(), &ev.event,
+                        );
+                        let Some(frame) = outbound_frame(encoded) else { continue };
+                        if write.send(frame).await.is_err() {
                             // client gone — subscriber is dropped on return
                             close_reason = "event write failed (peer gone)";
                             break;
@@ -900,19 +918,8 @@ async fn serve_management_ws(
                                         // 只读 Panel 身份的门（P1）：边界在服务端
                                         // 强制，客户端自律不算边界。
                                         if let Some(reason) = readonly_rejection(access, &cmd) {
-                                            let frame = crate::protocol::serialize_event(
-                                                &crate::protocol::BackendEvent::Error {
-                                                    session_id: None,
-                                                    message: reason,
-                                                },
-                                            );
-                                            if write
-                                                .send(tokio_tungstenite::tungstenite::Message::Text(
-                                                    frame.into(),
-                                                ))
-                                                .await
-                                                .is_err()
-                                            {
+                                            let Some(frame) = error_frame(reason) else { continue };
+                                            if write.send(frame).await.is_err() {
                                                 close_reason = "event write failed (peer gone)";
                                                 break;
                                             }
@@ -951,23 +958,12 @@ async fn serve_management_ws(
                                         // 永远等」——2026-11 排查模块调用通道时正是栽在
                                         // 这里（连未知命令都不回帧，发送方无从判断是自己
                                         // 拼错还是宿主不认识）。
-                                        // 日志只在解析处打一次（带 serde 原因与帧片段），
+                                        // 日志只在解析处打一次（仅错误类别），
                                         // 这里只负责回执，不重复记同一件事。
                                         if malformed_out < 5 {
                                             malformed_out += 1;
-                                            let frame = crate::protocol::serialize_event(
-                                                &crate::protocol::BackendEvent::Error {
-                                                    session_id: None,
-                                                    message: reason,
-                                                },
-                                            );
-                                            if write
-                                                .send(tokio_tungstenite::tungstenite::Message::Text(
-                                                    frame.into(),
-                                                ))
-                                                .await
-                                                .is_err()
-                                            {
+                                            let Some(frame) = error_frame(reason) else { continue };
+                                            if write.send(frame).await.is_err() {
                                                 close_reason = "event write failed (peer gone)";
                                                 break;
                                             }
@@ -1071,15 +1067,10 @@ pub(crate) fn handle_inbound_text(text: &str) -> Option<InboundFrame> {
         Ok(crate::protocol::WsMessage::Command(cmd)) => Some(InboundFrame::Command(Box::new(cmd))),
         Ok(crate::protocol::WsMessage::Event(_)) => None,
         Err(error) => {
-            // 截断片段：整帧可能很大（附件 base64），日志里只要够定位的头部。
-            let snippet: String = text.chars().take(200).collect();
-            warn!(
-                %error,
-                snippet = %snippet,
-                "failed to deserialize inbound Panel frame"
-            );
+            let category = error.classify();
+            warn!(?category, "failed to deserialize inbound Panel frame");
             Some(InboundFrame::Malformed {
-                reason: format!("无法解析的命令帧：{error}（片段：{snippet}）"),
+                reason: format!("无法解析的命令帧：{category:?}"),
             })
         }
     }
@@ -1180,6 +1171,33 @@ pub fn module(version: &str) -> std::sync::Arc<dyn echo_module::Module> {
 mod tests {
     use super::*;
     use crate::protocol::BackendCommand;
+
+    #[test]
+    fn failed_encoding_skips_only_that_frame() {
+        let encode = |seq| {
+            echo_protocol::envelope::try_serialize_event_with_meta(
+                Some(seq),
+                Some("entry"),
+                &BackendEvent::Error {
+                    session_id: None,
+                    message: "test".into(),
+                },
+            )
+        };
+        let frames = [encode(1), Err(serde_json::error::Category::Data), encode(3)];
+        let seqs: Vec<_> = frames
+            .into_iter()
+            .filter_map(outbound_frame)
+            .map(|frame| {
+                let json: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(json["entry"], "entry");
+                json["seq"].as_u64().unwrap()
+            })
+            .collect();
+        assert_eq!(seqs, [1, 3]);
+        assert!(error_frame("denied".into()).is_some());
+    }
 
     /// 帧上限必须容得下一个满额附件——否则超限的文件会在 **ws 层**被拒，
     /// 症状是连接断开而消息静默丢失（没有 Error 事件，用户只看到"没反应"）。
@@ -1385,10 +1403,8 @@ mod tests {
             }
         }
         let message = error.expect("malformed frame must produce a BackendEvent::Error");
-        assert!(
-            message.contains("TotallyUnknownOp") || message.contains("unknown variant"),
-            "error must name the offending frame: {message}"
-        );
+        assert!(message.contains("无法解析的命令帧"));
+        assert!(!message.contains("TotallyUnknownOp"));
         let _ = bridge;
         ws.close(None).await.ok();
     }

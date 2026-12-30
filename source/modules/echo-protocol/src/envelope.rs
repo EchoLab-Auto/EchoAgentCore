@@ -60,22 +60,28 @@ pub enum WsMessage {
     Event(BackendEvent),
 }
 
-/// Serialise a command for WS transport.
-///
-/// On failure, logs the error and returns an empty string (the receiver
-/// treats empty frames as protocol errors).
+/// Compatibility API: an empty string signals failure and must not be sent.
+/// New senders should use [`try_serialize_command`].
 pub fn serialize_command(cmd: &BackendCommand) -> String {
-    serde_json::to_string(&WsMessage::Command(cmd.clone())).unwrap_or_else(|e| {
-        tracing::error!(error = %e, "failed to serialize command for WS");
-        String::new()
-    })
+    try_serialize_command(cmd).unwrap_or_default()
 }
 
-/// Serialise an event for WS transport.
-///
-/// On failure, logs the error and returns an empty string.
+/// Log once and expose only the category: serde errors can contain payload data.
+fn encoding_failure(kind: &'static str, error: serde_json::Error) -> serde_json::error::Category {
+    let category = error.classify();
+    tracing::error!(kind, ?category, "failed to serialize WS frame");
+    category
+}
+
+pub fn try_serialize_command(cmd: &BackendCommand) -> Result<String, serde_json::error::Category> {
+    serde_json::to_string(&WsMessage::Command(cmd.clone()))
+        .map_err(|e| encoding_failure("command", e))
+}
+
+/// Compatibility API: an empty string signals failure and must not be sent.
+/// New senders should use [`try_serialize_event_with_meta`].
 pub fn serialize_event(ev: &BackendEvent) -> String {
-    serialize_event_with_seq(None, ev)
+    try_serialize_event_with_meta(None, None, ev).unwrap_or_default()
 }
 
 /// Serialise an event **with its fanout sequence number** for WS transport.
@@ -88,7 +94,7 @@ pub fn serialize_event(ev: &BackendEvent) -> String {
 /// 前端据此校验事件流连续性；缺帧即按游标补拉 timeline（见
 /// `web/src/event-seq.ts`）。
 pub fn serialize_event_sequenced(seq: u64, ev: &BackendEvent) -> String {
-    serialize_event_with_meta(Some(seq), None, ev)
+    serialize_event_identified(seq, None, ev)
 }
 
 /// Serialise an event with its fanout sequence **and** entry identity.
@@ -97,27 +103,28 @@ pub fn serialize_event_sequenced(seq: u64, ev: &BackendEvent) -> String {
 /// `BackendEvent` 各变体的契约（那会让 70+ 处构造点都要改），旧版 Panel 对
 /// 多余字段是忽略的。
 pub fn serialize_event_identified(seq: u64, entry: Option<&str>, ev: &BackendEvent) -> String {
-    serialize_event_with_meta(Some(seq), entry, ev)
+    try_serialize_event_with_meta(Some(seq), entry, ev).unwrap_or_default()
 }
 
-fn serialize_event_with_seq(seq: Option<u64>, ev: &BackendEvent) -> String {
-    serialize_event_with_meta(seq, None, ev)
+/// Fallible WS send path. On failure omit this frame, without reusing its sequence.
+pub fn try_serialize_event_with_meta(
+    seq: Option<u64>,
+    entry: Option<&str>,
+    ev: &BackendEvent,
+) -> Result<String, serde_json::error::Category> {
+    encode_event(seq, entry, &WsMessage::Event(ev.clone()))
 }
 
-fn serialize_event_with_meta(seq: Option<u64>, entry: Option<&str>, ev: &BackendEvent) -> String {
+fn encode_event(
+    seq: Option<u64>,
+    entry: Option<&str>,
+    envelope: &impl serde::Serialize,
+) -> Result<String, serde_json::error::Category> {
+    let failure = |e| encoding_failure("event", e);
     if seq.is_none() && entry.is_none() {
-        return serde_json::to_string(&WsMessage::Event(ev.clone())).unwrap_or_else(|e| {
-            tracing::error!(error = %e, "failed to serialize event for WS");
-            String::new()
-        });
+        return serde_json::to_string(envelope).map_err(failure);
     }
-    let mut value = match serde_json::to_value(WsMessage::Event(ev.clone())) {
-        Ok(value) => value,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to serialize event for WS");
-            return String::new();
-        }
-    };
+    let mut value = serde_json::to_value(envelope).map_err(failure)?;
     if let Some(obj) = value.as_object_mut() {
         if let Some(seq) = seq {
             obj.insert("seq".to_string(), serde_json::Value::from(seq));
@@ -129,7 +136,7 @@ fn serialize_event_with_meta(seq: Option<u64>, entry: Option<&str>, ev: &Backend
             );
         }
     }
-    value.to_string()
+    serde_json::to_string(&value).map_err(failure)
 }
 
 /// Deserialise a WS text message. Logs malformed input for diagnosis.
@@ -137,8 +144,7 @@ pub fn deserialize_message(text: &str) -> Option<WsMessage> {
     match serde_json::from_str(text) {
         Ok(msg) => Some(msg),
         Err(e) => {
-            let snippet: String = text.chars().take(200).collect();
-            tracing::warn!(error = %e, "failed to deserialize WS message: {snippet}");
+            tracing::warn!(category = ?e.classify(), "failed to deserialize WS message");
             None
         }
     }
@@ -148,6 +154,20 @@ pub fn deserialize_message(text: &str) -> Option<WsMessage> {
 mod tests {
     use super::*;
     use crate::event::SessionInfo;
+
+    #[test]
+    fn serialization_failure_exposes_only_category() {
+        struct Broken;
+        impl serde::Serialize for Broken {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("private-payload"))
+            }
+        }
+        for seq in [None, Some(42)] {
+            let err = encode_event(seq, None, &Broken).unwrap_err();
+            assert!(matches!(err, serde_json::error::Category::Data));
+        }
+    }
 
     #[test]
     fn command_roundtrip_via_ws() {
