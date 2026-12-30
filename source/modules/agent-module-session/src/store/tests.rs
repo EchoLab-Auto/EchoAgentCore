@@ -721,14 +721,53 @@ async fn save_and_load_roundtrip_restores_trunk_and_identities() {
 
 // ── 媒体落盘迁移（2026-09-24）──
 //
-// 这两个用例改的是进程级环境变量 `ECHO_MEDIA_DIR`，必须串行执行。
-// tokio Mutex：其中一个用例是 async（持锁跨 await），std 锁会触发
-// clippy::await_holding_lock；两者语义一致（仍按进程级环境变量串行）。
+// 同步和异步媒体测试共用一把锁；Drop 在释放锁前恢复原值（包括 panic 展开）。
 static MEDIA_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+struct MediaEnvGuard {
+    previous: Option<std::ffi::OsString>,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl MediaEnvGuard {
+    fn install(dir: &std::path::Path, lock: tokio::sync::MutexGuard<'static, ()>) -> Self {
+        let previous = std::env::var_os("ECHO_MEDIA_DIR");
+        std::env::set_var("ECHO_MEDIA_DIR", dir);
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for MediaEnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var("ECHO_MEDIA_DIR", value),
+            None => std::env::remove_var("ECHO_MEDIA_DIR"),
+        }
+    }
+}
+
+#[test]
+fn media_env_restores_on_return_and_unwind() {
+    for unwind in [false, true] {
+        let lock = MEDIA_ENV_LOCK.blocking_lock();
+        let before = std::env::var_os("ECHO_MEDIA_DIR");
+        let dir = std::env::temp_dir().join("media-guard-test-only");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = MediaEnvGuard::install(&dir, lock);
+            if unwind {
+                panic!("simulated media test failure");
+            }
+        }));
+        let _lock = MEDIA_ENV_LOCK.blocking_lock();
+        assert_eq!(result.is_err(), unwind);
+        assert_eq!(std::env::var_os("ECHO_MEDIA_DIR"), before);
+    }
+}
 #[test]
 fn spill_event_media_migrates_inline_images_to_refs() {
-    let _serial = MEDIA_ENV_LOCK.blocking_lock();
     use echo_session::event::{ToolResultEvent, UserMessage};
     let dir = std::env::temp_dir().join(format!(
         "echo-session-media-{}",
@@ -737,7 +776,7 @@ fn spill_event_media_migrates_inline_images_to_refs() {
             .unwrap()
             .as_nanos()
     ));
-    std::env::set_var("ECHO_MEDIA_DIR", &dir);
+    let media_env = MediaEnvGuard::install(&dir, MEDIA_ENV_LOCK.blocking_lock());
 
     // 超过落盘阈值的 data URI（~5.4KB base64）
     let payload = echo_defs::media_store::tests_support_base64(vec![7u8; 4096]);
@@ -765,7 +804,6 @@ fn spill_event_media_migrates_inline_images_to_refs() {
         }),
     ];
     let changed = spill_event_media(&mut events);
-    std::env::remove_var("ECHO_MEDIA_DIR");
 
     assert!(changed, "migration reports change");
     let (content, images) = match &events[0] {
@@ -786,15 +824,13 @@ fn spill_event_media_migrates_inline_images_to_refs() {
     assert!(tool_images[0].starts_with("/media/"));
 
     // 幂等：再跑一次没有改动
-    std::env::set_var("ECHO_MEDIA_DIR", &dir);
     assert!(!spill_event_media(&mut events));
-    std::env::remove_var("ECHO_MEDIA_DIR");
+    drop(media_env);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn persisted_refs_inline_on_projection_for_model() {
-    let _serial = MEDIA_ENV_LOCK.lock().await;
     // 事件日志里存引用（轻量）；投影（模型上下文）出口还原为 data URI。
     let dir = std::env::temp_dir().join(format!(
         "echo-session-inline-{}",
@@ -803,7 +839,7 @@ async fn persisted_refs_inline_on_projection_for_model() {
             .unwrap()
             .as_nanos()
     ));
-    std::env::set_var("ECHO_MEDIA_DIR", &dir);
+    let media_env = MediaEnvGuard::install(&dir, MEDIA_ENV_LOCK.lock().await);
     let bytes = vec![9u8; 4096];
     let id = echo_defs::media_store::save_image_bytes(&bytes, "image/png").unwrap();
     let reference = echo_defs::media_store::media_ref(&id);
@@ -822,7 +858,7 @@ async fn persisted_refs_inline_on_projection_for_model() {
         },
     ));
     let snapshot = store.snapshot_for("local:tui::local_user").await;
-    std::env::remove_var("ECHO_MEDIA_DIR");
+    drop(media_env);
 
     assert_eq!(snapshot.len(), 1);
     assert_eq!(snapshot[0].images.len(), 1, "image survives projection");
