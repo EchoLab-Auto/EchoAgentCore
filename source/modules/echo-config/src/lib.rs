@@ -3,8 +3,8 @@
 //! Several subsystems (`Agent::persist_config`, API-profile tooling, federation
 //! peers) used to read, patch and rewrite the same config file independently —
 //! concurrent writes could silently lose each other's changes. `ConfigStore`
-//! serialises all writes through a mutex and writes atomically (tmp file +
-//! rename).
+//! serialises cooperating patches via a sibling file lock and publishes each
+//! complete document by atomic rename.
 //!
 //! 归属（解耦计划 B3）：本 crate 属**机制层**——TOML 原子读改写是通用件，
 //! 不含任何业务词汇（无 qq/deepseek/panel/workspace/persona 命中，实测）。
@@ -16,6 +16,10 @@
 //! opaque `toml::Table`. Callers own their sections; `ensure_table` only
 //! guarantees "this key is a table" so a hand-edited file cannot panic us.
 
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -72,9 +76,11 @@ impl ConfigStore {
 
     /// Atomically apply `f` to the document and write it back.
     ///
-    /// `f` is responsible for mutating only what it owns; the whole file is
-    /// serialised and rewritten so no section is ever lost. A missing file
-    /// starts from an empty document (the write recreates it).
+    /// Mutate only owned keys, using the current document inside `f`. Only
+    /// missing files start empty. Requires a trusted parent directory, regular
+    /// config file (no symlinks) and a reserved, persistent `.lock` sibling.
+    /// Blocks until other cooperating writers finish; do not patch recursively.
+    /// On Unix replacement retains at most the owner's read/write bits.
     pub fn patch(
         &self,
         f: impl FnOnce(&mut toml::Table) -> Result<(), String>,
@@ -84,41 +90,81 @@ impl ConfigStore {
             .write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut root = match self.read() {
-            Ok(r) => r,
-            Err(ConfigStoreError::Read(_)) => toml::Table::new(),
-            Err(e) => return Err(e),
+        let path = self.path();
+        // Lock a permanent sibling, never the inode replaced by rename. Each
+        // independent store/process opens its own handle; drop releases it.
+        let _lock = lock_writer(path).map_err(|e| ConfigStoreError::Write(format!("lock: {e}")))?;
+        let (mut root, mode) = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                #[cfg(unix)]
+                let mode = meta.permissions().mode() & 0o600;
+                #[cfg(not(unix))]
+                let mode = 0o600;
+                (self.read()?, mode)
+            }
+            Ok(_) => return Err(ConfigStoreError::Read("expected a regular file".into())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (toml::Table::new(), 0o600),
+            Err(e) => return Err(ConfigStoreError::Read(e.to_string())),
         };
         f(&mut root).map_err(ConfigStoreError::Write)?;
-        self.write(&root)
+        let updated = toml::to_string_pretty(&root)
+            .map_err(|e| ConfigStoreError::Serialize(e.to_string()))?;
+        replace(path, updated.as_bytes(), mode)
+            .map_err(|e| ConfigStoreError::Write(format!("replace {}: {e}", path.display())))
     }
+}
 
-    /// Serialise and atomically write the whole document.
-    fn write(&self, root: &toml::Table) -> Result<(), ConfigStoreError> {
-        let updated =
-            toml::to_string_pretty(root).map_err(|e| ConfigStoreError::Serialize(e.to_string()))?;
-        // 临时文件名带 pid + 序号：Core 与 token/module CLI 是两个进程，都会写
-        // 同一份 modules.toml。固定 `{path}.tmp` 时两边会写同一个临时文件——
-        // 一方 rename 走的是另一方写了一半的内容。
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = format!(
-            "{}.tmp.{}.{}",
-            self.inner.path.display(),
-            std::process::id(),
-            seq
-        );
-        std::fs::write(&tmp, &updated).map_err(|e| ConfigStoreError::Write(e.to_string()))?;
-        if let Err(e) = std::fs::rename(&tmp, &self.inner.path) {
-            // Don't leave a stale .tmp behind.
-            let _ = std::fs::remove_file(&tmp);
-            return Err(ConfigStoreError::Write(format!(
-                "rename to {}: {e}",
-                self.inner.path.display()
-            )));
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn private_options(_mode: u32) -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    options.mode(_mode);
+    options
+}
+
+fn lock_writer(path: &Path) -> io::Result<File> {
+    let lock_path = sibling(path, ".lock");
+    let file = match private_options(0o600).create_new(true).open(&lock_path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&lock_path)?.is_file() {
+                return Err(io::Error::other("expected a regular lock file"));
+            }
+            private_options(0o600).open(lock_path)?
         }
-        Ok(())
+        result => result?,
+    };
+    file.lock()?;
+    Ok(file)
+}
+
+fn replace(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..64 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = sibling(path, &format!(".tmp.{}.{seq}", std::process::id()));
+        let mut file = match private_options(mode).create_new(true).open(&tmp) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return result;
     }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "temporary names exhausted",
+    ))
 }
 
 /// Get or create a sub-table inside `parent`.
@@ -150,18 +196,138 @@ pub const MODULE_ID: &str = "echo-agent.kernel.config";
 mod tests {
     use super::*;
 
-    fn temp_path(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "echo-config-store-{name}-{}.toml",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&p);
-        p
+    struct Sandbox(PathBuf);
+
+    impl Sandbox {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "echo-config-store-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("config.toml")
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn increment(path: PathBuf) {
+        let store = ConfigStore::new(path);
+        for _ in 0..12 {
+            store
+                .patch(|root| {
+                    let n = root.get("count").map_or(0, |v| v.as_integer().unwrap());
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                    root.insert("count".into(), (n + 1).into());
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn independent_stores_keep_both_updates() {
+        let dir = Sandbox::new("threads");
+        std::thread::scope(|s| {
+            let start = Arc::new(std::sync::Barrier::new(2));
+            for _ in 0..2 {
+                let start = start.clone();
+                let path = dir.path();
+                s.spawn(move || {
+                    start.wait();
+                    increment(path);
+                });
+            }
+        });
+        assert_eq!(
+            ConfigStore::new(dir.path()).read().unwrap()["count"].as_integer(),
+            Some(24)
+        );
+    }
+
+    #[test]
+    fn independent_processes_keep_both_updates() {
+        const CHILD: &str = "ECHO_CONFIG_TEST_CHILD_DIR";
+        if let Some(name) = std::env::var_os(CHILD) {
+            let dir = std::env::temp_dir().join(name);
+            assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+            increment(dir.join("config.toml"));
+            return;
+        }
+        let dir = Sandbox::new("processes");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::independent_processes_keep_both_updates"])
+            .env(CHILD, dir.0.file_name().unwrap())
+            .spawn()
+            .unwrap();
+        increment(dir.path());
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            ConfigStore::new(dir.path()).read().unwrap()["count"].as_integer(),
+            Some(24)
+        );
+    }
+
+    #[test]
+    fn bad_input_is_not_empty() {
+        let dir = Sandbox::new("bad");
+        let store = ConfigStore::new(dir.path());
+        for bytes in [b"\xff".as_slice(), b"[broken"] {
+            fs::write(store.path(), bytes).unwrap();
+            let err = store
+                .patch(|_| panic!("must not patch bad input"))
+                .unwrap_err();
+            if bytes == b"\xff" {
+                assert!(matches!(err, ConfigStoreError::Read(_)));
+            } else {
+                assert!(matches!(err, ConfigStoreError::Parse(_)));
+            }
+            assert_eq!(fs::read(store.path()).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn failed_rename_removes_temp() {
+        let dir = Sandbox::new("rename");
+        fs::create_dir(dir.path()).unwrap();
+        assert!(replace(&dir.path(), b"content", 0o600).is_err());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_and_stable_lock() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = Sandbox::new("private");
+        let store = ConfigStore::new(dir.path());
+        let lock = sibling(store.path(), ".lock");
+        store.patch(|_| Ok(())).unwrap();
+        let inode = fs::metadata(&lock).unwrap().ino();
+        for path in [store.path(), &lock] {
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o077, 0);
+        }
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o400)).unwrap();
+        store.patch(|_| Ok(())).unwrap();
+        assert_eq!(fs::metadata(&lock).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(store.path()).unwrap().mode() & 0o777, 0o400);
     }
 
     #[test]
     fn patch_creates_missing_file_and_section() {
-        let path = temp_path("create");
+        let dir = Sandbox::new("create");
+        let path = dir.path();
         let store = ConfigStore::new(path.clone());
         store
             .patch(|root| {
@@ -172,12 +338,12 @@ mod tests {
             .unwrap();
         let root = store.read().unwrap();
         assert_eq!(root["outer"]["inner"]["mode"].as_str(), Some("allowlist"));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn patch_preserves_unrelated_sections() {
-        let path = temp_path("preserve");
+        let dir = Sandbox::new("preserve");
+        let path = dir.path();
         std::fs::write(
             &path,
             "[agent]\nprovider = \"openai\"\nmodel = \"m1\"\n\n[other]\nkeep = true\n",
@@ -197,12 +363,12 @@ mod tests {
             content.contains("keep = true"),
             "unrelated section lost:\n{content}"
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn patch_overwrites_non_table_value_safely() {
-        let path = temp_path("nontable");
+        let dir = Sandbox::new("nontable");
+        let path = dir.path();
         std::fs::write(&path, "[outer]\ninner = \"disabled\"\n").unwrap();
         let store = ConfigStore::new(path.clone());
         store
@@ -214,6 +380,5 @@ mod tests {
             .unwrap();
         let root = store.read().unwrap();
         assert_eq!(root["outer"]["inner"]["mode"].as_str(), Some("none"));
-        let _ = std::fs::remove_file(&path);
     }
 }
