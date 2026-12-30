@@ -3,8 +3,12 @@
 //!
 //! 2026-10 架构评审：自 `main.rs`（3800 行）拆出，纯搬移、行为不变。
 
-#[allow(unused_imports)]
-use crate::*;
+mod delegation;
+
+use std::sync::Arc;
+
+use self::delegation::{delegation_aliases, is_peer_loss};
+use crate::federation_import;
 
 /// 进程级核心服务代理的固定 id（组合根 `make_agent("__core", ..)` 同一口径）。
 ///
@@ -516,7 +520,6 @@ impl FederationRuntime {
 /// - `Down`：整包禁用该 peer 代理工具 + 使在飞调用失败
 /// - `Frame`：`Invoke` 走执行端（白名单裁决 → 本机注册表执行 → 结果经
 ///   outbound 通道回传）；其余帧派发给出站等待表
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn federation_router_pump(
     mut rx: tokio::sync::mpsc::Receiver<agent_module_federation::LinkEvent>,
     rt: Arc<FederationRuntime>,
@@ -866,46 +869,9 @@ pub(crate) async fn federation_router_pump(
     }
 }
 
-fn is_peer_loss(reason: &str, node: &str, active: &[String]) -> bool {
-    reason != "replaced by new link" && !active.iter().any(|id| id == node)
-}
-
-/// 配置名优先；清洗名、node_id 与显示名仅在归属唯一时可用于销账。
-fn delegation_aliases(
-    node: &str,
-    names: &std::collections::HashMap<String, String>,
-    displays: &std::collections::HashMap<String, String>,
-) -> Vec<String> {
-    use agent_module_loop::federation::sanitize_peer_component as clean;
-    let mut aliases = vec![node.to_owned()];
-    for (name, id) in names {
-        if id == node {
-            aliases.extend([name.clone(), clean(name)]);
-        }
-    }
-    if let Some(display) = displays.get(node) {
-        aliases.extend([display.trim().to_owned(), clean(display)]);
-    }
-    aliases.retain(|alias| {
-        if alias.is_empty() {
-            return false;
-        }
-        if let Some(owner) = names.get(alias) {
-            return owner == node;
-        }
-        !names
-            .iter()
-            .any(|(name, id)| id != node && (id == alias || clean(name) == *alias))
-            && !displays.iter().any(|(id, display)| {
-                id != node && (display.trim() == alias || clean(display) == *alias)
-            })
-    });
-    aliases
-}
-
 #[cfg(test)]
 mod delegation_link_tests {
-    use super::*;
+    use super::{delegation_aliases, is_peer_loss};
 
     #[test]
     fn replacement_and_queued_down_are_not_peer_loss() {
@@ -2504,10 +2470,8 @@ mod remote_tool_install_tests {
 
 #[cfg(test)]
 mod core_util_tests {
-    use super::online_node_for_peer;
+    use super::{learnable_peer_url, online_node_for_peer, pick_promoted_peer_name};
     use crate::federation_import::{chunk_utf8, handle_session_import, ImportOutcome};
-    use crate::learnable_peer_url;
-    use crate::pick_promoted_peer_name;
 
     /// 对端地址学习决策（配对无方向性）：仅填空，不覆盖；空宣告不学习。
     #[test]
