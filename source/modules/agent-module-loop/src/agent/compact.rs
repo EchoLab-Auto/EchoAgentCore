@@ -211,8 +211,8 @@ impl Agent {
         session_id: Option<&str>,
         keep_recent: usize,
     ) -> Result<String, String> {
-        // 按会话的压缩互斥：只锁这一个会话，别的会话的压缩 / 清理 / 归档
-        // 不被它挡住（全量压缩 `session_id = None` 才拿全局写锁）。
+        // session_id 限定压缩内容，不限定锁范围。多个会话共用日志和归档，
+        // 同一份存储上的压缩、清理和归档仍需串行。
         let _compact_guard = self.trunk.compact_lock_scoped(session_id).await;
         let host = AgentCompactionHost {
             agent: self,

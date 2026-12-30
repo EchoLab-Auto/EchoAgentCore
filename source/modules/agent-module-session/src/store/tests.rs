@@ -3008,19 +3008,17 @@ async fn compact_history_is_serialized_by_compact_lock() {
     let _guard2 = store.compact_lock().await;
 }
 
-/// 按会话的压缩互斥：不同会话可并行，同一会话串行（不再一把全局锁挡住
-/// 别的会话的清理 / 归档 / 压缩）。
+/// 会话范围只约束事件选择，不能拆开共享历史的编排锁。
 #[tokio::test]
-async fn compact_lock_is_per_session() {
+async fn compact_lock_serializes_shared_history() {
     let store = TrunkStore::new(1000);
     let guard_a = store.compact_lock_scoped(Some("sess-a")).await;
-    // 另一个会话的锁可以立刻拿到（以前会等 A 的压缩跑完）。
-    let guard_b = tokio::time::timeout(
+    assert!(tokio::time::timeout(
         std::time::Duration::from_millis(50),
         store.compact_lock_scoped(Some("sess-b")),
     )
     .await
-    .expect("different session must not block");
+    .is_err());
     // 同一会话的第二个锁必须等。
     assert!(
         tokio::time::timeout(
@@ -3031,7 +3029,7 @@ async fn compact_lock_is_per_session() {
         .is_err(),
         "same session must be exclusive"
     );
-    drop((guard_a, guard_b));
+    drop(guard_a);
     // 会话锁持有期间，全局锁（全量清理/压缩）必须等。
     let guard_c = store.compact_lock_scoped(Some("sess-c")).await;
     assert!(

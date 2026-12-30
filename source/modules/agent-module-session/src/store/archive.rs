@@ -206,21 +206,23 @@ impl TrunkStore {
         {
             return false;
         }
-        // 第 15 位之后：直接结尾（旧格式）/ `-{reason}`（旧）/
-        // `-{3位毫秒}`（新）/ `-{3位毫秒}-{reason}`（新）。
-        match stamp.len() {
-            15 => true,
-            19 => bytes[15] == b'-' && bytes[16..19].iter().all(u8::is_ascii_digit),
-            _ if bytes[15] == b'-' => {
-                // 新格式带 reason：`…-{3位毫秒}-{reason}`
-                if bytes[16..19].iter().all(u8::is_ascii_digit) {
-                    bytes.len() > 19 && bytes[19] == b'-'
-                } else {
-                    // 旧格式带 reason：`…-{reason}`
-                    true
-                }
-            }
-            _ => false,
+        // 仅轮转已知生产格式；未知 reason、短尾、嵌套时间戳（更长的 stem）
+        // 不能证明归属，不删。先验证 ASCII 前缀，避免短 UTF-8 尾部切片越界。
+        let mut parts = stamp[15..].split('-');
+        if parts.next() != Some("") {
+            return false;
+        }
+        let mut parts = parts.peekable();
+        if parts.peek().is_some_and(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())) {
+            parts.next();
+        }
+        if parts.peek() == Some(&"precompact") {
+            parts.next();
+        }
+        match parts.next() {
+            None => true,
+            Some(serial) => serial.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == serial)
+                && parts.next().is_none(),
         }
     }
 
@@ -231,12 +233,37 @@ impl TrunkStore {
         if max == 0 || !archive_dir.is_dir() {
             return;
         }
+        let Ok(_guard) = Self::archive_io_lock(archive_dir) else {
+            return;
+        };
+        Self::prune_locked(archive_dir, stem, max, None);
+    }
+
+    // 独立 store、直接调用 archive_snapshot 和已取消的 spawn_blocking 也须互斥。
+    // 锁文件在归档目录外，不参与枚举；锁只跨同步文件操作，不跨 await。
+    fn archive_io_lock(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.with_extension("archive-lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn prune_locked(archive_dir: &std::path::Path, stem: &str, max: usize, before: Option<&str>) {
+        if max == 0 {
+            return;
+        }
         let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
         if let Ok(read) = std::fs::read_dir(archive_dir) {
             for entry in read.flatten() {
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
-                if !Self::is_own_archive_name(name, stem) {
+                if !entry.file_type().is_ok_and(|kind| kind.is_file())
+                    || !Self::is_own_archive_name(name, stem)
+                {
                     continue;
                 }
                 entries.push((name.to_string(), entry.path()));
@@ -250,7 +277,11 @@ impl TrunkStore {
         // 目标。
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let doomed = entries.len() - max;
-        for (_, path) in entries.into_iter().take(doomed) {
+        for (name, path) in entries.into_iter().take(doomed) {
+            // 同秒的 reason / 冲突序号不能按字典序判新旧；时钟回拨亦宁可超限。
+            if before.is_some_and(|cutoff| &name[..stem.len() + 16] >= cutoff) {
+                break;
+            }
             if let Err(e) = std::fs::remove_file(&path) {
                 tracing::warn!(path = %path.display(), %e, "archive prune failed");
             } else {
@@ -555,10 +586,17 @@ impl TrunkStore {
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("session");
+            .ok_or_else(|| "无法确定归档文件名".to_string())?;
+        if suffix.is_some_and(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+            return Err("归档原因不合法".to_string());
+        }
+        let _guard = Self::archive_io_lock(&archive_dir)
+            .map_err(|e| format!("lock archive directory failed: {e}"))?;
         // 2026-10 上下文审计 🟡 修复：时间戳补毫秒段——秒级精度下同秒两次
         // 归档（压缩前自动归档 + 手动归档连点）会同名覆盖、静默丢一份。
-        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f");
+        let now = chrono::Utc::now();
+        let ts = now.format("%Y%m%d-%H%M%S-%3f");
+        let cutoff = format!("{stem}-{}", now.format("%Y%m%d-%H%M%S"));
         // 同毫秒也可能并发归档；create_new 从文件系统层拒绝覆盖旧备份。
         let mut serial = 0u64;
         let (archive, mut file) = loop {
@@ -597,7 +635,7 @@ impl TrunkStore {
         std::fs::File::open(&archive_dir)
             .and_then(|dir| dir.sync_all())
             .map_err(|error| format!("sync archive directory failed（历史未清理）: {error}"))?;
-        Self::prune_archives(&archive_dir, stem, Self::DEFAULT_ARCHIVE_MAX_FILES);
+        Self::prune_locked(&archive_dir, stem, Self::DEFAULT_ARCHIVE_MAX_FILES, Some(&cutoff));
         Ok(archive.display().to_string())
     }
 
@@ -751,6 +789,9 @@ impl TrunkStore {
             if outcome.is_some() {
                 self.bump_history_epoch();
                 self.mark_dirty();
+                // 全量日志快照与投影安装必须同属写屏障，否则另一会话清空后
+                // 旧投影可能被重新装回，也可能覆盖并发追加后的新投影。
+                self.reproject_all();
             }
             // 摘要指向的组已不在日志里（会话被清空/删除）：同样是过期计划。
             for (index, prepared) in summaries.iter().enumerate() {
@@ -782,8 +823,6 @@ impl TrunkStore {
                 "compaction: some groups rejected by prefix/epoch validation; others applied"
             );
         }
-        // 变换已原子提交；投影重建并立即持久化。
-        self.reproject_all();
         // **不往显示时间线推"历史已压缩"回执**（2026-11）。
         //
         // 旧行为把一条全局系统行 push 进时间线，于是它夹在对话中间（而且带
@@ -794,8 +833,6 @@ impl TrunkStore {
         // （`CompactionProgress`，见 `commands.rs`）。
         //
         // `total_replaced` / `groups_done` 仍作为返回值给调用方写进度事件。
-        let _ = (total_replaced, groups_done);
-        self.mark_dirty();
         self.save_now_checked().await.map_err(|error| {
             format!("压缩已在内存提交，但尚未落盘（未回滚内存，待重试保存）：{error}")
         })?;
