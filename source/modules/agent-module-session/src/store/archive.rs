@@ -87,7 +87,7 @@ impl TrunkStore {
             timeline_cleared as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        self.bump_history_epoch();
+        self.bump_history_epoch(None);
         self.mark_dirty();
         (events_cleared, timeline_cleared)
     }
@@ -104,7 +104,19 @@ impl TrunkStore {
     /// - 压缩互斥同 [`Self::clear_history`]（清理与压缩落地竞争同样会
     ///   让旧事件被 replace_all 复活）。
     pub async fn clear_session(&self, session_id: &str) -> Result<(), PersistSaveError> {
-        let _compact_guard = self.compact_lock_scoped(Some(session_id)).await;
+        // 先试阶段锁；不能持它排队等串行锁，否则摘要结束无法重新入场。
+        let phase = self.compact_phase.lock().await;
+        let sibling = self
+            .active_preview
+            .lock()
+            .as_ref()
+            .is_some_and(|p| p.session != session_id);
+        let (_phase, _serial) = if sibling {
+            (Some(phase), None)
+        } else {
+            drop(phase);
+            (None, Some(self.compact_lock().await))
+        };
         let (removed, timeline_removed, timeline_remaining) =
             self.clear_session_in_memory(session_id);
         self.save_now_checked().await?;
@@ -158,7 +170,7 @@ impl TrunkStore {
             timeline_removed as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        self.bump_history_epoch();
+        self.bump_history_epoch(Some(session_id));
         self.mark_dirty();
         (removed, timeline_removed, timeline_remaining)
     }
@@ -685,6 +697,16 @@ impl TrunkStore {
         summaries: &[CompactionSummary],
         archive: Option<&str>,
     ) -> Result<CompactionApplied, String> {
+        self.apply_checked(keep_recent, summaries, archive, false).await
+    }
+
+    async fn apply_checked(
+        &self,
+        keep_recent: usize,
+        summaries: &[CompactionSummary],
+        archive: Option<&str>,
+        guarded: bool,
+    ) -> Result<CompactionApplied, String> {
         // 与加载提交互斥（2026-11 第二轮补充）：变换 + 代次推进在同一把
         // `commit_barrier` 写锁内完成。加载提交拿到同一把写锁后会比对
         // `history_epoch`——加载期间发生的压缩会推进代次，提交随之中止，
@@ -718,7 +740,14 @@ impl TrunkStore {
                     matched[index] = true;
                     let prepared = &summaries[index];
                     let who = key.as_deref().unwrap_or("<legacy>");
-                    if prepared.history_epoch != current_epoch {
+                    // 只有持串行锁的宿主可用原始凭据；普通 apply 仍严格看全局代次。
+                    let unchanged = guarded
+                        && summaries.len() == 1
+                        && self.active_preview.lock().as_ref().is_some_and(|p| {
+                            Some(p.session.as_str()) == key.as_deref()
+                                && p.epoch == prepared.history_epoch
+                        });
+                    if prepared.history_epoch != current_epoch && !unchanged {
                         rejected.push(format!(
                             "{who}: 预览代次 {} ≠ 当前代次 {current_epoch}（期间发生清空或另一次压缩）",
                             prepared.history_epoch
@@ -787,7 +816,7 @@ impl TrunkStore {
                 Some((new_log, (total_replaced, groups_done)))
             });
             if outcome.is_some() {
-                self.bump_history_epoch();
+                self.bump_history_epoch(None);
                 self.mark_dirty();
                 // 全量日志快照与投影安装必须同属写屏障，否则另一会话清空后
                 // 旧投影可能被重新装回，也可能覆盖并发追加后的新投影。
@@ -844,4 +873,35 @@ impl TrunkStore {
     }
 
     // ── Event-sourced session log (Phase 3) ────────────────────────────────
+}
+
+impl CompactGuard<'_> {
+    /// 仅可靠归档完成后才让出阶段锁。全量压缩始终独占。
+    pub async fn archive_before_summary(&self) -> Result<String, String> {
+        let mut phase = self.phase.lock().await;
+        if phase.is_none() {
+            return Err("压缩归档已完成".into());
+        }
+        let path = self.store.archive_snapshot("precompact").await?;
+        if self.store.active_preview.lock().is_some() {
+            phase.take();
+        }
+        Ok(path)
+    }
+
+    /// 等在途清理保存完毕；重新独占直到自身保存完成。
+    pub async fn apply(
+        &self,
+        keep_recent: usize,
+        summaries: &[CompactionSummary],
+        archive: Option<&str>,
+    ) -> Result<CompactionApplied, String> {
+        let mut phase = self.phase.lock().await;
+        if phase.is_none() {
+            *phase = Some(self.store.compact_phase.lock().await);
+        }
+        self.store
+            .apply_checked(keep_recent, summaries, archive, true)
+            .await
+    }
 }

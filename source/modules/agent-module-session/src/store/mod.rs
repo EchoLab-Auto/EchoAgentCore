@@ -483,10 +483,25 @@ pub(crate) struct PersistTestHooks {
     pub(crate) before_load_commit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
 }
 
-/// 压缩编排互斥的凭据（见 [`TrunkStore::compact_lock_scoped`]）。
-///
-/// 作用域决定操作对象，不决定锁的粒度：所有会话共用一份日志和归档目录。
-pub type CompactGuard<'a> = tokio::sync::MutexGuard<'a, ()>;
+/// 只有一个在途压缩。登记原始代次，不随其他会话的清空刷新。
+struct ActivePreview {
+    session: String,
+    epoch: u64,
+}
+
+/// 串行锁贯穿压缩；阶段锁只在单会话归档成功后暂时让给异会话清理。
+pub struct CompactGuard<'a> {
+    store: &'a TrunkStore,
+    phase: tokio::sync::Mutex<Option<tokio::sync::MutexGuard<'a, ()>>>,
+    _serial: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for CompactGuard<'_> {
+    fn drop(&mut self) {
+        // 取消或失败也先撤销凭据，再释放串行锁。
+        self.store.active_preview.lock().take();
+    }
+}
 
 pub struct TrunkStore {
     /// Owning team id (None = default). Set once by the Agent.
@@ -498,9 +513,10 @@ pub struct TrunkStore {
     /// 事实来源，这里只是它的按会话投影（见 `reproject_session`）。
     session_histories: Arc<DashMap<String, Arc<parking_lot::Mutex<Vec<ChatMessage>>>>>,
     trunk_turn_lock: Arc<tokio::sync::Mutex<()>>,
-    /// 共享历史代次、全量快照和轮转预算：预览到落地全程串行，避免另一会话
-    /// 使计划过期或轮转掉尚未提交的备份。普通消息不取此锁。无需会话锁表。
+    // 锁序：串行 → 阶段 → commit_barrier → active_preview（不跨 await）。
     compact_gate: Arc<tokio::sync::Mutex<()>>,
+    compact_phase: Arc<tokio::sync::Mutex<()>>,
+    active_preview: Arc<parking_lot::Mutex<Option<ActivePreview>>>,
     /// 落盘互斥（2026-10 审计）：周期保存与各 save_now（清空 / 压缩 /
     /// 归档后）共用 `{path}.tmp`——并发写时旧快照可能**后** rename，
     /// 覆盖较新状态（重启后"压缩丢失 / 清空复活"）。所有写盘路径经此
@@ -609,6 +625,8 @@ impl Clone for TrunkStore {
             session_histories: Arc::clone(&self.session_histories),
             trunk_turn_lock: Arc::clone(&self.trunk_turn_lock),
             compact_gate: Arc::clone(&self.compact_gate),
+            compact_phase: Arc::clone(&self.compact_phase),
+            active_preview: Arc::clone(&self.active_preview),
             save_lock: Arc::clone(&self.save_lock),
             persist_origin: Arc::clone(&self.persist_origin),
             save_error: Arc::clone(&self.save_error),
@@ -757,6 +775,8 @@ impl TrunkStore {
             history_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             trunk_turn_lock: Arc::new(tokio::sync::Mutex::new(())),
             compact_gate: Arc::new(tokio::sync::Mutex::new(())),
+            compact_phase: Arc::new(tokio::sync::Mutex::new(())),
+            active_preview: Arc::new(parking_lot::Mutex::new(None)),
             save_lock: Arc::new(tokio::sync::Mutex::new(())),
             persist_origin: Arc::new(std::sync::Mutex::new(PersistOrigin::Unbaselined)),
             save_error: Arc::new(std::sync::Mutex::new(None)),
@@ -872,9 +892,20 @@ impl TrunkStore {
         self.compact_lock_scoped(None).await
     }
 
-    /// 保留宿主传入的作用域接口；包括单会话在内都独占本 store 的编排锁。
-    pub async fn compact_lock_scoped(&self, _session_id: Option<&str>) -> CompactGuard<'_> {
-        self.compact_gate.lock().await
+    /// 在预览前登记；若预览前已有替换，凭据只会失效，不会移到新代次。
+    pub async fn compact_lock_scoped(&self, session_id: Option<&str>) -> CompactGuard<'_> {
+        let serial = self.compact_gate.lock().await;
+        let phase = self.compact_phase.lock().await;
+        let _read = self.commit_barrier.read();
+        *self.active_preview.lock() = session_id.map(|id| ActivePreview {
+            session: id.to_owned(),
+            epoch: self.history_epoch(),
+        });
+        CompactGuard {
+            store: self,
+            phase: tokio::sync::Mutex::new(Some(phase)),
+            _serial: serial,
+        }
     }
 
     /// 当前脏代次（写盘前快照用）。
@@ -891,7 +922,12 @@ impl TrunkStore {
     /// 推进历史内容代次。**调用方必须持有 `commit_barrier` 写锁**：代次
     /// 推进与"清空/压缩"必须在同一个对加载提交可见的临界区里，否则
     /// "先推进代次、后改内容"的窗口里加载提交会看到新代次却读到旧内容。
-    pub(crate) fn bump_history_epoch(&self) -> u64 {
+    fn bump_history_epoch(&self, cleared_session: Option<&str>) -> u64 {
+        // 默认全失效：只有精确过滤另一会话的 retain 能证明目标前缀未被替换。
+        let mut active = self.active_preview.lock();
+        if !matches!((&*active, cleared_session), (Some(plan), Some(id)) if plan.session != id) {
+            active.take();
+        }
         self.history_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1

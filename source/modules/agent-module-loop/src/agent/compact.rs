@@ -32,6 +32,7 @@ use crate::agent::Agent;
 /// 宿主侧端口实现：借用 `&Agent`（trunk / provider / 事件出口都在它身上）。
 struct AgentCompactionHost<'a> {
     agent: &'a Agent,
+    guard: agent_module_session::store::CompactGuard<'a>,
     /// Some = 用户指定的单个会话；None = 内部全量维护。
     session_id: Option<&'a str>,
 }
@@ -59,7 +60,7 @@ impl CompactionHost for AgentCompactionHost<'_> {
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>>
     {
-        Box::pin(async move { self.agent.trunk.archive_snapshot("precompact").await })
+        Box::pin(async move { self.guard.archive_before_summary().await })
     }
 
     fn provider(
@@ -173,12 +174,7 @@ impl CompactionHost for AgentCompactionHost<'_> {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<CompactionApplied, String>> + Send + 'a>,
     > {
-        Box::pin(async move {
-            self.agent
-                .trunk
-                .apply_compaction(keep_recent, &summaries, archive)
-                .await
-        })
+        Box::pin(async move { self.guard.apply(keep_recent, &summaries, archive).await })
     }
 }
 
@@ -211,11 +207,9 @@ impl Agent {
         session_id: Option<&str>,
         keep_recent: usize,
     ) -> Result<String, String> {
-        // session_id 限定压缩内容，不限定锁范围。多个会话共用日志和归档，
-        // 同一份存储上的压缩、清理和归档仍需串行。
-        let _compact_guard = self.trunk.compact_lock_scoped(session_id).await;
         let host = AgentCompactionHost {
             agent: self,
+            guard: self.trunk.compact_lock_scoped(session_id).await,
             session_id,
         };
         let result = crate::compaction::compact_history(&host, keep_recent).await;
@@ -239,7 +233,7 @@ mod tests {
     use crate::agent::tests::MockProvider;
 
     /// 每个用例独占一个临时目录（归档快照写 `<dir>/archives/`）。
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
+    pub(super) fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "echo-compact-{tag}-{}-{}",
             std::process::id(),
@@ -287,6 +281,7 @@ mod tests {
         );
         let host = AgentCompactionHost {
             agent: &agent,
+            guard: agent.trunk.compact_lock().await,
             session_id: None,
         };
         let from_agent = agent.model.provider.read().await.clone();
@@ -407,5 +402,164 @@ mod tests {
                 .any(|event| matches!(event, echo_session::SessionEvent::Compaction(_))),
             "归档失败必须保持历史原样"
         );
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+    use echo_defs::message::{ChatChunk, ChatRequest, ChatResponse};
+    use echo_session::{SessionEvent, UserMessage};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    struct PausedModel {
+        entered: Notify,
+        resume: Notify,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::LlmProvider for PausedModel {
+        fn name(&self) -> &str {
+            "paused"
+        }
+        fn default_model(&self) -> &str {
+            "paused"
+        }
+        async fn chat(&self, _: &ChatRequest) -> Result<ChatResponse, echo_defs::llm::LlmError> {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            let mut response = ChatResponse::empty();
+            if !self.fail {
+                response.content = Some(
+                    "【当前目标】继续\n【已完成】旧对话\n【进行中】无\n【关键信息】测试".into(),
+                );
+            }
+            Ok(response)
+        }
+        async fn chat_stream(
+            &self,
+            request: &ChatRequest,
+            _: tokio::sync::mpsc::UnboundedSender<ChatChunk>,
+        ) -> Result<ChatResponse, echo_defs::llm::LlmError> {
+            self.chat(request).await
+        }
+    }
+
+    fn event(id: &str, i: i64) -> SessionEvent {
+        SessionEvent::UserMessage(UserMessage {
+            session: Some(id.into()),
+            content: format!("{id}-{i}"),
+            timestamp: i,
+            message_sequence: None,
+            source: None,
+            images: vec![],
+            files: vec![],
+        })
+    }
+
+    async fn exercise(full: bool, cancel: bool, fail: bool) {
+        let model = Arc::new(PausedModel {
+            entered: Notify::new(),
+            resume: Notify::new(),
+            fail,
+        });
+        let agent = Agent::new(
+            model.clone(),
+            crate::config::AgentConfig::default(),
+            crate::SkillRegistry::new(),
+            crate::tool::ToolRegistry::new(),
+            Arc::new(echo_defs::module_instance::InstanceRegistry::new()),
+        );
+        let dir = super::tests::temp_dir("paused");
+        let path = dir.join("sessions.json");
+        agent.set_session_persist_path(path.clone());
+        let store = &agent.trunk;
+        for id in ["a", "b", "c"] {
+            for i in 0..5 {
+                store.append_event(event(id, i));
+            }
+        }
+        let mut work = Box::pin(agent.compact_history_scoped((!full).then_some("a"), 2));
+        tokio::select! {
+            result = &mut work => panic!("没有等待模型：{result:?}"),
+            _ = model.entered.notified() => {}
+        }
+        // 直接轮询：不用睡眠猜测任务是否已入队。检查清理没有先改内存再等待保存。
+        fn pending<T>(future: impl std::future::Future<Output = T>) {
+            use std::task::{Context, Waker};
+            assert!(Box::pin(future)
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+        }
+        pending(store.clear_session("a"));
+        pending(store.clear_history());
+        pending(store.archive_session("b"));
+        pending(agent.compact_session_history("c", 2));
+        pending(agent.compact_history(2));
+        if full {
+            pending(store.clear_session("b"));
+        }
+        assert_eq!(store.event_log().len(), 15);
+        if cancel {
+            drop(work);
+        } else if fail {
+            model.resume.notify_one();
+            assert!(work.await.is_err());
+        } else {
+            store.clear_session("b").await.unwrap();
+            let disk = agent_module_session::TrunkStore::new(100_000);
+            disk.set_persist_path(&path);
+            disk.ensure_loaded_or_err().await.unwrap();
+            assert_eq!(disk.event_log(), store.event_log());
+            assert_eq!(disk.event_log().len(), 10);
+            assert!(disk.events_for_session("b").is_empty());
+            for id in ["a", "c"] {
+                store.append_event(event(id, 5));
+            }
+            model.resume.notify_one();
+            work.await.unwrap();
+            let disk = agent_module_session::TrunkStore::new(100_000);
+            disk.set_persist_path(&path);
+            disk.ensure_loaded_or_err().await.unwrap();
+            assert_eq!(disk.event_log(), store.event_log());
+            for current in [store, &disk] {
+                assert!(current.events_for_session("b").is_empty());
+                assert!(current.snapshot_for("b").await.is_empty());
+                let a = current.events_for_session("a");
+                assert!(matches!(a[0], SessionEvent::Compaction(_)));
+                assert_eq!(&a[1..], &[event("a", 3), event("a", 4), event("a", 5)]);
+                assert_eq!(
+                    current.events_for_session("c"),
+                    (0..6).map(|i| event("c", i)).collect::<Vec<_>>()
+                );
+                assert_eq!(current.snapshot_for("c").await.len(), 6);
+            }
+        }
+        if cancel || fail {
+            assert_eq!(store.event_log().len(), 15);
+        }
+        drop(store.compact_lock().await);
+        store.clear_session("a").await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn paused_summary_allows_only_sibling_clear_and_keeps_appends() {
+        timeout(Duration::from_secs(10), exercise(false, false, false))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_scoped_or_full_and_failed_summary_release_gates() {
+        for (full, cancel) in [(false, true), (true, true), (false, false)] {
+            timeout(Duration::from_secs(10), exercise(full, cancel, !cancel))
+                .await
+                .unwrap();
+        }
     }
 }

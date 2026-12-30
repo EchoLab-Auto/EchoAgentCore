@@ -4400,3 +4400,60 @@ async fn save_now_checked_reports_rename_failure_and_keeps_the_original() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn scoped_guard_rejects_identical_rebuild_even_after_sibling_clear() {
+    for full in [false, true] {
+        let dir = ArchiveScratch::new("guard-rebuild");
+        let store = TrunkStore::new(100_000);
+        store.set_persist_path(dir.path().join("sessions.json"));
+        let events: Vec<_> = (1..=5).map(|i| seq_user("a", "same", i)).collect();
+        store.import_session_events("a", events.clone());
+        let guard = store.compact_lock_scoped(Some("a")).await;
+        let preview = store.compact_preview(2).unwrap();
+        let plan = CompactionSummary::from_group(&preview.groups[0], "stale");
+        let backup = guard.archive_before_summary().await.unwrap();
+        store.clear_session("b").await.unwrap();
+        // 模拟绕过编排锁的替换；仅指纹校验或沿用先前 B 清理的豁免都会误装。
+        if full {
+            store.clear_history_in_memory();
+        } else {
+            store.clear_session_in_memory("a");
+        }
+        store.import_session_events("a", events.clone());
+        assert!(guard.apply(2, &[plan], Some(&backup)).await.is_err());
+        assert_eq!(store.event_log(), events);
+    }
+}
+
+#[tokio::test]
+async fn scoped_guard_excludes_sibling_before_archive_and_through_save() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let dir = ArchiveScratch::new("guard-save");
+    let store = TrunkStore::new(100_000);
+    store.set_persist_path(dir.path().join("sessions.json"));
+    for i in 1..=5 {
+        store.append_event(seq_user("a", "entry", i));
+    }
+    store.append_event(ev_user("b", "keep"));
+    let guard = store.compact_lock_scoped(Some("a")).await;
+    let preview = store.compact_preview(2).unwrap();
+    let plans = [CompactionSummary::from_group(&preview.groups[0], "summary")];
+    let blocked = || {
+        let mut clear = Box::pin(store.clear_session("b"));
+        assert!(clear.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        assert_eq!(store.events_for_session("b").len(), 1);
+    };
+    blocked();
+    let backup = guard.archive_before_summary().await.unwrap();
+    let save = store.save_lock.lock().await;
+    let mut apply = Box::pin(guard.apply(2, &plans, Some(&backup)));
+    assert!(apply.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    assert_eq!(store.events_for_session("a").len(), 3);
+    blocked();
+    drop(save);
+    apply.await.unwrap();
+    drop(guard);
+    store.clear_session("b").await.unwrap();
+}
