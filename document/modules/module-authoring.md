@@ -13,24 +13,25 @@ link: ["module-inprocess | 进程内模块"]
 
 > **状态**：协议冻结、宿主（inproc/stdio）、模块 SDK、`modules.toml` 装载**全部可用**，工具与实例贡献端到端跑通，安全限额已落地（`[module.limits]` + 入站频率限额 + 可逆停止），**热替换仍在推进**。
 >
-> **能力（工具 / 技能）**：进程外模块在 `Register` 帧里上报 `echo-agent.capability`（宿主拉取）；进程内模块在自己的 `mount` 里交工具集与技能正文（见[进程内模块](./module-inprocess.md)「交能力」）。两条路共用一份声明（`echo-defs::capability`）。
+> **能力（工具 / 技能）**：进程外模块在 `Register` 帧里上报 `echo-agent.capability`（宿主拉取）；进程内模块在自己的 `mount` 里交工具集与技能正文（见[进程内模块](./module-inprocess.md)「交能力」）。两条路共用一份声明（`echo_defs::capability`）。
 
 > **框架在哪**：`echo-module` / `echo-module-api` / `echo-module-host` / `echo-module-loader` /
 > `echo-module-sdk` / `echo-context` 六件套住在**独立仓库**
 > [echo-fabric-arch](https://github.com/EchoLab-Auto/echo-fabric-arch)，**不在本仓**。
-> Core 通过 workspace 的 git 依赖按 tag 钉版本（`Cargo.toml` 的 `echo-module-* = { git = …, tag = "v0.19.4" }`），
+> Core 使用 git tag 固定框架版本。请以根 `Cargo.toml` 的 `[workspace.dependencies]` 中各框架依赖的 `git` 与 `tag` 为准，
 > 所以在本仓搜不到 `echo_module_sdk` 的源码——要读实现或改框架去那个仓。
-> 本仓内 `source/modules/*` 是**用框架写的业务模块**，不是框架本身。
+> 本仓 `source/modules/` 下是 Core 组合根、领域库与模块实现。
 
 ## 五分钟上手
 
-新建一个 crate（依赖 `echo-module-sdk`），实现 `ModuleHandler` 并交给 `serve_stdio`：
+新建独立示例 crate `echo-module-demo`（依赖 `echo-module-sdk`、`serde_json` 和启用 `macros`、`rt-multi-thread` 的 `tokio`），实现 `ModuleHandler` 并交给 `serve_stdio`：
 
 ```rust
 use echo_module_sdk::{
-    async_trait, serve_stdio, Contribution, InvokeOutcome, InvokeRequest, ModuleHandler,
+    async_trait, serve_stdio, InvokeOutcome, InvokeRequest, ModuleHandler,
 };
-use echo_module_sdk::serde_json::json;
+use echo_module_sdk::echo_module_api::Contribution;
+use serde_json::json;
 
 struct MyModule;
 
@@ -38,9 +39,10 @@ struct MyModule;
 impl ModuleHandler for MyModule {
     fn contributions(&self) -> Vec<Contribution> {
         vec![Contribution::Custom {
-            kind: "echo-agent.tool".into(),
+            kind: "echo-agent.capability".into(),
             name: "hello".into(),
-            payload: json!({
+            payload: json!({"capabilities": [{
+                "capability": "tool",
                 "name": "hello",
                 "description": "示例工具：回显问候",
                 "parameters": {
@@ -51,7 +53,7 @@ impl ModuleHandler for MyModule {
                 "category": "module",
                 "package": "my-module",
                 "visible_reply": false
-            }),
+            }]}),
         }]
     }
 
@@ -61,7 +63,7 @@ impl ModuleHandler for MyModule {
                 text: format!("你好，{}", req.payload["name"].as_str().unwrap_or("世界")),
                 images: vec![],
                 // 结构化返回（工具面消费者可忽略）；`text` 是模型可见文本
-                result: serde_json::Value::Null,
+                result: json!(null),
             },
             other => InvokeOutcome::Error {
                 code: "unknown_contribution".into(),
@@ -88,8 +90,8 @@ async fn main() {
 
 ## 装载：`modules.toml`
 
-Core 启动时读取 **core.toml 同目录**的 `modules.toml`；**文件不存在 = 特性休眠**（零行为变化）。
-格式（三层组合，dsh 式"按 id 定位、整行替换"）：
+Core 在 `core.toml` 同目录读取 `modules.toml`。文件缺失时没有来自该文件的挂载配置；这不等于关闭所有外部仓模块（见下文「同一个文件也管内置模块」）。
+配置分三层组合，按 id 定位、整行替换：
 
 ```toml
 # modules.toml —— 入口（profile）
@@ -125,7 +127,7 @@ mode = "fast"
 ```
 
 - 目录名 = **Cargo 包名**（不是运行期模块 id——id 写在二进制里的 manifest 中，安装器静态读不到）；二进制名与包名一致。
-- 随框架一同安装的模块集合由 `scripts/install.sh` 的 `MODULE_BINARIES` 决定（当前为空：仓库里只有 `echo-module-adapter` 这类**不装机**的进程内模块 crate，外部模块按需自建），`update.sh` 用同一张表同步升级——**两者必须一致**，由 `source/modules/core/tests/install_script_flag.rs` 守护（同时比对「仓库里 `[[bin]] path = "src/main.rs"` 的模块 crate」）。
+- 随框架一同安装的模块集合由 `scripts/install.sh` 的 `MODULE_BINARIES` 决定（例如 `agent-module-mcp`），`update.sh` 用同一张表同步升级——**两者必须一致**，由 `source/modules/core/tests/install_script_flag.rs` 守护（同时比对「仓库里 `[[bin]] path = "src/main.rs"` 的模块 crate」）。
 - 自更新的模块替换是**版本化**的：旧二进制留成 `<二进制>.rollback`，任何后续步骤失败（含健康检查）都会把全部模块还原回上一版，不留"Core 新 / 模块旧"的半新组合。
 - 自己的模块可以放在同一目录下（`modules/<你>/<二进制>`），`modules.toml` 的 `command` 指过去即可；自更新不会碰清单外的目录。
 
@@ -169,9 +171,11 @@ sdk_version = "1"
 打包（会跑 `cargo build --release`；`panel-ui/dist/index.js` 存在时一并打进包）：
 
 ```bash
-echo-agent-core module-pack --crate crates/<crate> --out dist
-# 或独立小工具（同一个实现）：
-cargo run -p echo-module-pack -- --crate crates/<crate> --out dist
+# MODULE_DIR 指向同时含 module.toml 和 Cargo.toml 的模块目录
+MODULE_DIR=/path/to/my-module
+echo-agent-core module-pack --crate "$MODULE_DIR" --out dist
+# 或在 Core 仓库根目录运行同一实现：
+cargo run -p echo-module-package --bin echo-module-pack -- --crate "$MODULE_DIR" --out dist
 ```
 
 产物：`dist/<id>-<version>-<os>-<arch>.tar.gz` 与同名包目录。
@@ -202,20 +206,18 @@ cargo run -p echo-module-pack -- --crate crates/<crate> --out dist
 
 ### 同一个文件也管内置模块
 
-内置模块的 manifest 还带一个宿主词汇 `kind`（`tool` / `skill` / `provider` /
-`loop` / `federation` / `management` / `orchestration` / `instance` /
-`interaction` / `session`）。它是**开放字符串**（框架不校验取值），宿主只用它
-决定**这模块挂在一层还是一份**：
+先区分两种 `kind`：`modules.toml` 的 `kind = "builtin"` 表示配置编进 Core 的模块；模块 manifest 的 `kind` 描述业务类别。**按人格挂载与按人格门控是两件事**：
 
-- `kind ∈ {tool, skill, provider}` → 每人格一份**独立实例**，挂在该人格的
-  子作用域里（`Ctx` 是宿主服务表的 `child`，适配器绑该人格自己的工具表 /
-  技能表 / 模型配置）。新增"按人格才说得通"的模块请归入这三类。
-- 其余 → 进程级单例，挂在根作用域（管理面的监听端口、联邦链路表、updater
-  单元都属于这一档；挂 N 份会真的开 N 个监听）。
+- `agent-module-host` 的 `PERSONA_SCOPED_KINDS` 决定哪些模块在每个人格的子作用域另行挂载：`tool`、`skill`、`provider`。
+- `source/modules/agent-module-host/src/scope.rs` 的 `KIND_SCOPE` 决定人格白名单适用范围：`tool`、`skill`、`instance`。`provider` 的门控是进程级的。
 
-`modules.toml` 不只登记子进程模块：写 `kind = "builtin"` 的行可以**重排 / 关闭**编译进 Core 的内置模块（工具集、技能目录、工作区、subagent、循环模式、管理面、provider、实例门控壳）。行序即挂载顺序；`enabled = false` = 注册但不挂载（Panel 清单仍可见、可就地启用）。
+**未配置某个模块时是否挂载**，看 `source/modules/core/src/builtin_modules.rs` 的 `needs_explicit_enable` 和 `startup_order`，不能只看源码是否在本仓：
 
-**没写进文件的内置模块一律照旧挂载**——这条缺省是为了让"只加一个外部模块"的现有部署行为零变化。内置模块 id 清单见 [模块化设计](./modules.md)「内置模块清单」。
+- `BUILTIN_MODULE_IDS` 中的模块默认挂载（见 [模块化设计](./modules.md)「内置模块清单」）。工作区 `echo-agent.workspace` 虽来自独立仓库，也默认启用。
+- `echo-agent.instance.<平台>` 由 `core.toml` 的 `[instances.<平台>]` 派生，无须再写一条 `builtin` 行。模块挂载不等于启动具体实例。
+- 其余可选进程内模块（如内嵌 Panel）须显式启用。已启用的进程外模块由宿主为其注册挂载条目，不需要另加同名 `builtin` 行。
+
+`enabled = false` 会阻止可关闭模块挂载，已禁用项不会出现在当前挂载清单里；要恢复，请修改配置。禁用 `kernel` 模块会导致启动失败。行序只决定初始顺序，宿主还会按服务依赖调整。
 
 ### 资源限额（可选）
 
@@ -286,20 +288,20 @@ name = "echo-module-demo"
 
 ## 框架贡献与 Core 自定义分类
 
-`echo-fabric-arch` v0.14 的 `Contribution` 只保留领域中立的
+框架 `echo-module-api` 的 `Contribution` 提供领域中立的
 `Service` / `Events` / `Command` / `Text` / `Custom` 五种形状。Core 的工具与聊天实例
 都是业务词汇，使用 `Custom` 承载；DTO 与分类名定义在宿主适配层
-`echo-module-adapter::contract`，而不是框架仓。
+`agent_module_loop::adapter::contract`，通用能力声明见 `echo_defs::capability`。
 
 | 分类 / 变体 | Core 消费方式 |
 | --- | --- |
-| `Custom { kind: "echo-agent.tool", name, payload }` | 解码工具声明，适配为 `RemoteTool`；按 `name` 寻址 |
+| `Custom { kind: "echo-agent.capability", name, payload }` | 解码 `payload.capabilities` 中的工具或技能声明；工具适配为 `RemoteTool`，按声明名寻址 |
 | `Custom { kind: "echo-agent.instance", name, payload }` | 解码实例声明，注册 `RemoteInstance`；操作按 `name:<op>` 寻址 |
 | `Contribution::Command` | 仅进程内：按命令名分发给声明它的模块 |
 | `Contribution::Text` | 仅进程内：按 order 收集文本块 |
 | `Contribution::Service` / `Events` | 框架提供通用形状；Core 的外部进程消费方按业务需要另行接线 |
 
-`Custom.payload` 的 schema 由 Core 与模块共同约定，框架不解释。工具声明至少包含
+`Custom.payload` 的 schema 由 Core 与模块共同约定，框架不解释。工具声明使用 `capability = "tool"`，并提供
 `name` / `description` / `parameters`，实例声明包含 `name` / `platform` /
 `display_name` / `capabilities`。实例的 `Custom.name` 必须与 `payload.name` 一致，
 否则宿主拒绝认领，避免把调用路由到另一个实例。
@@ -544,7 +546,7 @@ externalize 就行。
 ### 本地验证
 
 ```bash
-# 1) 构建模块
+# 1) 在示例模块自己的仓库根目录构建（不是 Core workspace 成员）
 cargo build --release -p echo-module-demo
 
 # 2) 安装到约定目录
