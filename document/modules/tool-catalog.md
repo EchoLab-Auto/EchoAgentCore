@@ -16,7 +16,7 @@ y: 1512
 
 ## 工具一览
 
-共 **21** 个内置工具，按注册名排序。
+共 **22** 个内置工具，按注册名排序。
 
 | 工具 | 分类 | 说明 |
 | --- | --- | --- |
@@ -35,7 +35,8 @@ y: 1512
 | `list_sessions` | builtin | 列出当前人格的历史会话及最近消息。只读；结果按最近活跃排序，支持 limit（默认50，最大200）。｜包：`echo-agent.tools.builtin` |
 | `manage_agents` | builtin | 查看 / 新建 / 修改 / 删除本机的智能体（人格）。 action=list：列出全部智能体（含调用者自己的 id、能力名单与运行状态），返回 JSON。 action=create：新建智能体，id 必填（字母、数字、-、_）；sys…｜包：`echo-agent.tools.builtin` |
 | `read_file` | builtin | Read the contents of a file in the project. Returns the file content with line numbers. Use this to examine source code,…｜包：`echo-agent.tools.builtin` |
-| `read_session` | builtin | 只读查看历史会话。view=model 返回模型实际可见的压缩上下文；view=audit 返回消息、工具调用/耗时及模型步骤/token/耗时。默认当前会话；limit 默认50、最大200；工具结果正文默认不返回，需 include_t…｜包：`echo-agent.tools.builtin` |
+| `read_session` | builtin | 只读查看历史会话。view=model 返回已裁剪会话历史（非在途请求）；view=audit 返回消息、工具调用/耗时及模型步骤/token/耗时。默认当前会话；limit 默认50、最大200；工具结果正文默认不返回，需 include…｜包：`echo-agent.tools.builtin` |
+| `read_tool_result` | builtin | 按折叠结果的 ref 读取当前会话中的脱敏原文。offset/limit 按字符，默认 2000，最多 8000；按 next_offset 续读。历史被清理或替换后引用可能失效。｜包：`echo-agent.tools.builtin` |
 | `read_url` | builtin | 读取一个网页的正文（Markdown）。当 web_search 的摘要不够、需要看原文细节（文档、安装步骤、报错信息、API 表格）时使用。参数: url(完整 http/https 地址)。｜包：`echo-agent.tools.builtin` |
 | `search_code` | builtin | Search project source files for a pattern. Default mode is literal, case-insensitive text; set regex=true for a regular …｜包：`echo-agent.tools.builtin` |
 | `share_file` | builtin | 把本机文件共享到会话里，用户可在面板聊天里点击下载（文件落到媒体库，链路上只传链接）。用于：生成的报告 / 日志 / 数据文件 / 打包产物等"用户要拿走"的东西。参数 path 相对工作区根（绝对路径也行，但配置与凭据目录会被拒）；可选 …｜包：`echo-agent.tools.builtin` |

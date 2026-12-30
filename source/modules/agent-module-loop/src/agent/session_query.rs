@@ -40,6 +40,18 @@ impl SessionQuery for SessionQueryRegistry {
         Ok(query::list_sessions(&trunk, limit))
     }
 
+    fn read_tool_result(
+        &self,
+        team_id: Option<&str>,
+        session_id: &str,
+        reference: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, String> {
+        self.resolve(team_id)?
+            .read_tool_result(session_id, reference, offset, limit)
+    }
+
     fn read_session(
         &self,
         team_id: Option<&str>,

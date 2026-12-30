@@ -21,6 +21,19 @@ pub enum SessionQueryView {
 pub trait SessionQuery: Send + Sync {
     fn list_sessions(&self, team_id: Option<&str>, limit: usize) -> Result<Value, String>;
 
+    /// Retrieve one page in the *calling* session, never a caller-supplied session.
+    /// Existing embedders without a result store must not silently return empty pages.
+    fn read_tool_result(
+        &self,
+        _team_id: Option<&str>,
+        _session_id: &str,
+        _reference: &str,
+        _offset: usize,
+        _limit: usize,
+    ) -> Result<Value, String> {
+        Err("当前会话不支持工具结果取回".into())
+    }
+
     fn read_session(
         &self,
         team_id: Option<&str>,

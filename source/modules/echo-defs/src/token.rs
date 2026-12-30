@@ -118,6 +118,12 @@ pub fn estimate_image_tokens(image: &str) -> usize {
 /// call payloads an assistant message carries, and any attached images (which
 /// are sent as image blocks, not as text).
 pub fn estimate_message_tokens(message: &ChatMessage) -> usize {
+    let (body, images) = estimate_message_parts(message);
+    body + images
+}
+
+/// Keep attached images separate without scanning their encoded data twice.
+fn estimate_message_parts(message: &ChatMessage) -> (usize, usize) {
     let mut total = estimate_tokens(&message.content)
         + message
             .reasoning_content
@@ -130,17 +136,62 @@ pub fn estimate_message_tokens(message: &ChatMessage) -> usize {
             total += estimate_tokens(&call.name) + estimate_tokens(&call.arguments) + 8;
         }
     }
-    total
-        + message
-            .images
-            .iter()
-            .map(|i| estimate_image_tokens(i))
-            .sum::<usize>()
+    let images = message
+        .images
+        .iter()
+        .map(|image| estimate_image_tokens(image))
+        .sum();
+    (total, images)
 }
 
 /// Estimate the total tokens of a history slice.
 pub fn estimate_history_tokens(history: &[ChatMessage]) -> usize {
     history.iter().map(estimate_message_tokens).sum()
+}
+
+/// Disjoint input token estimates. Message overhead stays with the message role.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RequestBreakdown {
+    /// System messages.
+    pub system: usize,
+    /// User and assistant messages, including reasoning and tool calls.
+    pub history: usize,
+    /// Tool result messages.
+    pub tool_results: usize,
+    /// Attached images across all roles, excluded from the message categories.
+    pub images: usize,
+    /// Serialized tool definitions, including parameter schemas.
+    pub tools: usize,
+    /// Sum of the five input categories.
+    pub total: usize,
+}
+
+/// Estimate the input tokens of a complete request, excluding the output budget.
+pub fn estimate_request_tokens(request: &crate::message::ChatRequest) -> usize {
+    request_breakdown(request).total
+}
+
+/// Break down a request using the same message costs as [`estimate_history_tokens`].
+pub fn request_breakdown(request: &crate::message::ChatRequest) -> RequestBreakdown {
+    use crate::message::ChatRole;
+
+    let mut parts = RequestBreakdown::default();
+    for message in &request.messages {
+        let (body, images) = estimate_message_parts(message);
+        match message.role {
+            ChatRole::System => parts.system += body,
+            ChatRole::User | ChatRole::Assistant => parts.history += body,
+            ChatRole::Tool => parts.tool_results += body,
+        }
+        parts.images += images;
+    }
+    if let Some(tools) = request.tools.as_deref().filter(|tools| !tools.is_empty()) {
+        let json = serde_json::to_string(tools)
+            .expect("tool definitions contain only strings and JSON values");
+        parts.tools = estimate_tokens(&json);
+    }
+    parts.total = parts.system + parts.history + parts.tool_results + parts.images + parts.tools;
+    parts
 }
 /// Truncate `text` so its estimated token count stays at or below `budget`.
 ///
@@ -203,4 +254,84 @@ pub fn truncate_message_to_tokens(message: &mut ChatMessage, budget: usize) {
         .unwrap_or(0);
     let content_budget = budget.saturating_sub(4 + reasoning_budget).max(1);
     message.content = truncate_text_to_tokens(&message.content, content_budget);
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use crate::message::{ChatRequest, ToolCall};
+    use crate::tool::ToolDefinition;
+
+    fn request(messages: Vec<ChatMessage>) -> ChatRequest {
+        ChatRequest {
+            model: "test".into(),
+            messages,
+            tools: None,
+            temperature: None,
+            max_tokens: Some(1024),
+        }
+    }
+
+    #[test]
+    fn request_splits_images_from_roles_but_keeps_message_and_call_overhead() {
+        let url = "https://example.com/a.png";
+        let data = format!("data:image/png;base64,{}", "A".repeat(40_000));
+        let images = estimate_image_tokens(url) + estimate_image_tokens(&data);
+        let assistant = ChatMessage::assistant_with_tool_calls(
+            "",
+            Some("查看图片".into()),
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "view".into(),
+                arguments: r#"{"page":1}"#.into(),
+            }],
+        );
+        let history = estimate_message_tokens(&ChatMessage::user("看图"))
+            + estimate_message_tokens(&assistant);
+        let req = request(vec![
+            ChatMessage::system("规则"),
+            ChatMessage::user_with_images("看图", vec![url.into()]),
+            assistant,
+            ChatMessage::tool_with_images("结果", "call_1", vec![data]),
+        ]);
+        let parts = request_breakdown(&req);
+        assert_eq!(parts.system, estimate_tokens("规则") + 4);
+        assert_eq!(parts.history, history);
+        assert_eq!(parts.tool_results, estimate_tokens("结果") + 4);
+        assert_eq!(parts.images, images);
+        assert_eq!(parts.tools, 0);
+        assert_eq!(parts.total, estimate_history_tokens(&req.messages));
+        assert_eq!(estimate_request_tokens(&req), parts.total);
+    }
+
+    #[test]
+    fn request_counts_the_entire_tool_array_including_parameter_schema() {
+        let mut req = request(vec![ChatMessage::user("查询")]);
+        let messages = estimate_history_tokens(&req.messages);
+        req.tools = Some(vec![]);
+        assert_eq!(estimate_request_tokens(&req), messages);
+
+        let tools = vec![
+            ToolDefinition {
+                name: "lookup".into(),
+                description: "查询".into(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"]
+                })),
+            },
+            ToolDefinition {
+                name: "reset".into(),
+                description: "重置".into(),
+                parameters: None,
+            },
+        ];
+        let expected = estimate_tokens(&serde_json::to_string(&tools).unwrap());
+        req.tools = Some(tools);
+        let parts = request_breakdown(&req);
+        assert_eq!(parts.tools, expected);
+        assert_eq!(parts.total, messages + expected);
+        assert_eq!(estimate_request_tokens(&req), parts.total);
+    }
 }

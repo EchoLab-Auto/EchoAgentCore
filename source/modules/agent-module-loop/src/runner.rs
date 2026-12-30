@@ -117,6 +117,10 @@ pub type ChatExecutor<'a> = &'a (dyn Fn(
 /// 动态模型名与 chat 出口。
 #[derive(Default)]
 pub struct RunExtras<'a> {
+    /// Optional per-turn route policy, also available to standalone runners.
+    pub policy: Option<&'a crate::context::RequestPolicy<'a>>,
+    /// None = use runner defaults; Some(None) = provider default.
+    pub turn_output: Option<Option<u32>>,
     /// 模型可见的工具定义（None = 无工具请求，纯对话）。
     pub tools: Option<Vec<echo_defs::tool::ToolDefinition>>,
     /// 推理回调：（session_id, reasoning_text）。None = 忽略。
@@ -277,22 +281,38 @@ impl TurnRunner {
             // 拒绝整个请求（"Tool names must be unique"）。钩子已在 2026-11
             // 删除（编排工具改走 `Tool::execute_in`），来源因此唯一。
             let tools = extras.tools.clone();
-            let request = AgentRequest {
-                session_id: session_id.into(),
-                turn_id: extras.turn_id.clone(),
-                request: ChatRequest {
-                    model: model.clone(),
-                    messages: messages.clone(),
-                    tools,
-                    temperature: None,
-                    max_tokens: self.options.max_tokens,
-                },
+            let mut outgoing = ChatRequest {
+                model: model.clone(),
+                messages,
+                tools,
+                temperature: None,
+                max_tokens: extras.turn_output.unwrap_or(self.options.max_tokens),
             };
-            let request = self.bus.emit_sync(request, DispatchMode::Waterfall);
+            // Keep the compact working copy, but never persist a waterfall
+            // listener's request-only edits into the next step.
+            if let Some(policy) = extras.policy.filter(|p| p.enforcing()) {
+                policy
+                    .prepare(session_id, &mut outgoing, step_index == 0)
+                    .map_err(LoopError::Model)?;
+            }
+            messages = outgoing.messages.clone();
+            let mut request = self.bus.emit_sync(
+                AgentRequest {
+                    session_id: session_id.into(),
+                    turn_id: extras.turn_id.clone(),
+                    request: outgoing,
+                },
+                DispatchMode::Waterfall,
+            );
+            if let Some(policy) = extras.policy {
+                policy
+                    .validate(&mut request.request)
+                    .map_err(LoopError::Model)?;
+            }
 
-            // chat 出口（2026-10 巡检）：harness 的 ChatExecutor 每步解析
-            // **当前** provider 与预算；缺省回退构造期 llm。外层 select 与
+            // 宿主绑定本轮的 provider 和预算；缺省回退构造期 llm。外层 select 与
             // turn 取消竞速——在途模型请求可被立即中止。
+            let requested_model = request.request.model.clone();
             let response = {
                 let fut: std::pin::Pin<
                     Box<
@@ -301,7 +321,7 @@ impl TurnRunner {
                             + '_,
                     >,
                 > = match extras.chat {
-                    Some(chat) => chat(request.request.clone()),
+                    Some(chat) => chat(request.request),
                     None => Box::pin(self.llm.chat(&request.request)),
                 };
                 tokio::select! {
@@ -317,7 +337,7 @@ impl TurnRunner {
                 ModelResponse {
                     session_id: session_id.into(),
                     turn_id: extras.turn_id.clone(),
-                    model: request.request.model.clone(),
+                    model: requested_model,
                     prompt_tokens: response.usage.prompt_tokens,
                     completion_tokens: response.usage.completion_tokens,
                     tool_calls: response.tool_calls.clone(),

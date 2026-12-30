@@ -78,7 +78,7 @@ y: 336
 - 模型上下文 = 事件日志的投影（`derive_messages` / `derive_messages_for` /
   `derive_messages_from_filtered` / `project_messages`）：
   多会话按 `session` 归属过滤后**逐会话投影**，token 预算逐会话生效；
-  裁剪只在投影期（`trim_to_budget`），绝不破坏日志
+  历史视图在投影期裁剪（`trim_to_budget`），主循环可另做请求级筛选，两者均不改日志
 - 推理不进上下文：`project_messages` 遇 `Reasoning` 直接跳过（见 §可见性边界）；
   `ModelStep` 同口径
 - **不可见事件不重建投影**：`SessionEvent::affects_projection()` 为假的变体
@@ -95,6 +95,26 @@ y: 336
 - 同一会话的轮次串行：一轮的事件（user → 工具/推理/模型步 → 回答）在日志里
   连续，回答天然在最后（只追加；没有并发分支的插入路径，见上文「顺序不变量」）
 - 发往 LLM 前在**投影出口**把媒体引用还原为 data URI（见 [多模态输入](./multimodal.md)）
+
+## 主循环请求预算
+
+以下是 `core.toml` 示例，模型键和容量必须按实际端点填写。未配置时为 `observe`，只在 debug 日志报告估算，不主动改写请求。`off` 关闭该观测；`enforce` 在发送前执行限制。以下配置按启动时加载，撤回时改回 `observe` 并关闭折叠。历史查询的正文隐藏、权限和总量限制不随开关放宽。
+
+```toml
+[agent.context]
+budget_mode = "enforce"
+tool_result_folding = true
+
+[agent.context.routes."local:test"]
+window = 8192
+output = 1024
+```
+
+- 路由键为 `配置名:实际模型`（未用配置池时为 `provider:实际模型`）。`window` 是输入输出共享窗口，`input` 是可选的独立输入上限，`output` 是可选输出上限；零值视为未知。非会话覆盖路由还受 `context_window_tokens` 限制。不要把人格的窗口当成会话覆盖模型的容量：覆盖模型缺少准确映射时，仅按历史上限管理，不能保证不会遭上游拒绝。
+- 已知共享窗口时，未指定 `max_tokens` 则暂按四分之一窗口（最高 131072）给出显式预留，受 `output` 限制。共享窗口减去输出后与独立输入上限取小，再减 5%（至少 512）安全量。示例允许输入 6656。系统、工具定义、调用、结果和图片都计入；历史仍受 `memory_limit_tokens` 限制。这里是统一 `ChatRequest` 的本地估算，不是上游精确分词或输出保证。
+- 强制模式从本轮入站时的未截断历史出发，在每一步、续写及请求钩子改写后检查。先按完整旧轮次移出，单轮过长再移出已完成工具组，不拆开配对。尽量保留两轮近期任务。超过高水位时目标回落至约 60%，按会话记录入站起点；切换路由、历史预算变化或重建时可重算。当前输入或最近工具组本身太大则 `context_overflow` 拒发，缩小素材、减少启用的工具或切换到更大窗口后再试。
+- `tool_result_folding` 默认关闭，只在强制模式且 `read_tool_result` 可用时折叠。优先保留首尾和原文引用，重复结果用短引用。工具本身照常执行。参见[工具系统](../modules/tools.md)。不生成自动摘要、不替换历史，不适用于独立子代理和手动摘要调用。Panel 与 `read_session(view=model)` 仍是会话历史视图，不等于最后发出的请求。
+- 回放：`cargo test -p agent-module-loop --test context_replay -- --nocapture`。使用模拟模型，不读私人会话；累计输入估算不代表真实计费或任务质量。
 
 ## 压缩与归档
 

@@ -78,8 +78,7 @@ impl Agent {
     /// - **UI 事件**：`AgentThinking` 起、`LlmRequest`/`LlmResponse`（经 runner
     ///   总线翻译）、`AgentReasoning`（回调）、`AgentCompleted` 收；
     /// - **/context 视图**：写 `last_prompt_blocks`；
-    /// - **动态模型/provider**：模型每 turn 解析、provider 每 step 由
-    ///   `ChatExecutor` 解析——运行期 persona API 切换即时生效；
+    /// - **动态模型/provider**：每 turn 解析并绑定；运行期切换下一轮生效；
     /// - **在途取消**：模型请求与工具执行均与 turn 取消竞速；
     /// - **工具产出**：图片透传（`ToolOutcome`）、成功 `send_*` 触发
     ///   visible_reply 抑制；
@@ -140,7 +139,46 @@ impl Agent {
         // 一整轮只解析一次完整路由（Provider + 模型）。此前模型在 turn 开始
         // 解析、Provider 却每 step 重读——用户执行工具期间切模型会让同一轮里
         // 的后续步骤出现「新 Provider + 旧模型」错配。本轮内固定使用这一次解析。
-        let (turn_provider, model) = self.resolve_session_route(&session_id).await;
+        let (turn_provider, model, session_profile) = self.resolve_budget_route(&session_id).await;
+        let persona = self.persona_api().await;
+        let (policy, turn_output) = {
+            let cfg = self.model.config.read().await;
+            let persona_ref = persona.as_deref().filter(|name| {
+                let (profile, _) = crate::config::parse_ref(name);
+                cfg.api_profiles.iter().any(|p| p.name == profile)
+            });
+            let profile = session_profile
+                .as_deref()
+                .or(persona_ref)
+                .unwrap_or(&cfg.active_api);
+            let (name, _) = crate::config::parse_ref(profile);
+            let name = if name.is_empty() {
+                &cfg.provider
+            } else {
+                &name
+            };
+            let route = format!("{name}:{model}");
+            let mut limits = cfg.context.routes.get(&route).copied().unwrap_or_default();
+            // The persona window is not proof of another profile's capacity.
+            if session_profile.is_none() {
+                if let Some(w) = cfg.context_window_tokens.filter(|w| *w > 0) {
+                    limits.window = Some(limits.window.filter(|n| *n > 0).unwrap_or(w).min(w));
+                }
+            }
+            (
+                crate::context::RequestPolicy {
+                    mode: cfg.context.budget_mode,
+                    route,
+                    model: model.clone(),
+                    limits,
+                    history_limit: self.trunk.memory_limit_tokens(),
+                    folding: cfg.context.tool_result_folding,
+                    store: Some(&self.trunk),
+                },
+                cfg.effective_max_tokens(),
+            )
+        };
+        let enforce = policy.enforcing();
 
         // 推理回调（引用式，生命周期 = run 调用作用域）。
         let reasoning_cb = |sid: String, text: String| {
@@ -259,7 +297,11 @@ impl Agent {
             let bid = stream_branch.clone();
             let provider = std::sync::Arc::clone(&turn_provider);
             Box::pin(async move {
-                request.max_tokens = this.model.config.read().await.effective_max_tokens();
+                // In enforce mode the final check already reserved this exact
+                // output budget. Never overwrite it after admission.
+                if !enforce {
+                    request.max_tokens = this.model.config.read().await.effective_max_tokens();
+                }
                 if !this.model.config.read().await.stream_output {
                     return provider.chat(&request).await;
                 }
@@ -363,6 +405,8 @@ impl Agent {
             // 里的一个普通工具，事件日志、脱敏、超时全部由同一条执行链负责。
             let extras = crate::runner::RunExtras {
                 tools: Some(tools),
+                policy: Some(&policy),
+                turn_output: Some(turn_output),
                 on_reasoning: Some(&reasoning_cb),
                 on_narration: Some(&narration_cb),
                 model: Some(model),

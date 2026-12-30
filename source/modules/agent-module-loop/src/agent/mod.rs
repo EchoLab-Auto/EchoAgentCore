@@ -1603,15 +1603,22 @@ impl Agent {
     /// 优先级：会话级覆盖（已缓存的 provider → 持久化表惰性补建）→ persona 级。
     /// 持久化表有覆盖但构建失败时保留条目、回落到 persona（`ensure_session_override`
     /// 负责告警与去重）。
-    pub async fn resolve_session_route(
+    pub async fn resolve_session_route(&self, session_id: &str) -> (Arc<dyn LlmProvider>, String) {
+        let (provider, model, _) = self.resolve_budget_route(session_id).await;
+        (provider, model)
+    }
+
+    // Read the override name under the same DashMap guard as its provider.
+    async fn resolve_budget_route(
         &self,
         session_id: &str,
-    ) -> (Arc<dyn LlmProvider>, String) {
+    ) -> (Arc<dyn LlmProvider>, String, Option<String>) {
         // 快路径：已缓存的覆盖。
         if let Some(entry) = self.model.session_providers.get(session_id) {
             return (
                 Arc::clone(&entry.1),
                 entry.1.default_model().to_string(),
+                Some(entry.0.clone()),
             );
         }
         // 中路径：持久化表里有覆盖但还没构建 provider（进程刚起来 / 该会话
@@ -1623,6 +1630,7 @@ impl Agent {
                 return (
                     Arc::clone(&entry.1),
                     entry.1.default_model().to_string(),
+                    Some(entry.0.clone()),
                 );
             }
         }
@@ -1630,6 +1638,7 @@ impl Agent {
         (
             Arc::clone(&*self.model.provider.read().await),
             self.active_model().await,
+            None,
         )
     }
 

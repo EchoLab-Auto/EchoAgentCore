@@ -16,6 +16,7 @@ use dashmap::DashMap;
 
 pub mod archive;
 pub mod archives;
+mod context;
 pub mod history;
 pub mod persist;
 pub mod query;
@@ -509,7 +510,8 @@ pub struct TrunkStore {
     team_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     identities: Arc<DashMap<String, Session>>,
     /// token 预算（可热更：SaveTeam 保存后运行期生效，2026-10 审计 🔴）。
-    memory_limit_tokens: AtomicUsize,
+    memory_limit_tokens: Arc<AtomicUsize>,
+    context_indexes: Arc<DashMap<String, context::ContextIndex>>,
     /// 每会话的上下文投影缓存（session_id → history）。事件日志是唯一
     /// 事实来源，这里只是它的按会话投影（见 `reproject_session`）。
     session_histories: Arc<DashMap<String, Arc<parking_lot::Mutex<Vec<ChatMessage>>>>>,
@@ -622,7 +624,8 @@ impl Clone for TrunkStore {
             team_id: Arc::clone(&self.team_id),
             identities: Arc::clone(&self.identities),
             history_epoch: Arc::clone(&self.history_epoch),
-            memory_limit_tokens: AtomicUsize::new(self.memory_limit_tokens.load(Ordering::Relaxed)),
+            memory_limit_tokens: Arc::clone(&self.memory_limit_tokens),
+            context_indexes: Arc::clone(&self.context_indexes),
             session_histories: Arc::clone(&self.session_histories),
             trunk_turn_lock: Arc::clone(&self.trunk_turn_lock),
             compact_gate: Arc::clone(&self.compact_gate),
@@ -780,7 +783,8 @@ impl TrunkStore {
         Self {
             team_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
             identities: Arc::new(DashMap::new()),
-            memory_limit_tokens: AtomicUsize::new(memory_limit_tokens),
+            memory_limit_tokens: Arc::new(AtomicUsize::new(memory_limit_tokens)),
+            context_indexes: Arc::new(DashMap::new()),
             session_histories: Arc::new(DashMap::new()),
             history_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             trunk_turn_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -934,6 +938,11 @@ impl TrunkStore {
     /// 推进与"清空/压缩"必须在同一个对加载提交可见的临界区里，否则
     /// "先推进代次、后改内容"的窗口里加载提交会看到新代次却读到旧内容。
     fn bump_history_epoch(&self, cleared_session: Option<&str>) -> u64 {
+        if let Some(session) = cleared_session {
+            self.context_indexes.remove(session);
+        } else {
+            self.context_indexes.clear();
+        }
         // 默认全失效：只有精确过滤另一会话的 retain 能证明目标前缀未被替换。
         let mut active = self.active_preview.lock();
         if !matches!((&*active, cleared_session), (Some(plan), Some(id)) if plan.session != id) {

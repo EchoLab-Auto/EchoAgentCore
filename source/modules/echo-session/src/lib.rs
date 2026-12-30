@@ -34,6 +34,7 @@ pub mod header;
 pub mod legacy;
 pub mod log;
 pub mod session_key;
+pub mod window;
 
 pub use compaction::{
     CompactGroup, CompactPreview, CompactionApplied, CompactionPhase, CompactionPrefix,

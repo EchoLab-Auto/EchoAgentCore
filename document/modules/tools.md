@@ -61,14 +61,17 @@ invoker 只会让每个调用点多一层判断。写法与兼容窗口见
 字段全貌与声明示例见 [模块开发指南](./module-authoring.md)「实例模块」节；
 平台实例模块（如 QQ）的工具与其平台语义见模块仓自己的文档——外置模块的工具由它在握手中经 `InstanceContribution.tools` 声明，宿主不持清单。QQ 的例子见 [QQ 实例门控](https://github.com/EchoLab-Auto/agent-module-adapter-qq/blob/main/document/qq-gating.md)。
 
-### 会话只读查询：`list_sessions` / `read_session`
+### 会话只读查询：`list_sessions` / `read_session` / `read_tool_result`
 
-模型需要「回看历史会话 / 自己的工具调用与耗时」时用这两个工具，**不读盘**：
+模型需要「回看历史会话 / 自己的工具调用与耗时」时用下面的工具，**不读盘**：
 
 | 工具 | 作用 |
 | --- | --- |
 | `list_sessions` | 列出**当前人格**的会话（按最近活跃排序，`limit` 默认 50 / 最大 200） |
-| `read_session` | 读一个会话：`view=model` 是模型实际可见的压缩上下文；`view=audit` 是原始事件审计投影（消息 / 工具调用+耗时 / 模型步骤+token+耗时） |
+| `read_session` | 读一个会话：`view=model` 是裁剪后的会话历史（非在途请求）；`view=audit` 是原始事件审计投影（消息 / 工具调用+耗时 / 模型步骤+token+耗时） |
+| `read_tool_result` | 仅按当前会话已经签发的 `ref` 分页读取日志里的脱敏结果，不接受路径、人格或其他会话 ID |
+
+`read_tool_result` 的 `offset` 从 0 起，`limit` 默认 2000、最大 8000，单位均为 Unicode 字符。按 `next_offset` 续读，直到返回 `null`；不要按请求页长推算下一页。折叠时仅对日志中的匹配原文签发引用，不保证还原工具自己截掉的部分。引用仅在当前进程和有效历史内可用；清理、压缩替换和重启可能使它失效。
 
 **数据来源是内存里的活 `TrunkStore`，不是持久化 JSON**：会话事件每 30s 才落盘一次，
 直接读 `echo-sessions-*.json` 会拿到滞后快照，还要自己复刻文件格式与人格路由。
@@ -83,7 +86,9 @@ invoker 只会让每个调用点多一层判断。写法与兼容窗口见
 - 宿主 `AgentSessionQueryHost`：按调用者 `team_id` 解析目标 persona 的 trunk ——
   **不能跨人格读**，解析不到即报错，不回退到"自己"。
 
-`include_tool_results` 默认 `false`：工具输出可能有 MB 级文本与 base64，默认只回
+两种历史视图的 `include_tool_results` 默认 `false`，显式打开也不展开查询工具自己的回执。序列化后总返回按 4096 估算 token 限制，超出时 `budget_truncated=true`，优先保留较新的记录。会话列表只展示用户或助手文本预览，不把最后一次工具正文带回来。
+
+默认隐藏结果的原因是：工具输出可能有 MB 级文本与 base64，默认只回
 `elapsed_ms` / `completed` / `succeeded`，需要时再显式打开。老日志缺耗时字段时返回
 `null`，不补零——"未记录"与"0ms"是两件事。
 

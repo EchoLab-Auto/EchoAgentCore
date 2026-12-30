@@ -62,8 +62,8 @@ pub struct ToolsHostCtx {
     /// 共享配置存储（`list_api_profiles` 读供应商池用；None = 未接线，
     /// 该工具不注册——与"列不出供应商"相比，不注册是更诚实的降级）。
     pub config_store: Option<echo_config::ConfigStore>,
-    /// 会话只读查询端口（`list_sessions` / `read_session` 的数据源）。
-    /// `None` = 未接线：**不注册**这两个工具，而不是给一个读盘或空结果的实现。
+    /// 会话只读查询端口（`list_sessions` / `read_session` / `read_tool_result` 的数据源）。
+    /// `None` = 未接线：**不注册**这些工具，而不是给一个读盘或空结果的实现。
     pub session_query: Option<Arc<dyn echo_defs::session_query::SessionQuery>>,
     /// 人格管理端口（`manage_agents` 工具的数据源与护栏实现）。
     /// `None` = 未接线：**不注册**该工具（与 `session_query` 同口径）。
@@ -101,6 +101,7 @@ impl echo_defs::capability::ToolSet<ToolsHostCtx> for BuiltinTools {
             registry.register(Arc::new(crate::session::ListSessionsTool::new(
                 query.clone(),
             )));
+            registry.register(Arc::new(crate::session::ReadToolResult::new(query.clone())));
             registry.register(Arc::new(crate::session::ReadSessionTool::new(
                 query.clone(),
             )));

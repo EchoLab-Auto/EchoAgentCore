@@ -73,7 +73,7 @@ impl Tool for ReadSessionTool {
         "read_session"
     }
     fn description(&self) -> &str {
-        "只读查看历史会话。view=model 返回模型实际可见的压缩上下文；view=audit 返回消息、工具调用/耗时及模型步骤/token/耗时。默认当前会话；limit 默认50、最大200；工具结果正文默认不返回，需 include_tool_results=true。"
+        "只读查看历史会话。view=model 返回已裁剪会话历史（非在途请求）；view=audit 返回消息、工具调用/耗时及模型步骤/token/耗时。默认当前会话；limit 默认50、最大200；工具结果正文默认不返回，需 include_tool_results=true；查询类结果不展开，总返回约限 4096 tokens。"
     }
     fn parameters(&self) -> Value {
         json!({
@@ -135,6 +135,80 @@ impl Tool for ReadSessionTool {
     }
 }
 
+/// Result refs are issued only for a logged, already redacted result.
+pub struct ReadToolResult {
+    query: Arc<dyn SessionQuery>,
+}
+
+impl ReadToolResult {
+    pub fn new(query: Arc<dyn SessionQuery>) -> Self {
+        Self { query }
+    }
+}
+
+#[async_trait]
+impl Tool for ReadToolResult {
+    fn name(&self) -> &str {
+        "read_tool_result"
+    }
+    fn description(&self) -> &str {
+        "按折叠结果的 ref 读取当前会话中的脱敏原文。offset/limit 按字符，默认 2000，最多 8000；按 next_offset 续读。历史被清理或替换后引用可能失效。"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object","properties":{
+            "ref":{"type":"string","minLength":1,"maxLength":64},
+            "offset":{"type":"integer","minimum":0},
+            "limit":{"type":"integer","minimum":1,"maximum":8000}
+        },"required":["ref"],"additionalProperties":false})
+    }
+    async fn execute(&self, _: Value) -> Result<String, ToolError> {
+        Err(ToolError::Execution(
+            "read_tool_result 需要会话上下文".into(),
+        ))
+    }
+    async fn execute_in(&self, cx: &ToolContext, args: Value) -> Result<ToolResult, ToolError> {
+        if cx.peer.is_some() || cx.session_id.is_empty() || cx.is_cancelled() {
+            return Err(ToolError::Execution("结果不可用或已失效".into()));
+        }
+        let invalid =
+            || ToolError::InvalidArguments("只允许 ref、非负 offset 和 1..=8000 的 limit".into());
+        if args
+            .as_object()
+            .ok_or_else(invalid)?
+            .keys()
+            .any(|k| !matches!(k.as_str(), "ref" | "offset" | "limit"))
+        {
+            return Err(invalid());
+        }
+        let reference = args["ref"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .ok_or_else(invalid)?;
+        let number = |field: &str, default: usize| match args.get(field) {
+            None => Ok(default),
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(invalid),
+        };
+        let limit = number("limit", 2000)?;
+        if !(1..=8000).contains(&limit) {
+            return Err(invalid());
+        }
+        let page = self
+            .query
+            .read_tool_result(
+                cx.team_id.as_deref(),
+                &cx.session_id,
+                reference,
+                number("offset", 0)?,
+                limit,
+            )
+            .map_err(ToolError::Execution)?;
+        Ok(ToolResult::text(page.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +237,32 @@ mod tests {
             *self.last_limit.lock().unwrap() = limit;
             Ok(json!({"session_id":session_id,"view":format!("{view:?}")}))
         }
+    }
+
+    #[tokio::test]
+    async fn result_lookup_requires_local_session_and_valid_page() {
+        let tool = ReadToolResult::new(Arc::new(FakeQuery::default()));
+        let mut cx = ToolContext {
+            session_id: "s".into(),
+            ..Default::default()
+        };
+        for args in [
+            json!({"ref":"r","session_id":"other"}),
+            json!({"ref":"r","limit":0}),
+            json!({"ref":"r","offset":-1}),
+        ] {
+            assert!(matches!(
+                tool.execute_in(&cx, args).await,
+                Err(ToolError::InvalidArguments(_))
+            ));
+        }
+        cx.peer = Some("remote".into());
+        assert!(tool
+            .execute_in(&cx, json!({"ref":"r"}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("失效"));
     }
 
     #[tokio::test]

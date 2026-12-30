@@ -142,6 +142,12 @@ impl Default for TeamMember {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentConfig {
+    /// Per-request policy; observations do not change outbound messages.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::context::ContextConfig::is_default"
+    )]
+    pub context: crate::context::ContextConfig,
     /// 顶层默认 provider / model / base_url / api_key（active_api 为空时生效）。
     pub provider: String,
     pub model: String,
@@ -317,6 +323,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             // 默认 API 配置为空，由用户通过 TUI /api 或配置文件提供。
+            context: crate::context::ContextConfig::default(),
             provider: String::new(),
             model: String::new(),
             models: Vec::new(),
@@ -477,7 +484,7 @@ impl AgentConfig {
             DEFAULT_MEMORY_LIMIT_TOKENS
         };
         match self.context_window_tokens {
-            Some(window) if window > 0 => limit.min(window * 8 / 10).max(200),
+            Some(window) if window > 0 => limit.min(window.saturating_mul(8) / 10).max(200),
             _ => limit,
         }
     }

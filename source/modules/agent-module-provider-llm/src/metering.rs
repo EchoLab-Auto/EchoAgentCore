@@ -99,23 +99,9 @@ impl Drop for FailureGuard<'_> {
     }
 }
 
-/// 请求侧 token 估算（失败时没有上游 `usage` 可用）。
-///
-/// 与 `echo_defs::token` 同一估算口径（CJK 1 字 ≈ 1 token、base64 串按
-/// 1 字符 1 token、其余 3 字符 1 token），工具 schema 也计入——它每步都随
-/// 请求重发，漏算会让失败记录系统性偏低。
+/// 失败计量沿用公共请求估算，仅将结果饱和转换为记录接口的 u32。
 fn estimate_request_tokens(request: &ChatRequest) -> u32 {
-    let mut total = echo_defs::token::estimate_history_tokens(&request.messages);
-    if let Some(tools) = &request.tools {
-        for tool in tools {
-            total += echo_defs::token::estimate_tokens(&tool.name);
-            total += echo_defs::token::estimate_tokens(&tool.description);
-            if let Some(parameters) = &tool.parameters {
-                total += echo_defs::token::estimate_tokens(&parameters.to_string());
-            }
-        }
-    }
-    u32::try_from(total).unwrap_or(u32::MAX)
+    u32::try_from(echo_defs::token::estimate_request_tokens(request)).unwrap_or(u32::MAX)
 }
 
 #[async_trait]
@@ -370,14 +356,25 @@ mod tests {
         req.messages = vec![echo_defs::message::ChatMessage::user(
             "这是一段足够长的中文输入，用来验证失败记录里的估算 token 不为零。",
         )];
+        req.tools = Some(vec![echo_defs::tool::ToolDefinition {
+            name: "lookup".into(),
+            description: "查询".into(),
+            parameters: Some(serde_json::json!({"type": "object", "properties": {}})),
+        }]);
+        let expected = u32::try_from(echo_defs::token::estimate_request_tokens(&req)).unwrap();
         assert!(provider.chat(&req).await.is_err());
         assert_eq!(recorder.count(), 1, "失败必须留下一条记录");
         let (profile, model, prompt, completion, cache_hit, ok) = recorder.last();
         assert_eq!(profile, "p");
         assert_eq!(model, "m");
         assert!(!ok, "失败记录必须标 ok = false");
-        assert!(prompt > 0, "输入 token 应给出非零估算值");
+        assert_eq!(prompt, expected);
         assert_eq!((completion, cache_hit), (0, 0));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(provider.chat_stream(&req, tx).await.is_err());
+        assert_eq!(recorder.count(), 2);
+        assert_eq!(recorder.last().2, expected);
     }
 
     /// 取消（future 被 drop）也要记账：这是此前最大的盲区。
@@ -407,16 +404,21 @@ mod tests {
         }
         let recorder = Arc::new(RecordingRecorder::default());
         let provider = wrap_metering(Arc::new(Hanging), recorder.clone(), "p".into());
-        let req = request("m");
+        let mut req = request("m");
+        req.messages = vec![echo_defs::message::ChatMessage::user_with_images(
+            "看图",
+            vec!["https://example.com/a.png".into()],
+        )];
         // 100ms 后放弃：future 被 drop，Drop guard 必须补记一条。
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            provider.chat(&req),
-        )
-        .await;
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(100), provider.chat(&req)).await;
         assert_eq!(recorder.count(), 1, "取消必须留下一条记录");
-        let (_, _, _, completion, _, ok) = recorder.last();
+        let (_, _, prompt, completion, _, ok) = recorder.last();
         assert!(!ok);
+        assert_eq!(
+            prompt as usize,
+            echo_defs::token::estimate_request_tokens(&req)
+        );
         assert_eq!(completion, 0);
     }
 }
