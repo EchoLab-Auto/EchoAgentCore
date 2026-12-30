@@ -16,10 +16,10 @@
 //! 每个方法都是**原子动作**，不含任何"先判一判"——规则已在模块里判完。这条
 //! 纪律让本文件可以一眼读完（对照 S11 之前 300 行的 `handle_federation_command`）。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use agent_module_federation::admin::{Emit, FederationAdminHost, PeerSave, PeerSummary};
-use agent_module_federation::PeerConfig;
+use agent_module_federation::{FederationEvent, PeerConfig};
 use agent_module_management::protocol::BackendEvent;
 
 use crate::federation_rt::FederationRuntime;
@@ -256,12 +256,10 @@ impl FederationAdminHost for RuntimeAdminHost {
         team_id: Option<String>,
         target_peer: String,
     ) -> serde_json::Value {
-        use std::sync::{Arc, Mutex};
-        let last: Arc<Mutex<Option<agent_module_federation::FederationEvent>>> =
-            Arc::new(Mutex::new(None));
+        let last = Arc::new(Mutex::new(None));
         let slot = last.clone();
         let emit: Emit = Arc::new(move |ev| {
-            *slot.lock().unwrap() = Some(ev);
+            *migration_reply(&slot) = Some(ev);
         });
         // 适配：federation_import 用 BackendEvent emit；桥成 FederationEvent。
         let be_emit: Arc<dyn Fn(BackendEvent) + Send + Sync> = {
@@ -276,9 +274,17 @@ impl FederationAdminHost for RuntimeAdminHost {
             target_peer,
         )
         .await;
-        let ev = last.lock().unwrap().take();
+        let ev = migration_reply(&last).take();
         serde_json::to_value(&ev).unwrap_or(serde_json::Value::Null)
     }
+}
+
+// 仅恢复本次请求的回执槽；不改变事件中的拒绝或失败结果。
+fn migration_reply(
+    slot: &Mutex<Option<FederationEvent>>,
+) -> MutexGuard<'_, Option<FederationEvent>> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// BackendEvent → FederationEvent（字段同形，serde 往返）。
@@ -290,4 +296,28 @@ fn backend_to_fed(be: BackendEvent) -> agent_module_federation::FederationEvent 
             session_id: None,
             message: "event 转换失败".into(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_migration_reply_keeps_denial() {
+        let slot = Mutex::new(None);
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = migration_reply(&slot);
+            panic!("poison request-local slot");
+        });
+        assert!(slot.is_poisoned());
+        *migration_reply(&slot) = Some(FederationEvent::Error {
+            session_id: None,
+            message: "denied".into(),
+        });
+        assert!(matches!(
+            migration_reply(&slot).take(),
+            Some(FederationEvent::Error { message, .. }) if message == "denied"
+        ));
+        assert!(migration_reply(&slot).is_none());
+    }
 }

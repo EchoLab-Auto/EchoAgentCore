@@ -37,7 +37,12 @@ impl fabric::Frame for FedFrame {
                 sent_at_ms,
                 echo_ms,
             },
-            FedFrame::Error { message, .. } => WireFrame::Error { message },
+            // 带编号的错误是调用回执，须交由 router 校验来源并结束 pending。
+            FedFrame::Error {
+                call_id: None,
+                message,
+                ..
+            } => WireFrame::Error { message },
             application => WireFrame::Application(application),
         })
     }
@@ -369,4 +374,39 @@ pub fn bearer_request(
     token: &str,
 ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, FederationError> {
     fabric::bearer_request(url, token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::FedError;
+    use fabric::Frame;
+
+    #[test]
+    fn error_receipt_preserves_call_and_denial() {
+        let text = r#"{"type":"Error","payload":{"call_id":"a:1-2","code":"Forbidden","message":"denied"}}"#;
+        let wire = FedFrame::decode_wire(text).unwrap();
+        assert!(matches!(
+            &wire,
+            WireFrame::Application(FedFrame::Error {
+                call_id: Some(id),
+                code: FedError::Forbidden,
+                message,
+            }) if id == "a:1-2" && message == "denied"
+        ));
+        assert_eq!(FedFrame::encode_wire(&wire).unwrap(), text);
+    }
+
+    #[test]
+    fn error_receipt_without_call_stays_control() {
+        for text in [
+            r#"{"type":"Error","payload":{"code":"Unauthorized","message":"denied"}}"#,
+            r#"{"type":"Error","payload":{"call_id":null,"code":"Unauthorized","message":"denied"}}"#,
+        ] {
+            assert!(matches!(
+                FedFrame::decode_wire(text).unwrap(),
+                WireFrame::Error { message } if message == "denied"
+            ));
+        }
+    }
 }
