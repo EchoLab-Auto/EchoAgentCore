@@ -532,6 +532,8 @@ pub(crate) async fn federation_router_pump(
     // 执行端结果回传通道：handle_invoke spawn 的执行任务 → 本泵统一发送。
     let (outbound_tx, mut outbound_rx) =
         tokio::sync::mpsc::channel::<(String, agent_module_federation::FedFrame)>(64);
+    // Down 入队后连接层就可能清掉 PeerInfo，保留 Up 时的显示名供归属校验。
+    let mut displays = std::collections::HashMap::<String, String>::new();
     // 目标侧会话导入缓冲（P3-2b）：transfer_id → 有序分块。
     let mut imports: std::collections::HashMap<String, federation_import::ImportBuffer> =
         std::collections::HashMap::new();
@@ -577,14 +579,22 @@ pub(crate) async fn federation_router_pump(
                             version = %info.version, tools = ?info.caps.tools,
                             "link up"
                         );
-                        rt.peer_names
-                            .write()
-                            .await
-                            .insert(info.peer_name.clone(), info.node_id.clone());
-                        rt.node_to_peer
-                            .write()
-                            .await
+                        if let Some(display) = &info.node_name {
+                            displays.insert(info.node_id.clone(), display.clone());
+                        } else {
+                            displays.remove(&info.node_id);
+                        }
+                        let previous = rt.node_to_peer.write().await
                             .insert(info.node_id.clone(), info.peer_name.clone());
+                        {
+                            let mut names = rt.peer_names.write().await;
+                            if let Some(old) = previous {
+                                if names.get(&old) == Some(&info.node_id) {
+                                    names.remove(&old);
+                                }
+                            }
+                            names.insert(info.peer_name.clone(), info.node_id.clone());
+                        }
                         // 邀请占位提升（2026-10）：本链路若来自占位 token，
                         // 把占位**提升为配置条目**（满权限默认 + 落配置 +
                         // 可在 Panel 编辑）——此前配对即删除占位，导致
@@ -625,32 +635,31 @@ pub(crate) async fn federation_router_pump(
                     }
                     agent_module_federation::LinkEvent::Down { peer_node_id, reason } => {
                         tracing::info!(target: "federation", peer = %peer_node_id, %reason, "link down");
-                        // 对端掉线：它名下仍在飞的远程委派永远不会回
-                        // SubagentEvent——按失败销账并投递聚合摘要，否则父
-                        // turn 永远等不到「全部完成」，分组条目也永久驻留。
-                        // 成员的 peer 记的是配置名（也可能直接是 node_id），
-                        // 两个都试。
-                        let lost_peer_name =
-                            rt.node_to_peer.read().await.get(&peer_node_id).cloned();
-                        let mut lost_peers = vec![peer_node_id.clone()];
-                        if let Some(name) = lost_peer_name {
-                            lost_peers.push(name);
+                        // connection/link.rs 先装新句柄再发替换 Down → Up；普通 Down
+                        // 排队期间也可能已重连。旧事件不能清掉新连接的调用或工具。
+                        if !is_peer_loss(&reason, &peer_node_id, &rt.federation.active_peers().await) {
+                            continue;
                         }
-                        for lost in lost_peers {
-                            for summary in ports.aggregator.fail_peer(&lost) {
-                                federation_import::deliver_aggregate_summary(&rt, summary).await;
+                        let previous = rt.node_to_peer.write().await.remove(&peer_node_id);
+                        let (summaries, package) = {
+                            let mut names = rt.peer_names.write().await;
+                            let aliases = delegation_aliases(&peer_node_id, &names, &displays);
+                            let package = previous.filter(|name| names.get(name) == Some(&peer_node_id))
+                                .map(|name| {
+                                    names.remove(&name);
+                                    peer_tool_package(&name)
+                                });
+                            (ports.aggregator.fail_peer_aliases(&aliases), package)
+                        };
+                        displays.remove(&peer_node_id);
+                        rt.router.drop_peer(&peer_node_id);
+                        if let Some(package) = package {
+                            for (_id, agent) in rt.executor_hosts().await {
+                                agent.tools.set_package_enabled(&package, false);
                             }
                         }
-                        rt.router.drop_peer(&peer_node_id);
-                        let package = peer_package(&rt, &peer_node_id).await;
-                        // 用执行宿主而不是"人格"：零人格节点的核心服务代理
-                        // 也装了该 peer 的代理工具（链路 Up 时按宿主注册），
-                        // 漏了它，对端离线后那些工具在 `__core` 上仍然可调。
-                        for (_id, agent) in rt.executor_hosts().await {
-                            agent.tools.set_package_enabled(&package, false);
-                        }
-                        if let Some(name) = rt.node_to_peer.write().await.remove(&peer_node_id) {
-                            rt.peer_names.write().await.remove(&name);
+                        for summary in summaries {
+                            federation_import::deliver_aggregate_summary(&rt, summary).await;
                         }
                         // 链路状态变化 → 面板联邦页实时刷新。
                         broadcast_federation_status(&rt).await;
@@ -757,27 +766,17 @@ pub(crate) async fn federation_router_pump(
                                 from = %from, call_id = %ev.call_id, status = ?ev.status,
                                 "remote subagent event"
                             );
-                            // 对端拒绝 / 终止远程委派（典型：allow_subagent = false）：
-                            // 本地子任务循环必须一起停，否则拒绝只是一条通知，任务照旧
-                            // 在本机推理、用对端工具跑下去。
-                            if !matches!(
-                                ev.status,
-                                agent_module_federation::SubagentStatus::Running
-                            ) {
-                                for (_, agent) in rt.live_personas().await {
-                                    agent.cancel_subagent(&ev.call_id);
-                                }
+                            // 先原子核验来源并销账，再取消本地循环。未知、迟到或
+                            // 重复帧不能触发取消；取消回调也不能抢先覆盖对端结果。
+                            let aliases = delegation_aliases(&from, &*rt.peer_names.read().await, &displays);
+                            let agent_module_federation::aggregator::Settlement::Accepted(summary) =
+                                ports.aggregator.settle_from_peer(
+                                    &ev.call_id, &aliases, ev.status, ev.result.clone(),
+                                ) else { continue };
+                            for (_, agent) in rt.live_personas().await {
+                                agent.cancel_subagent(&ev.call_id);
                             }
-                            // P3-3 聚合销账：组内全部终态时，聚合摘要
-                            // 投递父会话 timeline（assistant 系统消息）。
-                            if let Some(summary) =
-                                agent_module_loop::federation::aggregator::settle_remote_subagent(
-                                    &ports.aggregator,
-                                    &ev.call_id,
-                                    ev.status,
-                                    ev.result.clone(),
-                                )
-                            {
+                            if let Some(summary) = summary {
                                 federation_import::deliver_aggregate_summary(&rt, summary).await;
                             }
                         } else if let agent_module_federation::FedFrame::SessionImport(import) = &frame {
@@ -867,16 +866,68 @@ pub(crate) async fn federation_router_pump(
     }
 }
 
-/// per-peer 代理工具的 package 标签（整包启停键）。
-pub(crate) async fn peer_package(rt: &FederationRuntime, peer_node: &str) -> String {
-    let name = rt
-        .node_to_peer
-        .read()
-        .await
-        .get(peer_node)
-        .cloned()
-        .unwrap_or_else(|| peer_node.to_string());
-    format!("echo-agent.federation.{name}")
+fn is_peer_loss(reason: &str, node: &str, active: &[String]) -> bool {
+    reason != "replaced by new link" && !active.iter().any(|id| id == node)
+}
+
+/// 配置名优先；清洗名、node_id 与显示名仅在归属唯一时可用于销账。
+fn delegation_aliases(
+    node: &str,
+    names: &std::collections::HashMap<String, String>,
+    displays: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    use agent_module_loop::federation::sanitize_peer_component as clean;
+    let mut aliases = vec![node.to_owned()];
+    for (name, id) in names {
+        if id == node {
+            aliases.extend([name.clone(), clean(name)]);
+        }
+    }
+    if let Some(display) = displays.get(node) {
+        aliases.extend([display.trim().to_owned(), clean(display)]);
+    }
+    aliases.retain(|alias| {
+        if alias.is_empty() {
+            return false;
+        }
+        if let Some(owner) = names.get(alias) {
+            return owner == node;
+        }
+        !names
+            .iter()
+            .any(|(name, id)| id != node && (id == alias || clean(name) == *alias))
+            && !displays.iter().any(|(id, display)| {
+                id != node && (display.trim() == alias || clean(display) == *alias)
+            })
+    });
+    aliases
+}
+
+#[cfg(test)]
+mod delegation_link_tests {
+    use super::*;
+
+    #[test]
+    fn replacement_and_queued_down_are_not_peer_loss() {
+        assert!(!is_peer_loss("replaced by new link", "a", &[]));
+        assert!(!is_peer_loss("EOF", "a", &["a".into()]));
+        assert!(is_peer_loss("EOF", "a", &["b".into()]));
+    }
+
+    #[test]
+    fn rebound_name_and_ambiguous_aliases_do_not_cross_nodes() {
+        let names = std::collections::HashMap::from([
+            ("old".into(), "new".into()),
+            ("gpu.box".into(), "a".into()),
+            ("gpu box".into(), "b".into()),
+        ]);
+        let displays = std::collections::HashMap::from([("a".into(), "old".into())]);
+        assert!(delegation_aliases("old", &names, &displays).is_empty());
+        let aliases = delegation_aliases("a", &names, &displays);
+        assert!(aliases.contains(&"gpu.box".into()));
+        assert!(!aliases.contains(&"gpu_box".into()));
+        assert!(!aliases.contains(&"old".into()));
+    }
 }
 
 /// 经进程级汇聚点广播联邦状态（任一人格的 emit 都到 Panel；用第一个
@@ -1544,7 +1595,7 @@ pub(crate) fn pick_promoted_peer_name(
 /// 代理工具的包标签（Down 时按它整包禁用）。
 ///
 /// `peer_name` 是**解析后的配置名**（占位提升后 = 新名）；工具注册名与包
-/// 标签都以它为准，保证与 Down 的 `peer_package`（node_to_peer 反查）一致。
+/// 标签都以它为准，保证与 Down 的包名一致。
 fn peer_tool_package(peer_name: &str) -> String {
     format!("echo-agent.federation.{peer_name}")
 }

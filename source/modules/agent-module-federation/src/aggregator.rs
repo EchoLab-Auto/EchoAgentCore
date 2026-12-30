@@ -21,9 +21,8 @@
 //!
 //! 聚合只覆盖**远程**子代理；本机子代理的逐条 hook 回灌语义不变。
 
-use std::sync::Arc;
-
-use dashmap::DashMap;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use crate::SubagentStatus;
 
@@ -59,20 +58,46 @@ pub struct AggregateSummary {
     pub text: String,
 }
 
-/// 跨机子代理聚合器（进程级一份，见 [`remote_aggregator`]）。
+/// 两张表共享线性化点；不跨 await 持锁，也不在锁内格式化摘要。
+#[derive(Default)]
+struct State {
+    groups: HashMap<String, Group>,
+    by_call: HashMap<String, String>,
+}
+
+impl State {
+    fn take_complete(&mut self, key: &str) -> Option<Group> {
+        if self
+            .groups
+            .get(key)?
+            .members
+            .iter()
+            .any(|m| m.terminal.is_none())
+        {
+            return None;
+        }
+        let group = self.groups.remove(key)?;
+        for member in &group.members {
+            self.by_call.remove(&member.call_id);
+        }
+        Some(group)
+    }
+}
+
+#[derive(Default)]
 pub struct RemoteSubagentAggregator {
-    /// 分组键 → 组。
-    groups: DashMap<String, Group>,
-    /// call_id → 分组键（销账寻址）。
-    by_call: DashMap<String, String>,
+    state: Mutex<State>,
+}
+
+/// 只有首次接受匹配来源的终态，联邦泵才可取消对应的本地任务。
+pub enum Settlement {
+    Ignored,
+    Accepted(Option<AggregateSummary>),
 }
 
 impl RemoteSubagentAggregator {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            groups: DashMap::new(),
-            by_call: DashMap::new(),
-        })
+        Arc::new(Self::default())
     }
 
     /// 分组键：父 turn = 父会话 + 父分支（branch id 每 turn 唯一）。
@@ -90,8 +115,12 @@ impl RemoteSubagentAggregator {
         task: &str,
     ) {
         let key = Self::group_key(session_id, parent_branch_id);
-        self.by_call.insert(call_id.to_string(), key.clone());
-        let mut group = self.groups.entry(key).or_insert_with(|| Group {
+        let mut state = self.state.lock().unwrap();
+        if state.by_call.contains_key(call_id) {
+            return;
+        }
+        state.by_call.insert(call_id.to_string(), key.clone());
+        let group = state.groups.entry(key).or_insert_with(|| Group {
             session_id: session_id.to_string(),
             members: Vec::new(),
         });
@@ -112,83 +141,84 @@ impl RemoteSubagentAggregator {
         status: SubagentStatus,
         result: Option<String>,
     ) -> Option<AggregateSummary> {
-        // Running 等非终态不销账（SubagentSpawn 观测帧也可能走到这里）。
-        if matches!(status, SubagentStatus::Running) {
-            return None;
+        match self.settle_inner(call_id, None, status, result) {
+            Settlement::Accepted(summary) => summary,
+            Settlement::Ignored => None,
         }
-        let key = self.by_call.get(call_id).map(|k| k.clone())?;
-        let all_terminal = {
-            let mut group = self.groups.get_mut(&key)?;
-            let member = group.members.iter_mut().find(|m| m.call_id == call_id)?;
-            // 幂等：已终态的成员不重复记账（重复帧不触发二次聚合——
-            // 组在全部终态时已移除，此处只是防"部分终态时重复销账"
-            // 把统计搞乱）。
-            if member.terminal.is_some() {
-                return None;
-            }
-            member.terminal = Some((status, result));
-            group.members.iter().all(|m| m.terminal.is_some())
-        };
-        if !all_terminal {
-            return None;
-        }
-        let (_, group) = self.groups.remove(&key)?;
-        for member in &group.members {
-            self.by_call.remove(&member.call_id);
-        }
-        Some(Self::summarize(&key, group))
     }
 
-    /// 某条链路断开：该 peer 上**仍在飞**的成员一律按失败销账。
-    ///
-    /// 对端掉线后它名下的远程委派永远不会回 SubagentEvent——不清理的话，
-    /// 父 turn 的聚合摘要永不产出（模型永远等那条"全部完成"），分组与
-    /// `by_call` 条目也永久驻留。返回已闭合分组的摘要（由调用方投递）。
-    ///
-    /// 只标 `peer` 匹配且尚未终态的成员；其他成员（已成功 / 其他 peer）
-    /// 保持原样。组内全员终态才闭合——部分完成时返回空，等剩下的回来。
-    pub fn fail_peer(&self, peer: &str) -> Vec<AggregateSummary> {
-        // 先收集键，再改表：DashMap 的 iter() 持分片锁，边迭代边 remove
-        // 会自锁。
-        let keys: Vec<String> = self
+    pub fn settle_from_peer(
+        &self,
+        call_id: &str,
+        aliases: &[String],
+        status: SubagentStatus,
+        result: Option<String>,
+    ) -> Settlement {
+        self.settle_inner(call_id, Some(aliases), status, result)
+    }
+
+    fn settle_inner(
+        &self,
+        call_id: &str,
+        aliases: Option<&[String]>,
+        status: SubagentStatus,
+        result: Option<String>,
+    ) -> Settlement {
+        if matches!(status, SubagentStatus::Running) {
+            return Settlement::Ignored;
+        }
+        let mut state = self.state.lock().unwrap();
+        let Some(key) = state.by_call.get(call_id).cloned() else {
+            return Settlement::Ignored;
+        };
+        let Some(member) = state
             .groups
-            .iter()
-            .filter(|entry| {
-                entry
-                    .value()
-                    .members
-                    .iter()
-                    .any(|m| m.peer == peer && m.terminal.is_none())
-            })
-            .map(|entry| entry.key().clone())
-            .collect();
-        let mut summaries = Vec::new();
-        for key in keys {
-            let all_terminal = {
-                let Some(mut group) = self.groups.get_mut(&key) else {
-                    continue;
-                };
-                for member in group.members.iter_mut() {
-                    if member.peer == peer && member.terminal.is_none() {
-                        member.terminal = Some((
-                            SubagentStatus::Failed,
-                            Some(format!("对端链路已断开（{peer}）")),
-                        ));
-                    }
+            .get_mut(&key)
+            .and_then(|g| g.members.iter_mut().find(|m| m.call_id == call_id))
+        else {
+            return Settlement::Ignored;
+        };
+        if member.terminal.is_some() || aliases.is_some_and(|names| !names.contains(&member.peer)) {
+            return Settlement::Ignored;
+        }
+        member.terminal = Some((status, result));
+        let closed = state.take_complete(&key);
+        drop(state);
+        Settlement::Accepted(closed.map(|group| Self::summarize(&key, group)))
+    }
+
+    pub fn fail_peer(&self, peer: &str) -> Vec<AggregateSummary> {
+        self.fail_peer_aliases(&[peer.to_owned()])
+    }
+
+    /// 一次断链的所有身份一起处理；已终态的成员以首次结果为准。
+    pub fn fail_peer_aliases(&self, aliases: &[String]) -> Vec<AggregateSummary> {
+        let mut state = self.state.lock().unwrap();
+        let mut affected = Vec::new();
+        for (key, group) in &mut state.groups {
+            let mut changed = false;
+            for member in &mut group.members {
+                if member.terminal.is_none() && aliases.contains(&member.peer) {
+                    member.terminal = Some((
+                        SubagentStatus::Failed,
+                        Some(format!("对端链路已断开（{}）", member.peer)),
+                    ));
+                    changed = true;
                 }
-                group.members.iter().all(|m| m.terminal.is_some())
-            };
-            if !all_terminal {
-                continue;
             }
-            if let Some((_, group)) = self.groups.remove(&key) {
-                for member in &group.members {
-                    self.by_call.remove(&member.call_id);
-                }
-                summaries.push(Self::summarize(&key, group));
+            if changed {
+                affected.push(key.clone());
             }
         }
-        summaries
+        let closed: Vec<_> = affected
+            .into_iter()
+            .filter_map(|key| state.take_complete(&key).map(|group| (key, group)))
+            .collect();
+        drop(state);
+        closed
+            .into_iter()
+            .map(|(key, group)| Self::summarize(&key, group))
+            .collect()
     }
 
     /// 汇总文本：逐成员 `peer 状态 + 任务/结果摘要`，末尾成功 x/y。
@@ -246,7 +276,7 @@ impl RemoteSubagentAggregator {
     /// 观测：当前挂起的组数（测试用）。
     #[cfg(test)]
     fn pending_groups(&self) -> usize {
-        self.groups.len()
+        self.state.lock().unwrap().groups.len()
     }
 }
 
@@ -449,5 +479,89 @@ mod tests {
             "truncated: {} chars",
             summary.text.chars().count()
         );
+    }
+
+    #[test]
+    fn late_and_foreign_frames_cannot_cancel_or_overwrite() {
+        use SubagentStatus::Completed;
+        let agg = RemoteSubagentAggregator::new();
+        let a = ["alpha".into(), "node-a".into()];
+        let b = ["beta".into()];
+        agg.register("s", "t", "1", "alpha", "first");
+        agg.register("s", "t", "2", "node-a", "second");
+        agg.register("s", "t", "3", "beta", "third");
+        agg.register("s", "other", "3", "alpha", "duplicate");
+        assert!(matches!(
+            agg.settle_from_peer("3", &a, Completed, None),
+            Settlement::Ignored
+        ));
+        assert!(matches!(
+            agg.settle_from_peer("1", &a, Completed, None),
+            Settlement::Accepted(None)
+        ));
+        assert!(agg.fail_peer_aliases(&a).is_empty());
+        assert!(matches!(
+            agg.settle_from_peer("2", &a, Completed, None),
+            Settlement::Ignored
+        ));
+        let Settlement::Accepted(Some(summary)) = agg.settle_from_peer("3", &b, Completed, None)
+        else {
+            panic!("missing summary")
+        };
+        assert!(summary.text.contains("成功 2/3"));
+        assert!(matches!(
+            agg.settle_from_peer("3", &b, Completed, None),
+            Settlement::Ignored
+        ));
+        assert_eq!(agg.pending_groups(), 0);
+    }
+
+    #[test]
+    fn concurrent_disconnect_and_completion_close_once() {
+        let agg = RemoteSubagentAggregator::new();
+        for _ in 0..64 {
+            agg.register("s", "t", "a", "A", "task");
+            let gate = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let down = scope.spawn(|| {
+                    gate.wait();
+                    agg.fail_peer("A")
+                });
+                gate.wait();
+                let done = agg.settle("a", SubagentStatus::Completed, None);
+                assert_eq!(down.join().unwrap().len() + usize::from(done.is_some()), 1);
+            });
+            assert!(agg.state.lock().unwrap().by_call.is_empty());
+        }
+    }
+
+    #[test]
+    fn registration_racing_close_is_included_or_starts_a_new_group() {
+        let agg = RemoteSubagentAggregator::new();
+        for disconnect in [true, false].into_iter().cycle().take(64) {
+            agg.register("s", "t", "a", "A", "task");
+            let gate = std::sync::Barrier::new(2);
+            let first = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    gate.wait();
+                    agg.register("s", "t", "b", "B", "task");
+                });
+                gate.wait();
+                if disconnect {
+                    agg.fail_peer("A").pop()
+                } else {
+                    agg.settle("a", SubagentStatus::Completed, None)
+                }
+            });
+            let last = agg.settle("b", SubagentStatus::Completed, None).unwrap();
+            if let Some(first) = first {
+                assert!(!first.text.contains("[B]"));
+                assert!(last.text.contains("成功 1/1"));
+            } else {
+                assert!(last.text.contains("/2"));
+            }
+            assert_eq!(agg.pending_groups(), 0);
+            assert!(agg.state.lock().unwrap().by_call.is_empty());
+        }
     }
 }
