@@ -91,9 +91,55 @@ pub const PANEL_READONLY_COMMANDS: &[&str] = &[
     "RequestFederationDirectory",
 ];
 
+/// **只读 Panel 身份**可执行的模块方法（`InvokeModuleOp` 的 `(module, method)` 白名单）。
+///
+/// 与 [`PANEL_READONLY_COMMANDS`] 是同一条边界，只是口径不同：`InvokeModuleOp`
+/// 是"任意模块、任意方法"的通用通道，整条放行等于把全部模块的写方法也给了
+/// 只读身份；所以这里按 `(module, method)` 逐对登记（判据同前：只观察、无副作用）。
+///
+/// 2026-12 prodoc 外置为进程外模块（`modules.toml` 的 `kind = "stdio"`）后，
+/// 面板改经 `InvokeModuleOp` 调用它的方法——原先由 `RequestProDocBundle` 等
+/// 具名 `BackendCommand` 变体覆盖的只读口径在这里补上（`SaveProDocFile` /
+/// `DeleteProDocFile` **不在**其列）。
+///
+/// fail-closed：未列出的 `(module, method)` 一律拒绝。
+pub const PANEL_READONLY_MODULE_OPS: &[(&str, &str)] = &[
+    // ProDoc（只读：扫描 / 浏览 / 读单文件 / 检查 / 定位链接；Save/Delete 不在其列）
+    ("echo-agent.prodoc", "RequestProDocBundle"),
+    ("echo-agent.prodoc", "BrowseProDocDirs"),
+    ("echo-agent.prodoc", "ProDocRoots"),
+    ("echo-agent.prodoc", "ReadProDocFile"),
+    ("echo-agent.prodoc", "ProDocCheck"),
+    ("echo-agent.prodoc", "ProDocDocs"),
+];
+
 /// 只读 Panel 身份能否执行该命令（名字口径，见 [`PANEL_READONLY_COMMANDS`]）。
 pub fn is_panel_readonly_allowed(command_name: &str) -> bool {
     PANEL_READONLY_COMMANDS.contains(&command_name)
+}
+
+/// 只读 Panel 身份能否执行**这条命令**（`panel_command_rejection` 的判定）。
+///
+/// `InvokeModuleOp` 按 `(module, method)` 查 [`PANEL_READONLY_MODULE_OPS`]
+/// （通用通道不能整条放行）；服务调用仅允许无参界面清单；其余命令按命令名查 [`PANEL_READONLY_COMMANDS`]。
+pub fn is_panel_readonly_command_allowed(cmd: &BackendCommand) -> bool {
+    match cmd {
+        BackendCommand::InvokeModuleOp { module, method, .. } => {
+            PANEL_READONLY_MODULE_OPS.contains(&(module.as_str(), method.as_str()))
+        }
+        // 只读界面也需要发现扩展；仅开放无参数的宿主清单，不放行通用服务调用。
+        BackendCommand::InvokeService {
+            service,
+            method,
+            payload,
+            ..
+        } => {
+            service == "echo-agent.panel-ui"
+                && method == "list"
+                && (payload.is_null() || payload.as_object().is_some_and(|args| args.is_empty()))
+        }
+        other => is_panel_readonly_allowed(other.kind_name()),
+    }
 }
 
 /// 命令名是否属于可广播只读集合（中继白名单的权威定义）。
@@ -301,6 +347,78 @@ mod tests {
         assert!(super::is_panel_readonly_allowed(
             "RequestFederationDirectory"
         ));
+    }
+
+    /// 只读 Panel 身份的**模块方法**白名单（`InvokeModuleOp`）：
+    /// 只读方法放行、写方法拒绝、换模块/换方法名 fail-closed。
+    #[test]
+    fn panel_readonly_gate_allows_only_whitelisted_module_ops() {
+        let op = |module: &str, method: &str| BackendCommand::InvokeModuleOp {
+            module: module.into(),
+            method: method.into(),
+            payload: serde_json::Value::Null,
+        };
+        // ① 登记的只读方法放行（prodoc 的扫描 / 浏览 / 读文件 / 检查 / 定位链接）。
+        for method in [
+            "RequestProDocBundle",
+            "BrowseProDocDirs",
+            "ProDocRoots",
+            "ReadProDocFile",
+            "ProDocCheck",
+            "ProDocDocs",
+        ] {
+            assert!(
+                super::is_panel_readonly_command_allowed(&op("echo-agent.prodoc", method)),
+                "prodoc 只读方法 {method} 应放行"
+            );
+        }
+        // ② 写方法必须被拒（fail-closed 反例清单）。
+        for method in ["SaveProDocFile", "DeleteProDocFile", "UnknownMethod"] {
+            assert!(
+                !super::is_panel_readonly_command_allowed(&op("echo-agent.prodoc", method)),
+                "prodoc 方法 {method} 必须被只读 Panel 身份拒绝"
+            );
+        }
+        // ③ 按 (module, method) 成对判定：同名方法换个模块不认。
+        assert!(!super::is_panel_readonly_command_allowed(&op(
+            "echo-agent.other",
+            "ProDocRoots"
+        )));
+        // ④ 非 InvokeModuleOp 的命令仍走名字口径。
+        assert!(super::is_panel_readonly_command_allowed(
+            &BackendCommand::RequestState
+        ));
+        assert!(!super::is_panel_readonly_command_allowed(
+            &BackendCommand::RequestFederationInvite
+        ));
+    }
+
+    #[test]
+    fn readonly_ui_discovery_is_not_a_general_service_grant() {
+        let allowed = |service: &str, method: &str, payload| {
+            super::is_panel_readonly_command_allowed(&BackendCommand::InvokeService {
+                service: service.into(),
+                method: method.into(),
+                payload,
+                request_id: "t".into(),
+            })
+        };
+        assert!(allowed(
+            "echo-agent.panel-ui",
+            "list",
+            serde_json::json!({})
+        ));
+        assert!(!allowed(
+            "echo-agent.panel-ui",
+            "list",
+            serde_json::json!({"write":true})
+        ));
+        assert!(!allowed(
+            "echo-agent.panel-ui",
+            "save",
+            serde_json::Value::Null
+        ));
+        assert!(!allowed("other", "list", serde_json::Value::Null));
     }
 
     /// 模块实例管理命令的**类别判定**（W2.3）：`InvokeInstanceOp` 一律

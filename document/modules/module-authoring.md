@@ -143,7 +143,8 @@ mode = "fast"
 <包根>/
   module.toml                      # 包清单：身份 + version + [[target]] + [panel_ui]
   bin/linux-x86_64/<二进制>         # 每平台入口（[[target]].entry，带 sha256）
-  panel-ui/index.js                # 可选：面板扩展 bundle
+  panel-ui/index.js                # 可选：面板扩展入口
+  panel-ui/...                     # 分块、样式和其他运行资源
 ```
 
 `module.toml` 的包字段（在源码清单的身份字段之上补充）：
@@ -168,7 +169,11 @@ bundle = "panel-ui/index.js"
 sdk_version = "1"
 ```
 
-打包（会跑 `cargo build --release`；`panel-ui/dist/index.js` 存在时一并打进包）：
+有 UI 的包还需由打包器生成 `[panel_assets]`（相对入口目录的文件路径和摘要）。旧 UI 包需重新打包，无界面的旧包不受影响。打包器会构建 Rust，存在 `panel-ui/package.json` 时还会执行 `npm ci` 和 `npm run build`。`--no-build` 复用已有产物，收集整个 `dist` 的运行文件，不带源码映射。
+
+面板只允许管理员安装与卸载。Git 及源码目录构建默认关闭；仅限管理员确认可信、无特权的 Linux Core 以 `ECHO_ALLOW_TRUSTED_MODULE_BUILDS=1` 显式开启。root 或无法确认权限时不可开启。构建开关不是隔离沙箱；优先在独立低权限环境打包后上传。只安装可信发布者的包，摘要不能证明发布者身份。Git 地址不得携带凭证。
+
+打包示例：
 
 ```bash
 # MODULE_DIR 指向同时含 module.toml 和 Cargo.toml 的模块目录
@@ -192,7 +197,7 @@ cargo run --manifest-path source/modules/echo-module-package/Cargo.toml --bin ec
 
 - Fabric `echo-module-package` 校验通用清单、平台入口和摘要，安全解包，发布到不可变的 `.pkg-sha256-<目录摘要>/`。同版本重装只有完整内容一致才复用。旧版 `<version>/` 仍可读。摘要保证一致性，不证明来源可信。
 - Core 内同名适配库保留打包 CLI、`panel_ui`、`modules.toml` 编辑和归属策略。程序放在 `<data>/echo-agent-core/module-store/<id>/`，配置和凭证保留在独立的 `modules/<id>/`。安装时保留配置与启用状态。
-- `install.json` 表示落盘而非运行成功。安装后按目标模块核对入口、修订、握手和所需服务，确认后才复制面板扩展并清理旧代次。其它模块失败会出现在摘要中，不让已成功的目标陷入待恢复。停用时不拉起、不清理旧代次。若目标失败，核查待恢复标记和日志，不自动覆盖用户改动。
+- `install.json` 表示落盘而非运行成功。安装后按目标模块核对入口、修订、握手和所需服务，确认后才复制面板扩展并清理旧代次。其它模块失败会出现在摘要中，不让已成功的目标陷入待恢复。停用时只登记并部署资源，不拉起、不清理旧代次。声明 UI 的包必须有可用扩展目录，已启用模块的运行声明还必须与包一致。发现冲突、缺件或发布失败时不会报告安装成功。后端已切换但 UI 发布失败时保留待恢复标记和旧包，须核对后人工恢复。若目标失败，核查待恢复标记和日志，不自动覆盖用户改动。
 - 仅面板管理且记录匹配的模块可以独立更新/卸载。卸载先删登记行，再重载，确认目标移除后才清理程序和界面。内置、随框架管理和未知来源不会被接管。
 - Fabric 按配置依赖顺序执行、反序停止；同路径普通文件以入口摘要判断变化，握手失败保留原实例。入口路径变化属于停旧起新；动态库与宿主共用进程，请切换不可变路径，不要原位改写。仅连接已有 Unix socket 时没有本地程序摘要。
 - 进程内 `Module` 类型须来自同一 Fabric 提交；外置程序按帧协议兼容。可用 v0.21.1 的 `echo-module-test-peer` 作为 `FABRIC_LEGACY_PEER`，运行 `cargo test -p echo-agent-core --bin echo-agent-core legacy_peer_same_version -- --ignored`（临时目录须可执行）。
@@ -210,7 +215,7 @@ cargo run --manifest-path source/modules/echo-module-package/Cargo.toml --bin ec
 - `echo-agent.instance.<平台>` 由 `core.toml` 的 `[instances.<平台>]` 派生，无须再写一条 `builtin` 行。模块挂载不等于启动具体实例。
 - 其余可选进程内模块（如内嵌 Panel）须显式启用。已启用的进程外模块由宿主为其注册挂载条目，不需要另加同名 `builtin` 行。
 
-`enabled = false` 会阻止可关闭模块挂载，已禁用项不会出现在当前挂载清单里；要恢复，请修改配置。禁用 `kernel` 模块会导致启动失败。行序只决定初始顺序，宿主还会按服务依赖调整。
+`enabled = false` 会阻止可关闭模块挂载，已禁用项只进入管理清单，不进入运行集；要恢复，请修改配置。禁用 `kernel` 模块会导致启动失败。行序只决定初始顺序，宿主还会按服务依赖调整。
 
 ### 资源限额（可选）
 

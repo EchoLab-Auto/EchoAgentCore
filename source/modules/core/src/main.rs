@@ -162,7 +162,7 @@ enum SubCommand {
         /// 目标平台（形如 `linux-x86_64`；缺省 = 当前主机）。
         #[arg(long)]
         target: Option<String>,
-        /// 跳过 `cargo build --release`（复用已有 release 产物）。
+        /// 跳过 Rust 和前端构建，复用已有产物。
         #[arg(long)]
         no_build: bool,
     },
@@ -2631,7 +2631,7 @@ async fn run_core_inner(
                     modules_runtime::publish_entry_metadata(&module_host, &config_path, entries);
                     module_host.set_config_origins(outcome.origins);
                     // 安装信息随存储区刷新：刚装上的出现、刚卸掉的消失。
-                    module_host.set_install_info(crate::module_package::install_infos());
+                    module_host.set_installations(crate::module_package::installations());
 
                     // ③ 面板 UI 贡献重算（先撤旧一批 → 再登记新的）。
                     external_panel_ui_keep

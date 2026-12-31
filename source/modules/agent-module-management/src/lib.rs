@@ -849,8 +849,8 @@ fn error_frame(message: String) -> Option<tokio_tungstenite::tungstenite::Messag
 /// 若其首帧是联邦帧则明确记录并断开，避免对端黑盒等超时）。
 /// `access` = 本连接的权限级别（P1，2026-11）：
 ///
-/// - 本机管理令牌 / Panel 身份的 `operate` / `admin` → 不设门（与原行为一致）；
-/// - Panel 身份的 `readonly` → **只放行** [`crate::protocol::PANEL_READONLY_COMMANDS`]，
+/// - 本机管理令牌 / Panel 身份的 `admin` → 管理面；`operate` 不得发布或移除模块；
+/// - Panel 身份的 `readonly` → 只放行只读命令与登记的只读方法，
 ///   其余命令就地拒绝并回一条 `Error` 事件（而不是静默丢弃——客户端必须知道
 ///   "我不是没权限，是被降级了"）；
 /// - `off` 理论上不会走到这里（握手期已 401），出现即按只读处理（fail-closed）。
@@ -924,7 +924,7 @@ async fn serve_management_ws(
                                     Some(InboundFrame::Command(cmd)) => {
                                         // 只读 Panel 身份的门（P1）：边界在服务端
                                         // 强制，客户端自律不算边界。
-                                        if let Some(reason) = readonly_rejection(access, &cmd) {
+                                        if let Some(reason) = panel_command_rejection(access, &cmd) {
                                             let Some(frame) = error_frame(reason) else { continue };
                                             if write.send(frame).await.is_err() {
                                                 close_reason = "event write failed (peer gone)";
@@ -1083,7 +1083,7 @@ pub(crate) fn handle_inbound_text(text: &str) -> Option<InboundFrame> {
     }
 }
 
-/// 只读 Panel 身份的**服务端门**（P1，2026-11）：返回 `Some(拒绝原因)` 即拦下。
+/// Panel 身份的服务端权限检查：返回 `Some(拒绝原因)` 即拦下。
 ///
 /// 为什么是纯函数：门是安全边界，必须能脱离 WS/网络单测（`mod tests` 里
 /// 有三条：放行观察命令、拒绝写命令、拒绝取密钥）。三个级别的语义：
@@ -1091,26 +1091,54 @@ pub(crate) fn handle_inbound_text(text: &str) -> Option<InboundFrame> {
 /// | 级别 | 行为 |
 /// |---|---|
 /// | `Off` | 拒绝一切（理论上握手期已 401；这里是兜底） |
-/// | `Readonly` | 只放行 `PANEL_READONLY_COMMANDS`，其余拒绝并说明 |
-/// | `Operate` / `Admin` | 不设门（等同管理面） |
-fn readonly_rejection(
+/// | `Readonly` | 只放行 `PANEL_READONLY_COMMANDS`（以及 `InvokeModuleOp` 的只读模块方法，见 `PANEL_READONLY_MODULE_OPS`），其余拒绝并说明 |
+/// | `Operate` | 不可安装、卸载、重启、重载模块或触发框架自更新 |
+/// | `Admin` | 管理面 |
+fn panel_command_rejection(
     access: agent_module_federation::PanelAccess,
     cmd: &crate::protocol::BackendCommand,
 ) -> Option<String> {
+    use crate::protocol::BackendCommand;
     use agent_module_federation::PanelAccess;
     match access {
         PanelAccess::Off => Some("该连接没有操作权限（Panel 身份未授予）".to_string()),
         PanelAccess::Readonly => {
-            let name = cmd.kind_name();
-            if crate::protocol::is_panel_readonly_allowed(name) {
+            if crate::protocol::is_panel_readonly_command_allowed(cmd) {
                 None
             } else {
                 Some(format!(
-                    "只读 Panel 身份不能执行 `{name}`（本节点 [federation] panel_access = readonly）"
+                    "只读 Panel 身份不能执行 `{}`（本节点 [federation] panel_access = readonly）",
+                    readonly_command_label(cmd)
                 ))
             }
         }
+        PanelAccess::Operate
+            if matches!(
+                cmd,
+                BackendCommand::InstallModule { .. }
+                    | BackendCommand::UninstallModule { .. }
+                    | BackendCommand::ReloadModules
+                    | BackendCommand::RestartModule { .. }
+                    | BackendCommand::RequestSelfUpdate
+            ) =>
+        {
+            Some(format!(
+                "`{}` 需要管理员权限（本节点 Panel 身份为 operate）",
+                cmd.kind_name()
+            ))
+        }
         PanelAccess::Operate | PanelAccess::Admin => None,
+    }
+}
+
+/// 拒绝文案里的命令标签：`InvokeModuleOp` 带上模块与方法（只写命令名看不出
+/// 是哪个方法被拒）。
+fn readonly_command_label(cmd: &crate::protocol::BackendCommand) -> String {
+    match cmd {
+        crate::protocol::BackendCommand::InvokeModuleOp { module, method, .. } => {
+            format!("InvokeModuleOp {module}.{method}")
+        }
+        other => other.kind_name().to_string(),
     }
 }
 
@@ -1804,18 +1832,79 @@ mod tests {
         };
         let secret = crate::protocol::BackendCommand::RequestFederationInvite;
         // 只读：观察类放行，写/密钥类拒绝。
-        assert_eq!(readonly_rejection(PanelAccess::Readonly, &observe), None);
-        assert!(readonly_rejection(PanelAccess::Readonly, &write)
+        assert_eq!(
+            panel_command_rejection(PanelAccess::Readonly, &observe),
+            None
+        );
+        assert!(panel_command_rejection(PanelAccess::Readonly, &write)
             .unwrap_or_default()
             .contains("SendMessage"));
-        assert!(readonly_rejection(PanelAccess::Readonly, &secret).is_some());
-        // 操作级及以上：不设门。
+        assert!(panel_command_rejection(PanelAccess::Readonly, &secret).is_some());
+        // 操作级和管理级都可以执行这两项日常操作。
         for level in [PanelAccess::Operate, PanelAccess::Admin] {
-            assert_eq!(readonly_rejection(level, &write), None);
-            assert_eq!(readonly_rejection(level, &secret), None);
+            assert_eq!(panel_command_rejection(level, &write), None);
+            assert_eq!(panel_command_rejection(level, &secret), None);
         }
         // Off：兜底全拒（握手期本应已 401）。
-        assert!(readonly_rejection(PanelAccess::Off, &observe).is_some());
+        assert!(panel_command_rejection(PanelAccess::Off, &observe).is_some());
+
+        // 模块方法（InvokeModuleOp）：只读方法按 (module, method) 放行，写方法仍拒绝。
+        let module_op =
+            |module: &str, method: &str| crate::protocol::BackendCommand::InvokeModuleOp {
+                module: module.into(),
+                method: method.into(),
+                payload: serde_json::Value::Null,
+            };
+        let read_op = module_op("echo-agent.prodoc", "RequestProDocBundle");
+        assert_eq!(
+            panel_command_rejection(PanelAccess::Readonly, &read_op),
+            None
+        );
+        let write_op = module_op("echo-agent.prodoc", "SaveProDocFile");
+        let denied = panel_command_rejection(PanelAccess::Readonly, &write_op).unwrap_or_default();
+        assert!(denied.contains("SaveProDocFile"), "{denied}");
+        // 别的模块 / 未登记的方法名一并不放行（按 (module, method) 逐对白名单）。
+        assert!(panel_command_rejection(
+            PanelAccess::Readonly,
+            &module_op("echo-agent.checklist", "checklist.snapshot")
+        )
+        .is_some());
+        assert!(panel_command_rejection(
+            PanelAccess::Readonly,
+            &module_op("echo-agent.prodoc", "NoSuchMethod")
+        )
+        .is_some());
+        // 操作级不设门：模块写方法也放行。
+        assert_eq!(
+            panel_command_rejection(PanelAccess::Operate, &write_op),
+            None
+        );
+    }
+
+    #[test]
+    fn only_admin_can_publish_replace_or_remove_module_code() {
+        use crate::protocol::{BackendCommand as C, ModuleSource};
+        use agent_module_federation::PanelAccess::*;
+        for cmd in [
+            C::InstallModule {
+                source: ModuleSource::Dir {
+                    path: "/demo".into(),
+                },
+            },
+            C::UninstallModule { id: "demo".into() },
+            C::RestartModule { id: "demo".into() },
+            C::ReloadModules,
+            C::RequestSelfUpdate,
+        ] {
+            for access in [Off, Readonly, Operate] {
+                assert!(panel_command_rejection(access, &cmd).is_some());
+            }
+            assert_eq!(panel_command_rejection(Admin, &cmd), None);
+        }
+        assert_eq!(
+            panel_command_rejection(Operate, &C::RequestModulesList),
+            None
+        );
     }
 
     /// 联邦监听规划（「缺省合并」语义）全分支：

@@ -4,7 +4,8 @@
 //!
 //! 模块源码仓里的 `module.toml` 只有身份（`id` / `name` / `kind` /
 //! `description` / `tag`，模块自己用 `include_str!` 读去报身份）；打包时补上
-//! `version`、`[[target]]`（平台入口 + sha256）与可选的 `[panel_ui]`，成为
+//! `version`、`[[target]]`（平台入口 + sha256）、可选的 `[panel_ui]` 与
+//! `[panel_assets]`（所有 UI 文件的 sha256），成为
 //! **包清单**。同一份 [`PackageManifest`] 解析两者：
 //! [`PackageManifest::is_package`] 区分「已打包」（带 `[[target]]`）与「源码
 //! 清单」。
@@ -49,13 +50,19 @@ pub struct PackageManifest {
     pub panel_ui: Option<PackagePanelUi>,
 }
 
-// 保留 Rust 字面量构造方式；线上字段、默认值和平台表由 Fabric 解析和序列化。
+// 保留 Rust 字面量构造方式。摘要表只属于包的线格式，不能靠公开结构体的
+// parse → to_toml 往返保留；安装时从 Fabric 已核对的同一份原文取得它。
+pub(crate) type PanelDigests = std::collections::BTreeMap<String, String>;
+
 #[derive(Serialize, Deserialize)]
 struct WireManifest {
     #[serde(flatten)]
     common: CommonManifest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     panel_ui: Option<PackagePanelUi>,
+    /// 相对于 bundle 父目录的文件名 → 小写 SHA-256，含 index.js。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panel_assets: Option<PanelDigests>,
 }
 
 impl From<WireManifest> for PackageManifest {
@@ -80,6 +87,7 @@ impl From<PackageManifest> for WireManifest {
                 targets: value.targets,
             },
             panel_ui: value.panel_ui,
+            panel_assets: None,
         }
     }
 }
@@ -96,6 +104,29 @@ pub struct PackagePanelUi {
 
 fn default_sdk_version() -> String {
     "1".to_string()
+}
+
+impl PackagePanelUi {
+    /// 先验证原始字符串，再分段；不能让 Path 先把 `//`、`./` 折叠掉。
+    pub(crate) fn asset_dir(&self) -> Result<&str, String> {
+        validate_relative_path(&self.bundle, "panel_ui.bundle")?;
+        let dir = self
+            .bundle
+            .strip_suffix("/index.js")
+            .ok_or("panel_ui.bundle 必须是专用 UI 子目录中的 index.js")?;
+        let top = dir.split('/').next().unwrap_or_default();
+        if top.eq_ignore_ascii_case("bin")
+            || top.eq_ignore_ascii_case("module.toml")
+            || dir.split('/').any(|part| part.starts_with('.'))
+            || dir.contains(['%', '#'])
+        {
+            return Err("panel_ui.bundle 必须位于专用 UI 子目录".into());
+        }
+        if self.sdk_version.trim().is_empty() {
+            return Err("panel_ui.sdk_version 不能为空".into());
+        }
+        Ok(dir)
+    }
 }
 
 impl PackageManifest {
@@ -129,9 +160,25 @@ impl PackageManifest {
         Self::parse(&manifest::read_manifest(path)?)
     }
 
-    /// 序列化为 TOML 文本（打包时写包清单）。
+    /// 序列化公开字段；不含打包时根据实际文件生成的 `[panel_assets]`。
     pub fn to_toml(&self) -> Result<String, String> {
         toml::to_string(self).map_err(|error| format!("module.toml 序列化失败：{error}"))
+    }
+
+    pub(crate) fn parse_with_assets(text: &str) -> Result<(Self, Option<PanelDigests>), String> {
+        let mut wire: WireManifest =
+            toml::from_str(text).map_err(|error| format!("module.toml 解析失败：{error}"))?;
+        let assets = wire.panel_assets.take();
+        Ok((wire.into(), assets))
+    }
+
+    pub(crate) fn into_toml_with_assets(
+        self,
+        assets: Option<PanelDigests>,
+    ) -> Result<String, String> {
+        let mut wire = WireManifest::from(self);
+        wire.panel_assets = assets;
+        toml::to_string(&wire).map_err(|error| format!("module.toml 序列化失败：{error}"))
     }
 
     /// 是否已经打过包（带 `[[target]]`）。
@@ -153,9 +200,14 @@ impl PackageManifest {
     pub fn validate_package(&self) -> Result<(), String> {
         self.clone().into_common().validate_package()?;
         if let Some(ui) = &self.panel_ui {
-            validate_relative_path(&ui.bundle, "panel_ui.bundle")?;
-            if ui.sdk_version.trim().is_empty() {
-                return Err("panel_ui.sdk_version 不能为空".to_string());
+            let dir = ui.asset_dir()?;
+            let prefix = format!("{dir}/").to_ascii_lowercase();
+            if self
+                .targets
+                .iter()
+                .any(|target| target.entry.to_ascii_lowercase().starts_with(&prefix))
+            {
+                return Err("panel_ui.bundle 的专用目录不能包含平台入口".into());
             }
         }
         Ok(())

@@ -23,8 +23,9 @@ pub use bridge::{
     FanoutHandle, SequencedEvent, WsMessage,
 };
 pub use command::{
-    command_clearance, is_panel_readonly_allowed, BackendCommand, CommandClearance, ModuleSource,
-    PendingFile, PANEL_READONLY_COMMANDS,
+    command_clearance, is_panel_readonly_allowed, is_panel_readonly_command_allowed,
+    BackendCommand, CommandClearance, ModuleSource, PendingFile, PANEL_READONLY_COMMANDS,
+    PANEL_READONLY_MODULE_OPS,
 };
 pub use delta_batch::{DeltaBatcher, Emit, DEFAULT_BATCH_WINDOW};
 pub use echo_defs::{ReasoningEffort, ThinkingMode};

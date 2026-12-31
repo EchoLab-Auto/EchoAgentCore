@@ -27,6 +27,7 @@
 //! `SkillSink` 从未实例化、`register_skill_dir` 无调用方），而两个 trait
 //! 把应用领域词汇带进了框架层。随 `MountContext.tools/.skills` 一并删除。
 
+pub mod inventory;
 pub mod repo_origin;
 pub mod scope;
 
@@ -475,13 +476,8 @@ pub struct ModuleHost {
     /// 锁、分配一次 Vec。`Agent::emit` 是每 token 一次的热路径，所以在这里
     /// 摊平成一张只读集合，只在挂/卸外部模块时重算。
     external_subscriptions: parking_lot::RwLock<std::collections::HashSet<String>>,
-    /// **面板安装信息**（`ModuleInfo.install` 的投影来源）：模块 id → 安装方式 /
-    /// 详情 / 时间。由组合根从模块包存储区（`install.json`）读出后写入
-    /// （[`ModuleHost::set_install_info`]）。不在表里的模块 = 非面板安装
-    /// （内置或手写 `modules.toml`）。
-    install_meta: parking_lot::RwLock<
-        std::collections::HashMap<String, agent_module_management::protocol::ModuleInstallInfo>,
-    >,
+    // 管理清单与运行注册表分离，停用与未配置的条目永远不参与命令分发。
+    inventory: parking_lot::RwLock<inventory::Inventory>,
 }
 
 /// 目录工厂：每次调用产出一批**全新**模块实例。
@@ -594,7 +590,7 @@ impl ModuleHost {
             persona_catalog: parking_lot::RwLock::new(None),
             external: parking_lot::RwLock::new(Vec::new()),
             external_subscriptions: parking_lot::RwLock::new(std::collections::HashSet::new()),
-            install_meta: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            inventory: Default::default(),
         }
     }
 
@@ -799,8 +795,7 @@ impl ModuleHost {
     /// 配置化组合（P4）：按**挂载计划**注册 + 挂载一批内置模块。
     ///
     /// 与逐个 [`Self::register_and_mount`] 的差别只有两点：顺序由计划决定，
-    /// 计划里 `enabled = false` 的条目**不挂载**（也不进 Panel 清单：
-    /// 清单只列当前挂载的模块）。
+    /// 计划里 `enabled = false` 的条目**不挂载**（仍在管理清单中显示）。
     ///
     /// 返回 `(已注册数, 已挂载 id, 错误)`：单个挂载失败不影响其余（启动
     /// 期"尽力而为"语义，与既有 `mount_all` 一致）；注册冲突（同 id 重复）
@@ -1487,65 +1482,10 @@ impl ModuleHost {
     /// 面板诊断、将来可能的 HTTP 接口）拿到的都是同一份投影；放在某个
     /// 命令处理者身上，"换个入口就要抄一遍"是必然的。
     ///
-    /// 只含 **enabled** 的模块：清单的语义是「当前挂载的模块」，不是「曾经
-    /// 发现的模块」。禁用即卸载，已卸载的不出现在这里——所以面板上没有
-    /// "已禁用"这一档，也没有开关可点（见 `document/modules/modules.md`
-    /// 「生命周期可观测性」）。
+    /// 运行描述符优先，未挂载的配置与包记录只用于管理和诊断。
     pub fn modules_list(&self) -> Vec<agent_module_management::protocol::ModuleInfo> {
-        let install_meta = self.install_meta.read();
-        self.descriptors()
-            .into_iter()
-            .filter(|d| d.enabled)
-            .map(|d| {
-                // 作用域由 kind 派生（宿主算一次，Panel 只显示）。
-                let gating = scope::scope_of_kind(&d.kind).as_str().to_string();
-                // 代码归属的仓库（「外部来源」判据：本仓 self / 仓库外 external）。
-                let repo_origin = repo_origin::of(&d.id, d.builtin).to_string();
-                // 不把框架程序的记录套给同 ID 的内置实现或另一个入口。
-                let install = install_meta
-                    .get(&d.id)
-                    .filter(|info| {
-                        !d.builtin
-                            && (!matches!(
-                                info.kind.as_str(),
-                                "framework_binary" | "framework_source"
-                            ) || d.command == info.detail)
-                    })
-                    .cloned();
-                agent_module_management::protocol::ModuleInfo {
-                    id: d.id,
-                    name: d.name,
-                    version: d.version,
-                    kind: d.kind,
-                    description: d.description,
-                    tag: d.tag,
-                    author: d.author,
-                    builtin: d.builtin,
-                    runtime: d.runtime,
-                    repo_origin,
-                    package: d.package,
-                    gating,
-                    error: d.error,
-                    config_origin: d.config_origin,
-                    state: d.state,
-                    restarts: d.restarts,
-                    generation: d.generation,
-                    source_path: d.source_path,
-                    command: d.command,
-                    args: d.args,
-                    env_keys: d.env_keys,
-                    required_services: d.required_services,
-                    // 真实来源：模块清单的 `provides`（模块自己声明）。
-                    // 此前这里读一张硬编码表（4 个模块），与真实 `provide`
-                    // 调用是两处独立源——新增模块没人会记得补。
-                    provides_services: d.provided_services,
-                    optional_services: d.optional_services,
-                    pending_services: d.pending_services,
-                    subscribed_events: d.subscribed_events,
-                    install,
-                }
-            })
-            .collect()
+        let descriptors = self.descriptors();
+        self.inventory.read().project(descriptors)
     }
 
     /// 重载一个模块（卸下 → 重新挂载）。
@@ -1574,6 +1514,9 @@ impl ModuleHost {
                 "管理面模块承载 management 通道，重启会断开 Panel；如需重载请重启 Core 服务"
                     .to_string(),
             );
+        }
+        if !self.registry.is_enabled(id) || self.inventory.read().blocked(id) {
+            return Err(format!("模块 {id} 已停用或登记异常，不能重启"));
         }
         if self.external.read().iter().any(|h| {
             h.module_id() == id && h.transport_kind() == echo_module_host::TransportKind::Dylib
@@ -1611,20 +1554,34 @@ impl ModuleHost {
         }
     }
 
-    /// 记录**面板安装信息**（组合根从模块包存储区读出后写入）。
-    ///
-    /// 整表替换（先清后填）：它反映的是存储区此刻的事实，不是增量。
-    /// 不在表里的模块在 `ModulesList` 里就是 `install: None`（非面板安装）。
+    /// 兼容只有来源标签的宿主；标签不是授权，不能单凭它卸载。
     pub fn set_install_info<I, K>(&self, items: I)
     where
         I: IntoIterator<Item = (K, agent_module_management::protocol::ModuleInstallInfo)>,
         K: Into<String>,
     {
-        let mut map = self.install_meta.write();
-        map.clear();
-        for (id, info) in items {
-            map.insert(id.into(), info);
-        }
+        self.set_installations(
+            items
+                .into_iter()
+                .map(|(id, info)| {
+                    (
+                        id.into(),
+                        inventory::Installation {
+                            info: Some(info),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    pub fn set_installations(&self, items: inventory::Installations) {
+        self.inventory.write().installed = items;
+    }
+
+    pub fn set_configured_modules(&self, entries: Vec<ModuleDescriptor>) {
+        self.inventory.write().configured = entries;
     }
 
     /// 记录模块的配置来源层（组合根装载 `modules.toml` 后写入）。
@@ -1634,7 +1591,12 @@ impl ModuleHost {
         K: Into<String>,
         V: Into<String>,
     {
-        self.registry.set_config_origins(origins);
+        let origins: std::collections::HashMap<String, String> = origins
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        self.registry.set_config_origins(origins.clone());
+        self.inventory.write().origins = origins;
     }
 
     /// 下发模块的配置（组合根装载 `modules.toml` 后写入）。

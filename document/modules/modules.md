@@ -77,12 +77,13 @@ Rust ABI 不稳定；`libloading` + C ABI 要求每个模块手写 extern "C" �
 ### 生命周期可观测性：面板能断言什么、不能断言什么
 
 这一节写的是**证据边界**，不是 UI 规范——面板（以及任何客户端）只能按这里说的推。
-四条事实（2026-11 核实，均有代码依据）：
+四条事实：
 
-1. **清单 ≠ 挂载集**。`ModulesList` 由 `emit_modules_list` 下发，它先 `descriptors()` 再
-   `filter(|d| d.enabled)`：清单的语义是「当前**启用**的模块」，禁用即卸载、卸载即从清单消失。
-   所以清单里没有 `enabled = false` 的行，也不该把「在清单里」读成「已挂载成功」
-   （`enabled` 来自注册表的启用态，与挂载成功与否是两件事）。
+1. **管理清单不是挂载集**。`ModulesList` 按 id 合并运行描述符、配置条目和安装记录。
+   `registration` 区分登记启用、停用、已安装未配置、事务待核对和冲突。`enabled` 表示启用状态，不能代替 `state`。
+   `manager` 标明谁维护，`install.kind` 表示如何安装，两者与运行位置和代码仓库无关。
+   外部程序只有配置、没有凭据时显示为未托管，不根据目录名推断授权。`can_uninstall` 只代表记录匹配，执行还要复核管理员身份与文件。
+   旧 Core 省略新增字段，清单只有启用项。管理清单的补充条目不参与运行、工具分发或人格授权。
 2. **`error` 才是失败的证据**。`ModuleRegistry` 的 `errors` 是独立一张表（`set_module_error`
    写入、`descriptors()` 读出），挂载被跳过时 `enabled` 仍是 true 而 `error` 有值；
    外部条目启动失败也走这条路（`descriptors()` 只补空位：`if d.error.is_none()`）。

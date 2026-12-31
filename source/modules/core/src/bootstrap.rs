@@ -64,7 +64,7 @@ pub(super) async fn mount_builtins(
 ) -> Result<(usize, Vec<String>)> {
     // 来源、安装信息、内置配置都必须在首次挂载前登记。
     module_host.set_config_origins(modules_runtime::config_origins(startup.tree()));
-    module_host.set_install_info(crate::module_package::install_infos());
+    module_host.set_installations(crate::module_package::installations());
     module_host.set_configs(modules_runtime::builtin_configs(startup.tree()));
 
     let planned = builtin_modules::startup_order(

@@ -16,12 +16,14 @@
 //! <包根>/
 //!   module.toml                         # 包清单（唯一真值）
 //!   bin/linux-x86_64/<二进制>            # 每平台入口，见 [[target]]
-//!   panel-ui/index.js                   # 可选：面板扩展 bundle
+//!   panel-ui/index.js                   # 可选：面板扩展入口
+//!   panel-ui/...                        # 动态分块、样式、字体等运行资源
 //! ```
 //!
 //! `module.toml` 在模块源码仓里本来就有（id / name / kind / description）；
 //! 打包时补上 `version`（取 Cargo.toml）、`[[target]]`（平台入口 + sha256）与
-//! 可选的 `[panel_ui]`。安装时校验清单与入口 sha256，再放进存储区
+//! 可选的 `[panel_ui]`、`[panel_assets]`（相对 UI 目录的路径 → SHA-256）。
+//! 安装时核对平台入口与完整 UI 文件集及其摘要，再放进存储区
 //! `<data>/echo-agent-core/module-store/<id>/.pkg-sha256-<目录摘要>/`。
 //!
 //! ## 边界

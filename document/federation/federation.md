@@ -252,9 +252,12 @@ panel_keys`）与授予级别（`panel_access`）分开表达"谁"和"多大权�
   角色，连接意图不可判定。独立监听模式同样认 Panel 密钥（行为不随
   `listen` 变得不一致）。
 - **级别语义**：`readonly` 在服务端只放行 `PANEL_READONLY_COMMANDS`
-  （观察类：状态/时间线/工作区只读查询/联邦状态与目录），写命令与
+  （观察类：状态/时间线/工作区只读查询/联邦状态与目录）以及
+  `PANEL_READONLY_MODULE_OPS` 里逐对登记的只读模块方法（`InvokeModuleOp`
+  的 `(module, method)`，如 prodoc 的扫描 / 读文件 / 检查）及无参数的
+  `echo-agent.panel-ui` 服务 `list` 方法（发现扩展），写命令与
   `RequestFederationInvite`（泄露配对密钥）一律拒绝并回可读 `Error`；
-  `operate` / `admin` 当前等同管理面。空凭据**永不**命中（任何模式下
+  `operate` 不能安装、卸载、重启模块、重载模块配置或触发框架自更新；`admin` 等同管理面。空凭据**永不**命中（任何模式下
   都不存在"不带头就放行"的路径）。
 - **密钥永不过线**：状态/目录事件只带 `panel_ready` 布尔与
   `panel_access` 级别，密钥明文从不进事件流。
@@ -317,7 +320,7 @@ node_name = "workstation"
 # peer token 必须不同（启动期 fail-closed）。
 # panel_keys = ["<openssl rand -hex 32>"]
 # 授予该身份的级别：off（缺省）/ readonly / operate / admin。
-#   readonly → 只放行 PANEL_READONLY_COMMANDS（观察类；无写、无邀请串）
+#   readonly → 只放行 PANEL_READONLY_COMMANDS 与只读模块方法（观察类；无写、无邀请串）
 # panel_access = "operate"
 
 [federation.peers.gpu-box]

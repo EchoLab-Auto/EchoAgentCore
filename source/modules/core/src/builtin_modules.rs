@@ -1129,6 +1129,33 @@ mod tests {
         assert_eq!(of("echo-agent.mcp", false), SELF);
     }
 
+    /// 只读 Panel 身份的**模块方法白名单**（`PANEL_READONLY_MODULE_OPS`）不能漂移：
+    /// prodoc 的条目必须是它真实声明的方法，写方法（Save/Delete）不得进白名单。
+    ///
+    /// 白名单在 `agent-module-management`（Core 协议侧），方法名在 prodoc crate
+    /// （git 依赖）——两处各写一份字面量，只能靠这条测试对齐。
+    #[test]
+    fn readonly_module_ops_match_prodoc_command_list() {
+        use agent_module_management::protocol::PANEL_READONLY_MODULE_OPS;
+        let prodoc_ops: Vec<&str> = PANEL_READONLY_MODULE_OPS
+            .iter()
+            .filter(|(module, _)| *module == agent_module_prodoc::MODULE_ID)
+            .map(|(_, method)| *method)
+            .collect();
+        for method in &prodoc_ops {
+            assert!(
+                agent_module_prodoc::commands::COMMANDS.contains(method),
+                "只读白名单里的 `{method}` 不是 prodoc 声明的方法"
+            );
+        }
+        for write in ["SaveProDocFile", "DeleteProDocFile"] {
+            assert!(
+                !prodoc_ops.contains(&write),
+                "{write} 是写方法，不得进只读白名单"
+            );
+        }
+    }
+
     /// 声明宿主保留命令 → 装配期失败（分发器永远不会路由给它）。
     #[test]
     fn reserved_command_declarations_are_rejected() {

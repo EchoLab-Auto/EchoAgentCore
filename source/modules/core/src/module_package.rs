@@ -34,6 +34,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+mod build_policy;
+mod inventory;
+mod panel_assets;
+pub(crate) use inventory::installations;
+
 use crate::module_receipt::ReconcileFn;
 use agent_module_management::protocol::{BackendEvent, ModuleSource};
 use echo_module_package::archive;
@@ -41,6 +46,31 @@ use echo_module_package::manifest::{host_arch, host_os, PackageManifest};
 use echo_module_package::modules_toml;
 use echo_module_package::pack::{pack_crate, PackOptions};
 use echo_module_package::store::{InstallRecord, InstallSource, ModuleStore};
+
+/// 生命周期只属于一次请求；不能依赖来源字符串或全局的最后一条进度。
+struct InstallTask {
+    id: String,
+    label: String,
+    module_id: Option<String>,
+}
+
+impl InstallTask {
+    fn new(source: &ModuleSource) -> Self {
+        let label = match source {
+            ModuleSource::Git { url, branch }
+                if build_policy::validate_git_source(url, branch.as_deref()).is_err() =>
+            {
+                "git:地址无效".into()
+            }
+            _ => install_source_of(source).label(),
+        };
+        Self {
+            id: format!("{}-{}", std::process::id(), unique_suffix()),
+            label,
+            module_id: None,
+        }
+    }
+}
 
 /// 安装任务互斥闸：同一时刻只跑一个（再来的直接回一条 Notice 拒绝）。
 pub struct ModulePackageService {
@@ -98,24 +128,26 @@ impl ModulePackageService {
 
     /// 安装一个模块（后台任务本体：进度 / 回执 / 清单刷新都在这里发）。
     pub async fn install(self: Arc<Self>, source: ModuleSource) {
-        let label = source_label(&source);
+        let mut task = InstallTask::new(&source);
         let Ok(_busy) = self.busy.try_lock() else {
             self.notice(
                 false,
-                format!("已有模块安装 / 卸载任务在进行中，{label} 的安装已忽略"),
+                format!(
+                    "已有模块安装 / 卸载任务在进行中，{} 的安装已忽略",
+                    task.label
+                ),
             );
             return;
         };
-        self.progress(&label, "resolve", "开始安装…", false, true);
-        let result = self.install_inner(&source, &label).await;
-        drop(_busy);
+        self.progress(&task, "resolve", "开始安装…", false, true);
+        let result = self.install_inner(&source, &mut task).await;
         match result {
             Ok(message) => {
-                self.progress(&label, "done", &message, true, true);
+                self.progress(&task, "done", &message, true, true);
                 self.notice(true, message);
             }
             Err(error) => {
-                self.progress(&label, "done", &error, true, false);
+                self.progress(&task, "done", &error, true, false);
                 self.notice(false, format!("模块安装失败：{error}"));
             }
         }
@@ -132,7 +164,6 @@ impl ModulePackageService {
             return;
         };
         let result = self.uninstall_inner(&id).await;
-        drop(_busy);
         match result {
             Ok(message) => self.notice(true, message),
             Err(error) => self.notice(false, format!("模块卸载失败：{error}")),
@@ -143,7 +174,7 @@ impl ModulePackageService {
     async fn install_inner(
         self: &Arc<Self>,
         source: &ModuleSource,
-        label: &str,
+        task: &mut InstallTask,
     ) -> Result<String, String> {
         std::fs::create_dir_all(&self.work_root)
             .map_err(|error| format!("创建 {} 失败：{error}", self.work_root.display()))?;
@@ -154,7 +185,7 @@ impl ModulePackageService {
         ));
         std::fs::create_dir_all(&work)
             .map_err(|error| format!("创建 {} 失败：{error}", work.display()))?;
-        let result = self.install_in_work(source, label, &work).await;
+        let result = self.install_in_work(source, task, &work).await;
         let _ = std::fs::remove_dir_all(&work);
         result
     }
@@ -207,19 +238,33 @@ impl ModulePackageService {
     async fn install_in_work(
         self: &Arc<Self>,
         source: &ModuleSource,
-        label: &str,
+        task: &mut InstallTask,
         work: &Path,
     ) -> Result<String, String> {
         // ① 来源 → 包目录
-        let package_dir = self.resolve_package_dir(source, work).await?;
+        let package_dir = self.resolve_package_dir(source, work, task).await?;
 
         // ② 存储层校验通过后，以同一份清单的 id 在首个写操作前占位。
+        let manifest = PackageManifest::load(&package_dir.join("module.toml"))?;
+        task.module_id = Some(manifest.id.clone());
+        if let Some(ui) = &manifest.panel_ui {
+            if ui.sdk_version != echo_defs::panel_ui::PANEL_UI_SDK_VERSION {
+                return Err(format!("面板 SDK {} 与宿主不兼容", ui.sdk_version));
+            }
+        }
+        echo_module_package::manifest::validate_module_id(&manifest.id)?;
+        let previous_ui = self
+            .store
+            .read_record(&manifest.id)
+            .filter(|r| r.panel_ui.is_some());
+        if manifest.panel_ui.is_some() || previous_ui.is_some() {
+            panel_assets::preflight(&self.config_path, &manifest.id)?;
+        }
         let service = Arc::clone(self);
         let pkg = package_dir.clone();
         let install_source = install_source_of(source);
-        self.progress(label, "verify", "校验包内容与 sha256…", false, true);
+        self.progress(task, "verify", "校验包内容与 sha256…", false, true);
         let record = tokio::task::spawn_blocking(move || {
-            let manifest = PackageManifest::load(&pkg.join("module.toml"))?;
             if let Some(protocol) = manifest.protocol {
                 let current = echo_module_host::api::PROTOCOL_VERSION;
                 if !echo_module_host::api::compatible(current, protocol) {
@@ -230,6 +275,9 @@ impl ModulePackageService {
             let result = service
                 .store
                 .install_with_claim(&pkg, install_source, |id| {
+                    if id != manifest.id {
+                        return Err("安装期间模块身份已改变".into());
+                    }
                     service.check_owner(id, true)?;
                     service.claim_marker(id)?;
                     claimed = Some(id.to_owned());
@@ -249,7 +297,7 @@ impl ModulePackageService {
             )
         };
         self.progress(
-            label,
+            task,
             "install",
             format!("已落盘 {} v{}", record.id, record.version),
             false,
@@ -262,7 +310,7 @@ impl ModulePackageService {
             .map_err(pending)?;
 
         // ⑤ 对账重载（起新模块 / 停旧模块 / 热替换）
-        self.progress(label, "reload", "重载模块配置…", false, true);
+        self.progress(task, "reload", "重载模块配置…", false, true);
         let receipt = (self.reload)().await.map_err(|error| {
             // 重载可能部分生效，且配置写锁已释放。不能据旧快照推断当前
             // 行、安装记录或 UI 的归属；不做补偿写入，也不清理任何版本。
@@ -278,19 +326,32 @@ impl ModulePackageService {
                 "重载期间模块入口或安装记录已改变，未清理旧版本".into(),
             ));
         }
-        if current.as_ref().is_some_and(|r| !r.enabled) {
+        let disabled = current.as_ref().is_some_and(|r| !r.enabled);
+        let summary = if disabled {
             receipt.disabled(&record.id).map_err(pending)?;
+            "配置仍为停用，未启动或清理旧版本".to_string()
+        } else {
+            receipt.installed(&record).map_err(pending)?
+        };
+        // 停用条目再次启用时只经过重载器，安装时也要发布完整资源。
+        let panel_note = if record.panel_ui.is_some() {
+            panel_assets::install(
+                &self.config_path,
+                &self.store.version_dir(&record.id, &record.version),
+                &record,
+            )
+            .map_err(|e| pending(format!("模块已登记，但面板界面未完整发布：{e}")))?;
+            "（面板资源已发布）"
+        } else {
+            if let Some(previous) = previous_ui {
+                panel_assets::uninstall(&self.config_path, &previous).map_err(pending)?;
+            }
+            ""
+        };
+        if disabled {
             self.release_marker(&record.id, "已登记，保留停用状态")?;
-            return Ok(format!(
-                "{} 已安装，配置仍为停用，未启动或清理旧版本",
-                record.id
-            ));
+            return Ok(format!("{} 已安装{panel_note}，{summary}", record.id));
         }
-        let summary = receipt.installed(&record).map_err(pending)?;
-        let panel_note = self.install_panel_ui(
-            &self.store.version_dir(&record.id, &record.version),
-            &record,
-        );
         self.store
             .prune_versions(&record.id, &record.version)
             .map_err(pending)?;
@@ -306,6 +367,7 @@ impl ModulePackageService {
         &self,
         source: &ModuleSource,
         work: &Path,
+        task: &InstallTask,
     ) -> Result<PathBuf, String> {
         match source {
             ModuleSource::Dir { path } => {
@@ -317,16 +379,17 @@ impl ModulePackageService {
                 let manifest = PackageManifest::load(&crate_dir.join("module.toml"))?;
                 if manifest.is_package() {
                     // 已打包的目录：直接进入校验安装
-                    let label = label_of_dir(&dir);
-                    self.progress(&label, "install", "使用已打包目录", false, true);
+                    self.progress(task, "install", "使用已打包目录", false, true);
                     Ok(crate_dir)
                 } else {
                     // 源码仓：构建后打包
-                    self.pack_source(&crate_dir, work).await
+                    self.pack_source(&crate_dir, work, task).await
                 }
             }
             ModuleSource::Git { url, branch } => {
-                self.progress(url, "clone", format!("克隆 {url} …"), false, true);
+                build_policy::validate_git_source(url, branch.as_deref())?;
+                build_policy::check_source_build()?;
+                self.progress(task, "clone", format!("克隆 {url} …"), false, true);
                 let clone_dir = work.join("repo");
                 let url_owned = url.clone();
                 let branch_owned = branch.clone();
@@ -337,21 +400,21 @@ impl ModulePackageService {
                 .await
                 .map_err(|error| format!("克隆任务异常：{error}"))??;
                 self.progress(
-                    url,
+                    task,
                     "clone",
                     format!("已克隆 {}（{}）", url, commit),
                     false,
                     true,
                 );
                 let crate_dir = discover_crate_dir(&clone_dir)?;
-                self.pack_source(&crate_dir, work).await
+                self.pack_source(&crate_dir, work, task).await
             }
             ModuleSource::Package { path } => {
                 let archive_path = PathBuf::from(path.trim());
                 if !archive_path.is_file() {
                     return Err(format!("二进制包不存在：{}", archive_path.display()));
                 }
-                self.progress(path, "resolve", "解包二进制包…", false, true);
+                self.progress(task, "resolve", "解包二进制包…", false, true);
                 let dest = work.join("extract");
                 let dest_owned = dest.clone();
                 tokio::task::spawn_blocking(move || {
@@ -362,7 +425,7 @@ impl ModulePackageService {
             }
             ModuleSource::PackageUpload { name, data } => {
                 self.progress(
-                    name,
+                    task,
                     "resolve",
                     format!("接收上传的包 {name} …"),
                     false,
@@ -389,12 +452,20 @@ impl ModulePackageService {
     }
 
     /// 源码 crate → 构建 → 打包成包目录。
-    async fn pack_source(&self, crate_dir: &Path, work: &Path) -> Result<PathBuf, String> {
+    async fn pack_source(
+        &self,
+        crate_dir: &Path,
+        work: &Path,
+        task: &InstallTask,
+    ) -> Result<PathBuf, String> {
+        build_policy::check_source_build()?;
+        let manifest = PackageManifest::load(&crate_dir.join("module.toml"))?;
+        self.check_owner(&manifest.id, true)?;
         let out_dir = work.join("pack-out");
         let crate_dir_owned = crate_dir.to_path_buf();
         let out_owned = out_dir.clone();
         self.progress(
-            &crate_dir.display().to_string(),
+            task,
             "build",
             "构建模块（cargo build --release，可能需要几分钟）…",
             false,
@@ -412,89 +483,13 @@ impl ModulePackageService {
         .await
         .map_err(|error| format!("打包任务异常：{error}"))??;
         self.progress(
-            &output.manifest.id,
+            task,
             "build",
             format!("已构建 {} v{}", output.manifest.id, output.manifest.version),
             false,
             true,
         );
         Ok(output.package_dir)
-    }
-
-    /// 把包里的面板扩展拷到 Panel 的 `panel-extensions/<id>/index.js`。
-    ///
-    /// 找不到扩展目录时不算失败（可能是没开 Panel 的部署）：只记日志。
-    fn install_panel_ui(&self, package_dir: &Path, record: &InstallRecord) -> String {
-        let Some(bundle) = &record.panel_ui else {
-            return String::new();
-        };
-        let Some(ext_root) = self.panel_extensions_dir() else {
-            tracing::warn!(
-                module = %record.id,
-                "找不到 Panel 扩展目录；跳过面板界面安装"
-            );
-            return String::new();
-        };
-        let source = package_dir.join(bundle);
-        if !source.is_file() {
-            tracing::warn!(
-                module = %record.id,
-                bundle = %bundle,
-                "包清单声明了 panel_ui，但包里没有该文件；跳过面板界面安装"
-            );
-            return String::new();
-        }
-        let target_dir = ext_root.join(&record.id);
-        match std::fs::create_dir_all(&target_dir)
-            .and_then(|()| std::fs::copy(&source, target_dir.join("index.js")))
-        {
-            Ok(_) => "（含面板界面）".to_string(),
-            Err(error) => {
-                tracing::warn!(
-                    module = %record.id,
-                    %error,
-                    "面板扩展安装失败"
-                );
-                String::new()
-            }
-        }
-    }
-
-    /// Panel 的扩展产物根目录：`ECHO_PANEL_EXTENSIONS_DIR` → panel.toml 的
-    /// `[server].extensions_dir` → `static_dir` 的兄弟目录 `panel-extensions`。
-    fn panel_extensions_dir(&self) -> Option<PathBuf> {
-        if let Some(dir) = std::env::var_os("ECHO_PANEL_EXTENSIONS_DIR") {
-            if !dir.is_empty() {
-                return Some(PathBuf::from(dir));
-            }
-        }
-        let tree = echo_module_loader::load(&self.modules_toml_path()).ok()?;
-        let entry = tree
-            .entries
-            .iter()
-            .find(|entry| entry.id == "echo-agent.panel.web")?;
-        if let Some(config_file) = entry.config.get("config_file").and_then(|v| v.as_str()) {
-            if let Ok(text) = std::fs::read_to_string(config_file) {
-                if let Ok(value) = toml::from_str::<toml::Value>(&text) {
-                    if let Some(dir) = value
-                        .get("server")
-                        .and_then(|server| server.get("extensions_dir"))
-                        .and_then(|dir| dir.as_str())
-                    {
-                        if !dir.trim().is_empty() {
-                            return Some(PathBuf::from(dir));
-                        }
-                    }
-                }
-            }
-        }
-        let static_dir = entry.config.get("static_dir").and_then(|v| v.as_str())?;
-        if static_dir.trim().is_empty() {
-            return None;
-        }
-        Path::new(static_dir)
-            .parent()
-            .map(|p| p.join("panel-extensions"))
     }
 
     // 必须早于写包、删配置和设待恢复标记；拒绝不应留下半安装状态。
@@ -505,6 +500,18 @@ impl ModulePackageService {
         if dir.is_symlink() {
             return Err("安装目录为符号链接".into());
         }
+        // 不能通过覆盖层接管来自其他配置文件的同名条目。
+        if self.modules.modules_list().iter().any(|m| {
+            m.id == id
+                && (m.builtin
+                    || m.registration.as_deref() == Some("conflict")
+                    || (!m.config_origin.is_empty() && m.config_origin != "modules.toml")
+                    || (row.is_none() && m.enabled == Some(true)))
+        }) {
+            return Err(format!(
+                "{id} 为内置模块、其他配置层条目或存在登记冲突，拒绝变更"
+            ));
+        }
         match self.store.read_record(id) {
             Some(r) if r.source.framework() => {
                 Err(format!("{id} 由框架管理，请随框架更新，不能单独覆盖或卸载"))
@@ -512,6 +519,7 @@ impl ModulePackageService {
             Some(r)
                 if r.id == id
                     && r.source.panel()
+                    && inventory::valid_entry(&self.store, &r)
                     && row.as_ref().is_none_or(|v| {
                         v.kind == "stdio" && v.command.as_deref() == Some(&r.entry)
                     }) =>
@@ -549,6 +557,13 @@ impl ModulePackageService {
         }
 
         self.check_owner(id, false)?;
+        if self
+            .store
+            .read_record(id)
+            .is_some_and(|r| r.panel_ui.is_some())
+        {
+            panel_assets::preflight(&self.config_path, id)?;
+        }
         self.claim_marker(id)?;
         let pending = |e: String| {
             format!(
@@ -583,24 +598,18 @@ impl ModulePackageService {
             {
                 return Err(pending("重载期间配置或安装记录已改变".into()));
             }
+            // 先核对 UI 归属；不能删完包才发现扩展不归当前管理器所有。
+            panel_assets::uninstall(&self.config_path, previous).map_err(pending)?;
             self.store.uninstall(id).map_err(pending)?;
-            self.modules
-                .set_install_info(refresh_infos(&self.store, &self.work_root));
-            if previous.panel_ui.is_some() {
-                if let Some(ext_root) = self.panel_extensions_dir() {
-                    if let Err(error) = std::fs::remove_dir_all(ext_root.join(id)) {
-                        if error.kind() != std::io::ErrorKind::NotFound {
-                            return Err(pending(format!("清理面板扩展失败：{error}")));
-                        }
-                    }
-                }
-            }
         }
         self.release_marker(id, "卸载和重载已成功")?;
         Ok(format!("已卸载 {id}；{reloaded}"))
     }
 
     fn emit_modules_list(&self) {
+        // 重载发生在事务标记释放之前。结束和异常两条路径都要重新投影最终登记状态。
+        self.modules
+            .set_installations(inventory::snapshot(&self.store, &self.work_root));
         (self.emit)(BackendEvent::ModulesList {
             modules: self.modules.modules_list(),
         });
@@ -617,14 +626,16 @@ impl ModulePackageService {
 
     fn progress(
         &self,
-        source: &str,
+        task: &InstallTask,
         stage: &str,
         message: impl Into<String>,
         done: bool,
         ok: bool,
     ) {
         (self.emit)(BackendEvent::ModuleInstallProgress {
-            source: source.to_string(),
+            source: task.label.clone(),
+            task_id: Some(task.id.clone()),
+            module_id: task.module_id.clone(),
             stage: stage.to_string(),
             message: message.into(),
             done,
@@ -644,11 +655,6 @@ fn core_data_root() -> PathBuf {
     base.join("echo-agent-core")
 }
 
-/// 来源的人读标签（进度事件与安装记录的 `source`）。
-fn source_label(source: &ModuleSource) -> String {
-    install_source_of(source).label()
-}
-
 /// 协议来源（`ModuleSource`）→ 存储区安装记录的结构化来源（`InstallSource`）。
 fn install_source_of(source: &ModuleSource) -> InstallSource {
     match source {
@@ -662,33 +668,6 @@ fn install_source_of(source: &ModuleSource) -> InstallSource {
 /// 面板安装存储（`<data>/echo-agent-core/module-store`）。
 pub fn module_store() -> ModuleStore {
     ModuleStore::new(core_data_root().join("module-store"))
-}
-
-/// 已安装模块的安装信息（`ModuleInfo.install` 的投影来源）：模块 id → 安装信息。
-///
-/// 启动及重载时核对框架安装器提供的来源凭据。没有凭据不推测历史归属。
-pub fn install_infos() -> Vec<(String, agent_module_management::protocol::ModuleInstallInfo)> {
-    refresh_infos(&module_store(), &core_data_root().join("module-tmp"))
-}
-
-fn refresh_infos(
-    store: &ModuleStore,
-    work: &Path,
-) -> Vec<(String, agent_module_management::protocol::ModuleInstallInfo)> {
-    let root = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("modules")));
-    let verified = root
-        .as_deref()
-        .map(|d| sync_framework(store, work, d))
-        .unwrap_or_default();
-    install_infos_from(store)
-        .into_iter()
-        .filter(|(id, info)| match info.kind.as_str() {
-            "framework_source" | "framework_binary" => verified.contains(id),
-            _ => true,
-        })
-        .collect()
 }
 
 fn sync_framework(
@@ -733,32 +712,6 @@ fn sync_framework(
         }
     }
     verified
-}
-
-/// 从指定存储区读安装信息（[`install_infos`] 的可测内核）。
-pub fn install_infos_from(
-    store: &ModuleStore,
-) -> Vec<(String, agent_module_management::protocol::ModuleInstallInfo)> {
-    store
-        .records()
-        .into_iter()
-        .filter(|r| r.source.panel() || r.source.framework())
-        .map(|record| {
-            (
-                record.id.clone(),
-                agent_module_management::protocol::ModuleInstallInfo {
-                    kind: record.source.kind.clone(),
-                    detail: record.source.detail.clone(),
-                    branch: record.source.branch.clone(),
-                    installed_at: record.installed_at,
-                },
-            )
-        })
-        .collect()
-}
-
-fn label_of_dir(dir: &Path) -> String {
-    format!("dir:{}", dir.display())
 }
 
 /// 在一个目录里找模块 crate（含 `module.toml` 的那一层）。
@@ -863,7 +816,7 @@ mod tests {
     use echo_module_package::store::sha256_file;
     use std::sync::Mutex;
 
-    fn temp_root(name: &str) -> PathBuf {
+    pub(super) fn temp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "echo-module-package-core-{name}-{}",
             std::process::id()
@@ -874,7 +827,7 @@ mod tests {
     }
 
     /// 造一个「已打包目录」形状的包（module.toml + 本平台入口 + sha256）。
-    fn make_package(root: &Path, id: &str, version: &str) -> PathBuf {
+    pub(super) fn make_package(root: &Path, id: &str, version: &str) -> PathBuf {
         let pkg = root.join(format!("pkg-{id}"));
         let platform = format!("{}-{}", host_os(), host_arch());
         let bin_dir = pkg.join("bin").join(&platform);
@@ -1003,7 +956,23 @@ mod tests {
         let source = ModuleSource::Dir {
             path: pkg.display().to_string(),
         };
-        assert!(h.service.install_inner(&source, id).await.is_err());
+        let mut rejected = InstallTask::new(&source);
+        assert!(h
+            .service
+            .install_inner(&source, &mut rejected)
+            .await
+            .is_err());
+        // 测试夹具复用同一个事件队列。分开核对拒绝和之后的正常安装。
+        let rejected_events = {
+            let events = h.events.lock().unwrap();
+            assert!(!events.is_empty());
+            assert!(events
+                .iter()
+                .all(|e| matches!(e, BackendEvent::ModuleInstallProgress {
+                task_id: Some(task_id), ..
+            } if *task_id == rejected.id)));
+            events.len()
+        };
         assert!(h.service.uninstall_inner(id).await.is_err());
         assert_eq!(std::fs::read_to_string(&modules_toml).unwrap(), before);
         assert!(!h.service.pending_marker(id).exists());
@@ -1028,12 +997,12 @@ mod tests {
         // 安装记录存的是结构化来源（面板「安装方式」那一行的数据源）。
         assert_eq!(record.source.kind, "dir");
         assert_eq!(record.source.detail, pkg.display().to_string());
-        let infos = install_infos_from(&ModuleStore::new(h.store_root.clone()));
+        let infos = inventory::snapshot(&h.service.store, &h.service.work_root);
         assert_eq!(infos.len(), 1, "{infos:?}");
-        assert_eq!(infos[0].0, "echo-agent.demo");
-        assert_eq!(infos[0].1.kind, "dir");
-        assert_eq!(infos[0].1.detail, pkg.display().to_string());
-        assert!(infos[0].1.installed_at > 0);
+        let info = infos["echo-agent.demo"].info.as_ref().unwrap();
+        assert_eq!(info.kind, "dir");
+        assert_eq!(info.detail, pkg.display().to_string());
+        assert!(info.installed_at > 0);
         let text = std::fs::read_to_string(&modules_toml).unwrap();
         assert!(text.contains("# 用户注释"), "{text}");
         assert!(text.contains("/keep"), "config 表必须保留：{text}");
@@ -1045,6 +1014,25 @@ mod tests {
         );
 
         let events = h.events.lock().unwrap();
+        let progress: Vec<_> = events[rejected_events..]
+            .iter()
+            .filter_map(|event| match event {
+                BackendEvent::ModuleInstallProgress {
+                    task_id,
+                    module_id,
+                    source,
+                    ..
+                } => Some((task_id, module_id, source)),
+                _ => None,
+            })
+            .collect();
+        assert!(progress.len() >= 4);
+        assert!(progress[0].0.is_some());
+        assert_ne!(progress[0].0.as_deref(), Some(rejected.id.as_str()));
+        assert!(progress
+            .iter()
+            .all(|(task, _, source)| *task == progress[0].0 && *source == progress[0].2));
+        assert_eq!(progress.last().unwrap().1.as_deref(), Some(id));
         assert!(
             events.iter().any(|event| matches!(
                 event,
@@ -1069,6 +1057,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_git_input_never_reaches_progress_or_disk() {
+        let h = harness("invalid-git-source");
+        h.service
+            .clone()
+            .install(ModuleSource::Git {
+                url: "https://fixture:should-not-appear@example.invalid/repo".into(),
+                branch: None,
+            })
+            .await;
+        let events = h.events.lock().unwrap();
+        assert!(!format!("{events:?}").contains("should-not-appear"));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BackendEvent::ModuleInstallProgress {
+                done: true,
+                ok: false,
+                ..
+            }
+        )));
+        assert_eq!(h.reloads.load(Ordering::SeqCst), 0);
+        assert!(!h.service.modules_toml_path().exists());
+        std::fs::remove_dir_all(h.root).unwrap();
+    }
+
+    #[test]
+    fn pending_and_corrupt_installs_are_visible_but_never_owned() {
+        let h = harness("inventory-conflict");
+        let id = "demo.conflict";
+        let pkg = make_package(&h.root, id, "1.0.0");
+        let rec = h
+            .service
+            .store
+            .install_package(&pkg, InstallSource::dir("local"))
+            .unwrap();
+        h.service.claim_marker("demo.interrupted").unwrap();
+        std::fs::write(&rec.entry, "changed").unwrap();
+        h.service.emit_modules_list();
+        let rows = h.service.modules.modules_list();
+        for (name, expected) in [(id, "conflict"), ("demo.interrupted", "pending")] {
+            let row = rows.iter().find(|m| m.id == name).unwrap();
+            assert_eq!(row.registration.as_deref(), Some(expected));
+            assert_eq!(row.can_uninstall, Some(false));
+            assert!(row.install.is_none());
+        }
+        assert!(h.service.check_owner(id, false).is_err());
+        std::fs::remove_dir_all(h.root).unwrap();
+    }
+
+    #[test]
+    fn disabled_external_module_is_visible_without_a_runtime_handle() {
+        let h = harness("disabled-projection");
+        let id = "demo.disabled";
+        let pkg = make_package(&h.root, id, "1.0.0");
+        let record = h
+            .service
+            .store
+            .install_package(&pkg, InstallSource::dir("local"))
+            .unwrap();
+        let host = &h.service.modules;
+        host.set_config_origins([(id, "modules.toml")]);
+        crate::modules_runtime::publish_entry_metadata(
+            host,
+            &h.config_path,
+            &[echo_module_host::Definition {
+                id: id.into(),
+                name: id.into(),
+                kind: "stdio".into(),
+                enabled: false,
+                command: record.entry,
+                args: vec![],
+                env_keys: vec![],
+                error: None,
+            }],
+        );
+        h.service.emit_modules_list();
+        let rows = host.modules_list();
+        let row = rows.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(row.registration.as_deref(), Some("disabled"));
+        assert_eq!(row.manager.as_deref(), Some("panel"));
+        assert_eq!(row.can_uninstall, Some(true));
+        assert!(host.descriptors().is_empty());
+        std::fs::remove_dir_all(h.root).unwrap();
+    }
+
+    #[tokio::test]
     async fn uninstall_removes_store_and_row() {
         let h = harness("uninstall");
         let pkg = make_package(&h.root, "echo-agent.demo", "0.2.0");
@@ -1087,7 +1160,7 @@ mod tests {
         assert!(store.read_record("echo-agent.demo").is_none());
         assert!(!store.module_dir("echo-agent.demo").exists());
         assert!(
-            install_infos_from(&store).is_empty(),
+            inventory::snapshot(&store, &h.service.work_root).is_empty(),
             "卸载后安装信息必须消失"
         );
         let text = std::fs::read_to_string(h.config_path.with_file_name("modules.toml")).unwrap();
@@ -1161,14 +1234,18 @@ mod tests {
                 Box::pin(async { Err("simulated failure".into()) })
             }),
         );
-        let error = h.service.install_inner(&source, id).await.unwrap_err();
+        let error = h
+            .service
+            .install_inner(&source, &mut InstallTask::new(&source))
+            .await
+            .unwrap_err();
         assert!(error.contains("待恢复") && error.contains("simulated failure"));
         let installed = h.service.store.read_record(id).unwrap();
         assert!(Path::new(&installed.entry).is_file());
         let before = std::fs::read(&config).unwrap();
         assert!(h
             .service
-            .install_inner(&source, id)
+            .install_inner(&source, &mut InstallTask::new(&source))
             .await
             .unwrap_err()
             .contains("未重复"));
@@ -1183,7 +1260,10 @@ mod tests {
         // 模拟管理员核对后解除标记，再试正常安装。
         std::fs::remove_dir(h.service.pending_marker(id)).unwrap();
         Arc::get_mut(&mut h.service).unwrap().reload = reload;
-        h.service.install_inner(&source, id).await.unwrap();
+        h.service
+            .install_inner(&source, &mut InstallTask::new(&source))
+            .await
+            .unwrap();
         assert!(!h.service.pending_marker(id).exists());
         assert!(modules_toml::find_row(&config, "other").unwrap().is_some());
         Arc::get_mut(&mut h.service).unwrap().reload =
@@ -1246,13 +1326,94 @@ mod tests {
         };
         assert!(h
             .service
-            .install_inner(&src, id)
+            .install_inner(&src, &mut InstallTask::new(&src))
             .await
             .unwrap_err()
             .contains("不兼容"));
         assert!(!h.service.pending_marker(id).exists());
         assert!(!h.service.store.module_dir(id).exists());
         assert!(!h.service.modules_toml_path().exists());
+        std::fs::remove_dir_all(h.root).unwrap();
+    }
+
+    /// 显式指定可信的 stdio 包和隔离数据根；不使用生产配置或已安装模块。
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires ECHO_TEST_UI_PACKAGE (trusted tar.gz) and isolated XDG_DATA_HOME"]
+    async fn trusted_ui_archive_lifecycle() {
+        use crate::module_receipt::Receipt;
+        use crate::modules_runtime::{publish_entry_metadata, start_with_specs};
+        let path = std::env::var("ECHO_TEST_UI_PACKAGE").unwrap();
+        let mut h = harness("ui-archive");
+        let extensions = h.root.join("panel-extensions");
+        std::fs::write(h.service.modules_toml_path(),format!(
+            "[[module]]\nid = 'echo-agent.panel.web'\nkind = 'builtin'\nenabled = true\n[module.config]\nextensions_dir = '{}'\n",extensions.display()
+        )).unwrap();
+        assert_eq!(
+            panel_assets::extensions_dir(&h.config_path),
+            Some(extensions.clone())
+        );
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        assert!(data.is_absolute() && data.ends_with("isolated-ui-test"));
+        let runtime = Arc::new(
+            start_with_specs(&h.config_path, |_| {}, vec![])
+                .await
+                .unwrap(),
+        );
+        let rt = runtime.clone();
+        let host = h.service.modules.clone();
+        let cfg = h.config_path.clone();
+        let known = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        Arc::get_mut(&mut h.service).unwrap().reload = Arc::new(move || {
+            let (rt, host, cfg, known) = (rt.clone(), host.clone(), cfg.clone(), known.clone());
+            Box::pin(async move {
+                let out = rt.reload().await?;
+                let errors = crate::builtin_modules::sync_external_gates(
+                    &host,
+                    &mut known.lock().unwrap(),
+                    &out.view.entries,
+                );
+                host.set_external_modules(out.view.started.handles.clone());
+                publish_entry_metadata(&host, &cfg, &out.view.entries);
+                host.set_config_origins(out.origins);
+                Ok(Receipt::capture(out.report, &out.view, errors))
+            })
+        });
+        let src = ModuleSource::Package { path };
+        let mut task = InstallTask::new(&src);
+        h.service.install_inner(&src, &mut task).await.unwrap();
+        let id = task.module_id.unwrap();
+        h.service.emit_modules_list();
+        let row = h
+            .service
+            .modules
+            .modules_list()
+            .into_iter()
+            .find(|m| m.id == id)
+            .unwrap();
+        assert_eq!(row.manager.as_deref(), Some("panel"));
+        assert_eq!(row.can_uninstall, Some(true));
+        assert!(runtime.handle(&id).unwrap().observe().ready());
+        let rec = h.service.store.read_record(&id).unwrap();
+        let pkg = h.service.store.version_dir(&id, &rec.version);
+        let ui = rec.panel_ui.as_deref().unwrap();
+        let files = echo_module_package::pack::validate_panel_assets(&pkg, ui).unwrap();
+        for rel in &files {
+            let file = pkg.join(ui).parent().unwrap().join(rel);
+            assert_eq!(
+                sha256_file(&file).unwrap(),
+                sha256_file(&extensions.join(&id).join(rel)).unwrap()
+            );
+        }
+        h.service.uninstall_inner(&id).await.unwrap();
+        assert!(!extensions.join(&id).exists());
+        assert!(!h.service.store.module_dir(&id).exists());
+        assert!(runtime.handle(&id).is_none());
+        runtime.shutdown().await;
+        println!(
+            "{id}: ready, verified {} UI files, uninstalled",
+            files.len()
+        );
         std::fs::remove_dir_all(h.root).unwrap();
     }
 
@@ -1295,7 +1456,11 @@ mod tests {
             std::fs::write(&mp, m.to_toml().unwrap()).unwrap();
         };
         update();
-        let first = h.service.install_inner(&src, &id).await.unwrap();
+        let first = h
+            .service
+            .install_inner(&src, &mut InstallTask::new(&src))
+            .await
+            .unwrap();
         assert!(first.contains(&other));
         let r1 = h.service.store.read_record(&id).unwrap();
         assert!(runtime.handle(&id).unwrap().observe().ready());
@@ -1309,7 +1474,10 @@ mod tests {
         )
         .unwrap();
         update();
-        h.service.install_inner(&src, &id).await.unwrap();
+        h.service
+            .install_inner(&src, &mut InstallTask::new(&src))
+            .await
+            .unwrap();
         let r2 = h.service.store.read_record(&id).unwrap();
         assert_ne!(r2.entry, r1.entry);
         assert!(!Path::new(&r1.entry).exists());
@@ -1364,7 +1532,11 @@ mod tests {
         let src = ModuleSource::Dir {
             path: make_package(&h.root, id, "1.0.0").display().to_string(),
         };
-        assert!(h.service.install_inner(&src, id).await.is_err());
+        assert!(h
+            .service
+            .install_inner(&src, &mut InstallTask::new(&src))
+            .await
+            .is_err());
         assert_eq!(std::fs::read(&config).unwrap(), before);
         assert!(!h.service.pending_marker(id).exists());
         std::fs::write(&bin, b"two").unwrap();

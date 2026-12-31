@@ -16,6 +16,8 @@ pub struct Receipt {
     // 只保留确实在提供服务的入口及其成功握手时的修订，不能用磁盘记录冒充。
     active: BTreeMap<String, (String, String)>,
     present: std::collections::BTreeSet<String>,
+    // 后端声称提供界面但包里没有（或相反），都不能报完整安装成功。
+    panel: BTreeMap<String, Result<(), String>>,
     pub projection_errors: BTreeMap<String, String>,
 }
 impl Receipt {
@@ -35,6 +37,30 @@ impl Receipt {
         for handle in &view.started.handles {
             let id = handle.module_id();
             result.present.insert(id.to_owned());
+            for contribution in handle.contributions() {
+                let echo_module_host::api::Contribution::Custom {
+                    kind,
+                    name,
+                    payload,
+                } = contribution
+                else {
+                    continue;
+                };
+                if kind != echo_defs::panel_ui::PANEL_UI_CONTRIBUTION_KIND {
+                    continue;
+                }
+                let ui = echo_defs::panel_ui::PanelUiContribution::from_payload(&name, &payload);
+                let check = if result.panel.contains_key(id)
+                    || ui.id != id
+                    || ui.bundle != format!("panel-extensions/{id}/index.js")
+                    || ui.sdk_version != echo_defs::panel_ui::PANEL_UI_SDK_VERSION
+                {
+                    Err(format!("{id} 的界面声明与模块包的扩展路径或 SDK 不匹配"))
+                } else {
+                    crate::panel_ui::validate(&ui)
+                };
+                result.panel.insert(id.to_owned(), check);
+            }
             let Some(entry) = view.entry(id) else {
                 continue;
             };
@@ -94,6 +120,11 @@ impl Receipt {
     }
     pub fn installed(&self, r: &InstallRecord) -> Result<String, String> {
         self.check(&r.id)?;
+        match (r.panel_ui.is_some(), self.panel.get(&r.id)) {
+            (true, Some(Ok(()))) | (false, None) => (),
+            (_, Some(Err(e))) => return Err(e.clone()),
+            _ => return Err(format!("{} 的界面声明与安装包内容不一致，请重新打包", r.id)),
+        }
         if !self
             .active
             .get(&r.id)
@@ -126,6 +157,9 @@ impl Receipt {
         let mut receipt = Self::default();
         if let Some(r) = record {
             receipt.present.insert(r.id.clone());
+            if r.panel_ui.is_some() {
+                receipt.panel.insert(r.id.clone(), Ok(()));
+            }
             receipt.active.insert(r.id, (r.entry, r.sha256));
         }
         receipt
@@ -159,6 +193,13 @@ mod tests {
         assert!(receipt.removed("a").is_err());
         assert!(receipt.removed("b").is_err());
         assert!(receipt.removed("c").is_ok());
+        r.panel_ui = Some("panel-ui/index.js".into());
+        assert!(receipt.installed(&r).is_err());
+        receipt.panel.insert(r.id.clone(), Ok(()));
+        assert!(receipt.installed(&r).is_ok());
+        r.panel_ui = None;
+        assert!(receipt.installed(&r).is_err());
+        receipt.panel.clear();
         r.sha256 = "bb".into();
         assert!(receipt.installed(&r).is_err());
         r.sha256 = "aa".into();

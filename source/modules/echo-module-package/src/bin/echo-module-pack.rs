@@ -31,7 +31,7 @@ struct Cli {
     /// 目标平台，形如 `linux-x86_64`；缺省 = 当前主机。
     #[arg(long, value_name = "OS-ARCH")]
     target: Option<String>,
-    /// 跳过 `cargo build --release`（复用已有产物）。
+    /// 跳过 Cargo 和前端构建（声明 UI 时必须已有 panel-ui/dist/index.js）。
     #[arg(long)]
     no_build: bool,
 }

@@ -14,19 +14,34 @@
 //!
 //! ## 面板 UI 扩展
 //!
-//! 模块仓的 `panel-ui/dist/index.js` 存在时打进包的 `panel-ui/index.js`。
-//! 这里**不跑 npm build**（那需要 Node 工具链且耗时不可控）；打包工具只负责
-//! 搬运已构建好的产物，构建是模块仓自己的事。
+//! 有 `panel-ui/package.json` 时，`build` 同时控制前端构建。打包时递归收集
+//! `panel-ui/dist` 内的运行文件（含动态分块），把所有摘要写入 `[panel_assets]`。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fabric_package::manifest::validate_segment;
+use fabric_package::manifest::{read_manifest, validate_segment};
 use fabric_package::pack::{pack_files_with, PackInput};
 
-use crate::manifest::{
-    validate_module_id, validate_platform, validate_version, PackageManifest, PackagePanelUi,
-};
+use crate::manifest::{validate_module_id, validate_platform, validate_version, PackageManifest};
+
+mod panel;
+pub(crate) use panel::check_panel;
+
+/// 校验包内面板资源，返回按路径排序、相对 `bundle` 父目录的所有文件（含 `index.js`）。
+///
+/// `bundle` 必须与包声明完全相同，并位于独立子目录。仅部署返回的文件，
+/// 不要递归复制包目录。请从已发布的不可变代次读取，避免校验后被替换。
+pub fn validate_panel_assets(package_dir: &Path, bundle: &str) -> Result<Vec<PathBuf>, String> {
+    panel::require_dir(package_dir)?;
+    let text = read_manifest(&package_dir.join("module.toml"))?;
+    let (manifest, digests) = PackageManifest::parse_with_assets(&text)?;
+    manifest.validate_package()?;
+    if manifest.panel_ui.as_ref().map(|ui| ui.bundle.as_str()) != Some(bundle) {
+        return Err("面板入口与 module.toml 的 panel_ui.bundle 不一致".into());
+    }
+    check_panel(package_dir, &manifest, digests.as_ref())
+}
 
 /// 打包选项。
 #[derive(Debug, Clone)]
@@ -39,7 +54,7 @@ pub struct PackOptions {
     pub os: String,
     /// 目标架构（`x86_64` / `aarch64` / …）。
     pub arch: String,
-    /// 是否运行 `cargo build --release`（`false` 用于已有产物时跳过构建）。
+    /// 是否构建 Rust 和前端。启用时必须由上层提供受信、受限的构建环境。
     pub build: bool,
 }
 
@@ -56,7 +71,11 @@ pub struct PackOutput {
 
 /// 打一个模块包。
 pub fn pack_crate(options: &PackOptions) -> Result<PackOutput, String> {
-    let crate_dir = &options.crate_dir;
+    let crate_dir = options
+        .crate_dir
+        .canonicalize()
+        .map_err(|e| format!("定位 {} 失败：{e}", options.crate_dir.display()))?;
+    let crate_dir = crate_dir.as_path();
     let module_toml = crate_dir.join("module.toml");
     if !module_toml.is_file() {
         return Err(format!(
@@ -71,6 +90,9 @@ pub fn pack_crate(options: &PackOptions) -> Result<PackOutput, String> {
     }
 
     let crate_manifest_path = crate_dir.join("Cargo.toml");
+    if !panel::regular_file_exists(&crate_manifest_path)? {
+        return Err(format!("缺少 {}", crate_manifest_path.display()));
+    }
     let crate_manifest = read_cargo_toml(&crate_manifest_path)?;
     let package = crate_manifest
         .get("package")
@@ -81,7 +103,7 @@ pub fn pack_crate(options: &PackOptions) -> Result<PackOutput, String> {
         .and_then(|value| value.as_str())
         .ok_or_else(|| format!("{} 的 [package] 缺 name", crate_manifest_path.display()))?
         .to_string();
-    let workspace_root = find_workspace_root(crate_dir);
+    let workspace_root = find_workspace_root(crate_dir)?;
     let version = resolve_version(package, &workspace_root)?;
     let bin_name = bin_name_of(&crate_manifest, &package_name);
     validate_platform(&options.os, &options.arch)?;
@@ -89,6 +111,13 @@ pub fn pack_crate(options: &PackOptions) -> Result<PackOutput, String> {
     validate_segment(&package_name, "package.name")?;
     validate_segment(&bin_name, "bin.name")?;
 
+    // build=true 仅由受信构建入口使用；这里不切换用户，也不在安装时执行脚本。
+    let panel = panel::prepare(
+        crate_dir,
+        &workspace_root,
+        manifest.panel_ui.take(),
+        options.build,
+    )?;
     if options.build {
         cargo_build_release(&workspace_root, &package_name)?;
     }
@@ -100,16 +129,22 @@ pub fn pack_crate(options: &PackOptions) -> Result<PackOutput, String> {
         ));
     }
 
-    let dist = find_panel_ui_dist(crate_dir);
-    let assets: Vec<_> = dist
-        .as_deref()
-        .map(|path| (path, "panel-ui/index.js"))
-        .into_iter()
+    let (panel_ui, files, digests) = match panel {
+        Some((ui, dist)) => {
+            let dir = ui.asset_dir()?;
+            let digests = panel::collect_dist(&dist, dir)?;
+            let files = digests
+                .keys()
+                .map(|rel| (dist.join(rel), format!("{dir}/{rel}")))
+                .collect::<Vec<_>>();
+            (Some(ui), files, Some(digests))
+        }
+        None => (None, Vec::new(), None),
+    };
+    let assets: Vec<_> = files
+        .iter()
+        .map(|(src, dst)| (src.as_path(), dst.as_str()))
         .collect();
-    let panel_ui = dist.as_ref().map(|_| PackagePanelUi {
-        bundle: "panel-ui/index.js".into(),
-        sdk_version: "1".into(),
-    });
     manifest.version = version;
     let output = pack_files_with(
         PackInput {
@@ -120,8 +155,16 @@ pub fn pack_crate(options: &PackOptions) -> Result<PackOutput, String> {
             assets: &assets,
         },
         &options.out_dir,
-        |common| PackageManifest::with_panel(common.clone(), panel_ui.clone()).to_toml(),
+        |common| {
+            let package = PackageManifest::with_panel(common.clone(), panel_ui.clone());
+            package.validate_package()?;
+            package.into_toml_with_assets(digests)
+        },
     )?;
+    // Fabric 在临时目录中复制附件。不能把源文件在计算摘要与复制之间变化的包报为成功。
+    if let Some(ui) = &panel_ui {
+        validate_panel_assets(&output.package_dir, &ui.bundle)?;
+    }
     Ok(PackOutput {
         manifest: PackageManifest::with_panel(output.manifest, panel_ui),
         package_dir: output.package_dir,
@@ -136,21 +179,20 @@ fn read_cargo_toml(path: &Path) -> Result<toml::Value, String> {
         .map_err(|error| format!("解析 {} 失败：{error}", path.display()))
 }
 
-/// 从 crate 目录向上找带 `[workspace]` 的 Cargo.toml；找不到则 crate 自己就是根。
-fn find_workspace_root(crate_dir: &Path) -> PathBuf {
-    let mut current = Some(crate_dir);
-    while let Some(dir) = current {
+/// 只认当前 crate 或本仓的 Cargo workspace，不跨过 .git 边界查找构建脚本。
+fn find_workspace_root(crate_dir: &Path) -> Result<PathBuf, String> {
+    for dir in crate_dir.ancestors() {
         let cargo = dir.join("Cargo.toml");
-        if cargo.is_file() {
-            if let Ok(value) = read_cargo_toml(&cargo) {
-                if value.get("workspace").is_some() {
-                    return dir.to_path_buf();
-                }
-            }
+        if panel::regular_file_exists(&cargo)?
+            && read_cargo_toml(&cargo)?.get("workspace").is_some()
+        {
+            return Ok(dir.to_path_buf());
         }
-        current = dir.parent();
+        if dir.join(".git").try_exists().map_err(|e| e.to_string())? {
+            break;
+        }
     }
-    crate_dir.to_path_buf()
+    Ok(crate_dir.to_path_buf())
 }
 
 fn resolve_version(
@@ -223,6 +265,7 @@ fn release_bin_path(workspace_root: &Path, bin_name: &str) -> PathBuf {
 fn cargo_build_release(workspace_root: &Path, package: &str) -> Result<(), String> {
     let manifest_path = workspace_root.join("Cargo.toml");
     let output = Command::new("cargo")
+        .current_dir(workspace_root)
         .arg("build")
         .arg("--release")
         .arg("-p")
@@ -244,16 +287,5 @@ fn cargo_build_release(workspace_root: &Path, package: &str) -> Result<(), Strin
     ))
 }
 
-/// 找已构建的 Panel UI 扩展产物 `<repo>/panel-ui/dist/index.js`。
-fn find_panel_ui_dist(crate_dir: &Path) -> Option<PathBuf> {
-    let mut current = Some(crate_dir);
-    for _ in 0..4 {
-        let dir = current?;
-        let candidate = dir.join("panel-ui").join("dist").join("index.js");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        current = dir.parent();
-    }
-    None
-}
+#[cfg(test)]
+mod tests;

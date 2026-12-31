@@ -780,6 +780,24 @@ pub fn publish_entry_metadata(
         .with_file_name("modules.toml")
         .display()
         .to_string();
+    // 禁用项不注册门控壳，但仍然需要在管理清单中可见。
+    host.set_configured_modules(
+        entries
+            .iter()
+            .filter(|e| e.kind != "builtin")
+            .map(|entry| {
+                let module = crate::builtin_modules::external_module(entry);
+                let mut row = echo_module::ModuleDescriptor::from(module.manifest());
+                row.enabled = entry.enabled;
+                row.error.clone_from(&entry.error);
+                row.source_path.clone_from(&source_path);
+                row.command.clone_from(&entry.command);
+                row.args.clone_from(&entry.args);
+                row.env_keys.clone_from(&entry.env_keys);
+                row
+            })
+            .collect(),
+    );
     host.set_definitions(entries.iter().filter(|e| e.kind != "builtin").map(|entry| {
         (
             entry.id.clone(),

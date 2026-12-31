@@ -276,7 +276,7 @@ impl ModuleStore {
 
     /// 把解包好的包目录安装进存储区；返回安装记录。
     ///
-    /// 校验步骤：包清单合法 → 本平台有入口 → 入口文件存在且 sha256 与清单一致。
+    /// 校验包清单、本平台入口及声明的全部面板资源与摘要。
     pub fn install_package(
         &self,
         package_root: &Path,
@@ -293,11 +293,12 @@ impl ModuleStore {
         claim: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<InstallRecord, String> {
         let verified = VerifiedPackage::open(package_root)?;
-        let manifest = PackageManifest::parse(verified.manifest_text())?;
+        let (manifest, digests) = PackageManifest::parse_with_assets(verified.manifest_text())?;
         manifest.validate_package()?;
         if manifest.clone().into_common() != *verified.manifest() {
             return Err("包清单的通用字段与宿主解析结果不一致".into());
         }
+        crate::pack::check_panel(package_root, &manifest, digests.as_ref())?;
         let id = &manifest.id;
         let module_dir = self.module_dir(id);
         if !source.panel()
@@ -320,10 +321,15 @@ impl ModuleStore {
             version: published.version,
             entry: published.entry,
             sha256: published.sha256,
-            panel_ui: manifest.panel_ui.map(|ui| ui.bundle),
+            panel_ui: manifest.panel_ui.clone().map(|ui| ui.bundle),
             source,
             installed_at: published.installed_at,
         };
+        // Fabric 复核清单原文和二进制，不解释附件语义。只登记与 claim 前的
+        // UI 清单一致的不可变副本，输入目录可能在 claim 期间被改写。
+        if record.panel_ui.is_some() {
+            crate::pack::check_panel(&self.record_dir(&record)?, &manifest, digests.as_ref())?;
+        }
         self.save_record(&record)?;
         Ok(record)
     }
@@ -495,8 +501,15 @@ mod tests {
         };
         std::fs::create_dir_all(pkg.join("panel-ui")).unwrap();
         std::fs::write(pkg.join("panel-ui/index.js"), b"export default {}").unwrap();
-        std::fs::write(pkg.join("module.toml"), manifest.to_toml().unwrap()).unwrap();
+        write_ui_manifest(&pkg, manifest);
         pkg
+    }
+
+    fn write_ui_manifest(pkg: &Path, manifest: PackageManifest) {
+        let sha = sha256_file(&pkg.join("panel-ui/index.js")).unwrap();
+        let digests = [("index.js".to_string(), sha)].into();
+        let text = manifest.into_toml_with_assets(Some(digests)).unwrap();
+        fs::write(pkg.join("module.toml"), text).unwrap();
     }
 
     #[test]
@@ -597,8 +610,24 @@ bundle = "panel-ui/index.js"
         let archive = root.join("old.tar.gz");
         crate::archive::create_tar_gz(&legacy, "demo-0.1.0", &archive).unwrap();
         let pkg = crate::archive::extract_tar_gz(&archive, &root.join("extract")).unwrap();
+        let err = store
+            .install_with_claim(&pkg, InstallSource::upload("old.tar.gz"), |_| {
+                panic!("无 UI 摘要的旧包不能申请安装权")
+            })
+            .unwrap_err();
+        assert!(err.contains("重新打包"), "{err}");
+        assert_eq!(
+            store.version_dir(id, version),
+            fs::canonicalize(&legacy).unwrap()
+        );
+        // 用原始旧字段（仍缺省 schema / sdk_version）补齐摘要后再迁移。
+        let text = format!(
+            "{text}\n[panel_assets]\n\"index.js\" = \"{}\"\n",
+            sha256_file(&pkg.join("panel-ui/index.js")).unwrap()
+        );
+        fs::write(pkg.join("module.toml"), &text).unwrap();
         let record = store
-            .install_package(&pkg, InstallSource::upload("old.tar.gz"))
+            .install_package(&pkg, InstallSource::upload("repacked.tar.gz"))
             .unwrap();
         assert_eq!(record.sha256, sha);
         assert_eq!(record.panel_ui.as_deref(), Some("panel-ui/index.js"));
@@ -639,6 +668,10 @@ bundle = "panel-ui/index.js"
         assert_eq!(first.entry, second.entry);
         assert_eq!(second.source.detail, "second");
         fs::write(pkg.join("panel-ui/index.js"), b"new UI").unwrap();
+        write_ui_manifest(
+            &pkg,
+            PackageManifest::load(&pkg.join("module.toml")).unwrap(),
+        );
         let third = install("third");
         assert_ne!(second.entry, third.entry);
         assert_eq!(second.sha256, third.sha256);
@@ -650,7 +683,7 @@ bundle = "panel-ui/index.js"
         let bin = pkg.join(&m.targets[0].entry);
         fs::write(&bin, b"new binary").unwrap();
         m.targets[0].sha256 = sha256_file(&bin).unwrap();
-        fs::write(pkg.join("module.toml"), m.to_toml().unwrap()).unwrap();
+        write_ui_manifest(&pkg, m.clone());
         let fourth = install("fourth");
         assert_eq!(third.version, fourth.version);
         assert_ne!(third.entry, fourth.entry);
@@ -681,7 +714,7 @@ bundle = "panel-ui/index.js"
         let mut manifest = PackageManifest::load(&path).unwrap();
         manifest.version = "1.0.0".into();
         manifest.panel_ui.as_mut().unwrap().bundle = r"..\escape".into();
-        fs::write(&path, manifest.to_toml().unwrap()).unwrap();
+        write_ui_manifest(&pkg, manifest.clone());
         assert!(store.install_with_claim(&pkg, source(), deny).is_err());
         assert!(!store.root().exists());
         let pkg = build_package(&root, id, "1.0.0");

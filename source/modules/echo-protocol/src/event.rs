@@ -976,7 +976,15 @@ pub enum BackendEvent {
     /// 一条——面板靠这条事件显示「现在走到哪一步」。`done = true` 表示本次
     /// 任务结束（`ok` 给出成败），之后照旧有一条 `Notice` 作为全局回执。
     ModuleInstallProgress {
-        /// 任务来源描述（路径 / URL；前端据此展示与配对）。
+        /// 节点内唯一的任务号，所有阶段保持不变。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-bindings", ts(optional))]
+        task_id: Option<String>,
+        /// 解析到模块身份后填入。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts-bindings", ts(optional))]
+        module_id: Option<String>,
+        /// 仅用于展示，任务按节点与 task_id 配对。
         source: String,
         /// 阶段标识：`resolve` / `clone` / `build` / `verify` / `install` /
         /// `reload` / `done`。
@@ -1512,10 +1520,26 @@ pub struct TeamInfo {
     pub api_profile: Option<String>,
 }
 
-/// One mounted module (frontend display).
+/// 管理清单的一行：安装、配置和运行状况分别报告。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 pub struct ModuleInfo {
+    /// 是否启用；旧节点没有此字段时清单只含启用项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub enabled: Option<bool>,
+    /// 登记状态：active / disabled / unconfigured / pending（待恢复）/ conflict。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub registration: Option<String>,
+    /// 归属：builtin / framework / panel / unmanaged（仅有外部配置）/ unknown。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub manager: Option<String>,
+    /// 安装记录与入口匹配且允许卸载。管理身份与最新磁盘状态仍由服务端复核。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub can_uninstall: Option<bool>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -1653,25 +1677,22 @@ pub struct ModuleInfo {
     /// 订阅的事件名（`Contribution::Events` 的进程内等价物；空 = 不订阅）。
     #[serde(default)]
     pub subscribed_events: Vec<String>,
-    /// **面板安装信息**（`InstallModule` 的记录）：只有经面板「添加模块」安装的
-    /// 模块才有；内置模块与手写 `modules.toml` 的条目 = `None`。
-    ///
-    /// 旧 Core 不发该字段 → `None`，Panel 显示「未通过面板安装」。
+    /// 已核对的安装来源；缺失不代表可接管，管理归属见 manager。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub install: Option<ModuleInstallInfo>,
 }
 
-/// 面板安装信息（`ModuleInfo.install`）——`install.json` 的线协议投影。
+/// 面板或框架安装信息（`ModuleInfo.install`）——`install.json` 的线协议投影。
 ///
-/// 回答「这个模块是怎么装进来的」：本地文件夹 / Git 仓库 / 二进制包（路径或
+/// 回答「这个模块是怎么装进来的」：框架源码或发行包、本地文件夹 / Git 仓库 / 二进制包（路径或
 /// 上传），以及什么时候装的。`install.json` 在模块包存储区
 /// （`<data>/echo-agent-core/module-store/<id>/install.json`），由 Core 的
 /// `ModulePackageService` 写入、`modules_list` 投影到这里。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 pub struct ModuleInstallInfo {
-    /// 安装方式：`dir`（本地文件夹）/ `git`（Git 仓库）/ `package`（二进制包
+    /// 安装方式：`framework_source` / `framework_binary` / `dir`（本地文件夹）/ `git`（Git 仓库）/ `package`（二进制包
     /// 路径）/ `upload`（上传的二进制包）。
     pub kind: String,
     /// 来源详情：本地路径 / 仓库 URL / 包路径 / 上传文件名。
