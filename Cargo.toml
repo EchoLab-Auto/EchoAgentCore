@@ -27,7 +27,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.15"
+version = "0.3.16"
 edition = "2021"
 rust-version = "1.98"
 license = "MIT"
@@ -111,7 +111,7 @@ agent-module-management = { package = "agent-module-management", path = "source/
 fabric-package = { package = "echo-module-package", git = "https://github.com/EchoLab-Auto/echo-fabric-arch", tag = "v0.22.0" }
 # 打包工具（`echo-module-pack`）与 Core 的安装/卸载共用这一份实现。
 echo-module-package = { path = "source/modules/echo-module-package" }
-agent-module-panel = { git = "https://github.com/EchoLab-Auto/EchoAgentPanel", rev = "ed2ce7e246e0d32cb489508d914878044c8d0dbc" }
+agent-module-panel = { git = "https://github.com/EchoLab-Auto/EchoAgentPanel", rev = "4de7eb6f1c87e1fdbcac54e6e9461ceda9bfd174" }
 agent-module-session = { path = "source/modules/agent-module-session" }
 agent-module-prodoc = { git = "https://github.com/EchoLab-Auto/agent-module-prodoc", rev = "6877bf8e92fc47eae91c437f9ac76a1d13c4d407" }
 agent-module-transcript = { path = "source/modules/agent-module-transcript" }
